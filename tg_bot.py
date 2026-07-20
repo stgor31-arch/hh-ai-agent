@@ -110,6 +110,12 @@ async def send_vacancy_for_approval(record: database.VacancyRecord) -> None:
         return
 
     card, markup = build_vacancy_card(record)
+    existing_message = database.get_telegram_message(record.job_id)
+    if existing_message is not None:
+        chat_id, message_id = existing_message
+        await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=markup)
+        database.set_delivery_cursor(record.job_id, -2)
+        return
     cover_messages = _cover_letter_messages(record.cover_letter)
     combined = f"{card}\n\n{cover_messages[0]}"
     send_cover_separately = len(cover_messages) != 1 or len(combined) > TELEGRAM_MESSAGE_LIMIT
@@ -119,7 +125,6 @@ async def send_vacancy_for_approval(record: database.VacancyRecord) -> None:
             chat_id=TG_USER_ID,
             text=combined,
             parse_mode="HTML",
-            reply_markup=markup,
             disable_web_page_preview=True,
         )
     else:
@@ -131,12 +136,16 @@ async def send_vacancy_for_approval(record: database.VacancyRecord) -> None:
             chat_id=TG_USER_ID,
             text=card,
             parse_mode="HTML",
-            reply_markup=markup,
             disable_web_page_preview=True,
         )
     database.set_telegram_message(
         record.job_id, str(card_message.chat.id), card_message.message_id
     )
+    database.set_delivery_cursor(record.job_id, -1)
+    await bot.edit_message_reply_markup(
+        chat_id=card_message.chat.id, message_id=card_message.message_id, reply_markup=markup
+    )
+    database.set_delivery_cursor(record.job_id, -2)
 
 
 def _decision_card(record: database.VacancyRecord, decision_status: str = None) -> str:

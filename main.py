@@ -178,7 +178,12 @@ async def submission_loop(client: HHClient) -> None:
                     try:
                         await send_notification(success_text)
                     except Exception:
-                        database.queue_notification(record.job_id, success_text)
+                        pass
+                    else:
+                        try:
+                            database.clear_pending_notification(record.job_id)
+                        except Exception:
+                            pass
             except asyncio.CancelledError:
                 raise
             except Exception:

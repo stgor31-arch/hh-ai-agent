@@ -163,11 +163,16 @@ async def test_long_cover_letter_is_sent_in_safe_sized_messages_and_card_is_stor
 
     monkeypatch.setattr(tg_bot.bot, "send_message", send_message)
 
+    async def enable_buttons(**_kwargs):
+        return None
+
+    monkeypatch.setattr(tg_bot.bot, "edit_message_reply_markup", enable_buttons)
+
     await tg_bot.send_vacancy_for_approval(database.get_vacancy("42"))
 
     assert len(calls) > 1
     assert all(len(call["text"]) <= tg_bot.TELEGRAM_MESSAGE_LIMIT for call in calls)
-    assert calls[-1]["reply_markup"].inline_keyboard[0][0].callback_data == "vacancy:approve:42"
+    assert "reply_markup" not in calls[-1]
     assert all("<&>" not in call["text"] for call in calls)
 
     with database.sqlite3.connect(isolated_db) as conn:

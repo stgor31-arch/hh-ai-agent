@@ -417,7 +417,9 @@ class HHClient:
         except Exception as exc:
             database.mark_failed(job_id, str(exc))
             raise
-        database.mark_submitted(job_id)
+        database.mark_submitted_with_notification(
+            job_id, f"✅ Отклик отправлен: {record.title}"
+        )
         return True
 
     async def reconcile_interrupted_submissions(self) -> None:

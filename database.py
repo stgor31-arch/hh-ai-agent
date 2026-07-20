@@ -351,7 +351,7 @@ def list_pending_vacancies_without_telegram() -> list[VacancyRecord]:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             f"SELECT {_VACANCY_COLUMNS} FROM vacancies "
-            "WHERE status='pending' AND telegram_message_id IS NULL ORDER BY created_at"
+            "WHERE status='pending' AND (telegram_message_id IS NULL OR delivery_cursor=-1) ORDER BY created_at"
         )
         return [VacancyRecord(**dict(row)) for row in rows]
 
@@ -363,6 +363,14 @@ def set_telegram_message(job_id: str, chat_id: str, message_id: int) -> None:
             "updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND status='pending'",
             (chat_id, message_id, job_id),
         )
+
+
+def get_telegram_message(job_id: str) -> Optional[tuple[str, int]]:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT telegram_chat_id, telegram_message_id FROM vacancies WHERE job_id=?", (job_id,)
+        ).fetchone()
+        return (row[0], row[1]) if row and row[0] is not None and row[1] is not None else None
 
 
 def mark_telegram_status_pending(
@@ -458,6 +466,17 @@ def _transition(job_id: str, from_status: str, to_status: str, error: Optional[s
 
 def mark_submitted(job_id: str) -> None:
     _transition(job_id, "submitting", "submitted", error=None)
+
+
+def mark_submitted_with_notification(job_id: str, text: str) -> bool:
+    """Commit the terminal HH outcome and its retryable notification together."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "UPDATE vacancies SET status='submitted', error=NULL, notification_pending=1, "
+            "notification_text=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND status='submitting'",
+            (text[:4000], job_id),
+        )
+        return cursor.rowcount == 1
 
 
 def mark_failed(job_id: str, error: str) -> None:
