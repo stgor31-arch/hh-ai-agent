@@ -1,66 +1,97 @@
-# HH.ru AI Agent (Auto-Responder) 🤖💼
+# HH.ru AI Agent — approval-only workflow
 
-Полностью автономный ИИ-агент для автоматического поиска вакансий на HH.ru, фильтрации мусора и рассылки уникальных сопроводительных писем с помощью локальной нейросети (Llama 3). Управляется и отправляет отчеты через Telegram-бота.
+This project finds suitable HH.ru vacancies, prepares a cover letter with a
+local Ollama model, and sends a review card to one Telegram account. It never
+submits an HH.ru response automatically: every response needs a separate click
+on the Telegram approval button.
 
-## Фичи
-- **Умный парсинг**: обходит Cloudflare и блокировки HH.ru за счет Playwright (сохраняет сессию авторизации, пробрасывает капчу в тг).
-- **Двойная фильтрация**: хард-фильтр по стоп-словам + интеллектуальный анализ вакансии через локальную LLM (отсекает нерелевантные вакансии вроде "продажников" и "риелторов", даже если они всплыли в поиске по IT).
-- **Кастомные сопроводительные письма**: нейросеть читает ваше резюме и текст вакансии, выдавая идеальное персонализированное письмо для отклика.
-- **Интеграция с Telegram**: бот присылает уведомления об успешных откликах вместе со сгенерированным письмом, а также пересылает вам ответы от HR напрямую в мессенджер.
-- **Работает 24/7**: бесконечный цикл с задержками (по умолчанию 30 минут) позволяет боту работать на вас круглосуточно.
+> Automated use of HH.ru may violate the platform's terms. Use this project
+> only at your own risk and review every vacancy and cover letter before
+> approving it.
 
-## Требования
-- Python 3.9+
-- Установленный [Ollama](https://ollama.com/) с загруженной моделью (по умолчанию `llama3` или `llama3:8b`).
+## Requirements
 
-## Настройка (Гайд для себя и потомков)
+- Python 3.9 or newer
+- [Ollama](https://ollama.com/) with the configured local model (default:
+  `llama3`)
+- Chromium installed for Playwright
+- A Telegram bot token and the numeric Telegram user ID of the sole reviewer
 
-### 1. Установка зависимостей
-Склонируйте репозиторий и установите библиотеки:
+Install dependencies and Chromium:
+
 ```bash
 pip install -r requirements.txt
 playwright install chromium
 ```
 
-### 2. Настройка окружения
-Создайте файл `.env` в корне проекта и добавьте туда свои токены:
+## Configuration
+
+Create a **plain-text** `.env` file in the project root. Do not use Rich Text:
+`.env.rtf` is ignored and is not read by the application.
+
 ```ini
-TG_BOT_TOKEN="ВАШ_ТОКЕН_ОТ_BOTFATHER"
-TG_USER_ID="ВАШ_TELEGRAM_ID"
+TG_BOT_TOKEN="token from BotFather"
+TG_USER_ID="your numeric Telegram user ID"
 OLLAMA_URL="http://localhost:11434/api/generate"
 OLLAMA_MODEL="llama3"
+SEARCH_INTERVAL_SECONDS="1800"
 ```
-*(Свой ID можно узнать через бота @userinfobot в ТГ).*
 
-### 3. Настройка поиска под себя
-Откройте `config.py` и подстройте логику под своё резюме:
-- `SEARCH_QUERIES` — список запросов (например, "Python backend").
-- `TARGET_RESUME_NAME` — точное название вашего резюме на HH (чтобы бот выбирал правильное из списка).
-- `MY_RESUME_SUMMARY` — подробное текстовое саммари ваших навыков. **Это критически важно**, так как на основе этого текста ИИ будет писать сопроводительные письма. Опишите свой стек, проекты и пожелания максимально подробно.
+Keep `.env`, `state.json`, CAPTCHA images, and generated databases out of
+version control. The application rejects missing placeholder Telegram settings
+or a non-numeric user ID before opening the HH.ru browser.
 
-### 4. Первый запуск (Авторизация)
-При самом первом запуске скрипт откроет видимое окно браузера:
+Edit `config.py` to set the exact HH.ru resume name, resume summary, and search
+queries. The supplied search rules are intentionally limited to Moscow
+(`SEARCH_AREA = 1`) and vacancies with a stated lower salary of at least
+290,000 RUB (`MIN_SALARY_RUB = 290_000`). Vacancies without a qualifying salary
+are filtered out.
+
+## First run and login
+
+1. Start the application with `python main.py`.
+2. On the first run, Chromium opens visibly. Log in to HH.ru yourself,
+   including any SMS or email confirmation.
+3. Return to the terminal and press Enter only after the HH.ru account is
+   fully signed in.
+4. The session is saved to local `state.json`; later starts reuse it and run
+   Chromium headlessly. If the session becomes invalid, remove no credentials
+   manually: the application reports that sign-in must be repeated and opens a
+   new visible login on the following run.
+
+## Telegram review flow
+
+For every suitable vacancy, the bot sends a card with title, employer, salary,
+location, an excerpt, relevance explanation, link, and generated cover letter.
+The card has two buttons:
+
+- **✅ Отправить отклик** — changes the vacancy to `approved` and puts exactly
+  that record into the submission queue.
+- **❌ Пропустить** — changes it to `rejected`; no HH.ru response is sent.
+
+After a decision, the card displays **Одобрено** or **Пропущено** and its
+buttons are removed. Repeated, malformed, or unauthorized callbacks do
+nothing. The application then claims each approved record atomically, submits
+it once through HH.ru, verifies the HH.ru confirmation, and marks it
+`submitted`; a failed confirmed submission is marked `failed`. A Telegram
+notification reports the final outcome. Pending vacancies remain pending until
+you explicitly choose a button.
+
+The current version does not read or forward employer chats. It only discovers
+vacancies and processes your explicit approval queue.
+
+## Run and stop
+
 ```bash
 python main.py
 ```
-Вам нужно **вручную войти в свой аккаунт HH.ru** (ввести код из SMS/почты). Как только вы войдете, скрипт сохранит куки в файл `state.json`. После этого можете закрыть скрипт (Ctrl+C).
 
-### 5. Боевой запуск
-Запускайте скрипт заново:
+Use `Ctrl+C` to stop. The application cancels the Telegram, search, and
+submission tasks and closes the browser and Telegram HTTP session.
+
+## Tests
+
 ```bash
-python main.py
+python -m pytest -v
+python -m compileall -q config.py vacancy_rules.py database.py ai_analyzer.py tg_bot.py hh_client.py main.py
 ```
-Теперь браузер запустится в скрытом режиме (headless) и начнет автоматически собирать вакансии. Напишите боту в Telegram `/start`, чтобы он проснулся и начал слать вам отчеты.
-
-## Как изменить локацию поиска?
-По умолчанию бот ищет вакансии сначала в Санкт-Петербурге (`&area=2`), а затем удаленку по всей РФ (`&area=113&schedule=remote`).
-Вы можете изменить `area` (код региона) в файле `hh_client.py` внутри метода `search_and_apply`.
-
-## Планируемые улучшения (TODO)
-- Перевод вызовов LLM с локальной Ollama на бесплатные облачные API (Groq) для разгрузки видеокарты во время игр.
-- Команда `/pause` в Telegram-боте.
-
-  
-По вопросам сотрудничества, коммерческого использования или вакансий — писать сюда: @fikstt3 телеграм, или fikstt2@gmail.com
----
-*Disclaimer: Использование скриптов для автоматизации нарушает пользовательское соглашение HH.ru. Используйте на свой страх и риск. Автор не несет ответственности за возможный бан аккаунта.*
