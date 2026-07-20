@@ -94,3 +94,70 @@ def test_concurrent_claims_allow_exactly_one_submitter(isolated_db):
 
     assert claims.count(True) == 1
     assert database.get_vacancy("42").status == "submitting"
+
+
+def test_init_db_migrates_existing_vacancies_to_constrained_statuses(tmp_path, monkeypatch):
+    path = tmp_path / "legacy-agent.db"
+    storage_columns = (
+        "job_id,title,url,employer,salary_text,location,description,relevance,"
+        "cover_letter,status,error,telegram_chat_id,telegram_message_id,created_at,updated_at"
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE vacancies (
+                job_id TEXT PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL,
+                employer TEXT NOT NULL, salary_text TEXT NOT NULL, location TEXT NOT NULL,
+                description TEXT NOT NULL, relevance TEXT NOT NULL,
+                cover_letter TEXT NOT NULL, status TEXT NOT NULL, error TEXT,
+                telegram_chat_id TEXT, telegram_message_id INTEGER,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO vacancies (
+                job_id, title, url, employer, salary_text, location, description,
+                relevance, cover_letter, status, error, telegram_chat_id,
+                telegram_message_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "42", "National KAM", "https://hh.ru/vacancy/42", "Example",
+                "Зарплата не указана", "Москва", "JBP", "Опыт JBP", "Письмо",
+                "pending", None, "123", 456,
+            ),
+        )
+        legacy_row = conn.execute(f"SELECT {storage_columns} FROM vacancies").fetchone()
+
+    monkeypatch.setattr(database, "DB_PATH", str(path))
+    database.init_db()
+
+    with sqlite3.connect(path) as conn:
+        row = conn.execute(f"SELECT {storage_columns} FROM vacancies").fetchone()
+        assert row == legacy_row
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE vacancies SET status='invalid' WHERE job_id='42'")
+
+
+def test_init_db_preserves_legacy_table_when_statuses_cannot_be_migrated(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "invalid-legacy-agent.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE vacancies (job_id TEXT PRIMARY KEY, status TEXT NOT NULL)")
+        conn.execute("INSERT INTO vacancies VALUES ('42', 'invalid')")
+
+    monkeypatch.setattr(database, "DB_PATH", str(path))
+    with pytest.raises(ValueError, match="unsupported statuses: invalid"):
+        database.init_db()
+
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT status FROM vacancies WHERE job_id='42'").fetchone() == (
+            "invalid",
+        )
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='vacancies_unconstrained'"
+        ).fetchone() is None

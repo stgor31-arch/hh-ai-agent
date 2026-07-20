@@ -26,6 +26,94 @@ _VACANCY_COLUMNS = (
     "job_id,title,url,employer,salary_text,location,description,relevance,"
     "cover_letter,status,error"
 )
+_VACANCY_STORAGE_COLUMNS = (
+    "job_id,title,url,employer,salary_text,location,description,relevance,"
+    "cover_letter,status,error,telegram_chat_id,telegram_message_id,created_at,updated_at"
+)
+_ALLOWED_STATUSES = (
+    "discovered",
+    "pending",
+    "approved",
+    "submitting",
+    "submitted",
+    "rejected",
+    "filtered",
+    "failed",
+)
+
+
+def _create_vacancies_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS vacancies (
+            job_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            employer TEXT NOT NULL,
+            salary_text TEXT NOT NULL,
+            location TEXT NOT NULL,
+            description TEXT NOT NULL,
+            relevance TEXT NOT NULL,
+            cover_letter TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN (
+                'discovered', 'pending', 'approved', 'submitting', 'submitted',
+                'rejected', 'filtered', 'failed'
+            )),
+            error TEXT,
+            telegram_chat_id TEXT,
+            telegram_message_id INTEGER,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+
+def _has_status_check(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vacancies'"
+    ).fetchone()
+    if row is None or row[0] is None:
+        return False
+    return "CHECK (STATUS IN" in " ".join(row[0].upper().split())
+
+
+def _migrate_vacancies_status_constraint(conn: sqlite3.Connection) -> None:
+    placeholders = ", ".join("?" for _ in _ALLOWED_STATUSES)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        invalid_statuses = conn.execute(
+            f"SELECT DISTINCT status FROM vacancies WHERE status NOT IN ({placeholders}) "
+            "OR status IS NULL",
+            _ALLOWED_STATUSES,
+        ).fetchall()
+        if invalid_statuses:
+            values = ", ".join(str(row[0]) for row in invalid_statuses)
+            raise ValueError(
+                f"Cannot migrate vacancies with unsupported statuses: {values}"
+            )
+        conn.execute("ALTER TABLE vacancies RENAME TO vacancies_unconstrained")
+        _create_vacancies_table(conn)
+        conn.execute(
+            f"INSERT INTO vacancies ({_VACANCY_STORAGE_COLUMNS}) "
+            f"SELECT {_VACANCY_STORAGE_COLUMNS} FROM vacancies_unconstrained"
+        )
+        conn.execute("DROP TABLE vacancies_unconstrained")
+    except Exception:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
+
+
+def _ensure_vacancies_table(conn: sqlite3.Connection) -> None:
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vacancies'"
+    ).fetchone()
+    if exists is None:
+        _create_vacancies_table(conn)
+    elif not _has_status_check(conn):
+        _migrate_vacancies_status_constraint(conn)
 
 
 def init_db():
@@ -51,30 +139,7 @@ def init_db():
             )
             """
         )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS vacancies (
-                job_id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                url TEXT NOT NULL,
-                employer TEXT NOT NULL,
-                salary_text TEXT NOT NULL,
-                location TEXT NOT NULL,
-                description TEXT NOT NULL,
-                relevance TEXT NOT NULL,
-                cover_letter TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (status IN (
-                    'discovered', 'pending', 'approved', 'submitting', 'submitted',
-                    'rejected', 'filtered', 'failed'
-                )),
-                error TEXT,
-                telegram_chat_id TEXT,
-                telegram_message_id INTEGER,
-                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
+        _ensure_vacancies_table(conn)
 
 
 def save_pending_vacancy(
