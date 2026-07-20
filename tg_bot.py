@@ -161,6 +161,15 @@ async def handle_vacancy_decision(callback: CallbackQuery):
         "Отклик поставлен в очередь" if decision == "approved" else "Вакансия пропущена"
     )
     if callback.message is not None:
+        record = database.get_vacancy(parts[2])
+        if record is not None:
+            card, _ = build_vacancy_card(record)
+            status = "✅ <b>Одобрено</b>" if decision == "approved" else "❌ <b>Пропущено</b>"
+            await callback.message.edit_text(
+                f"{status}\n\n{card}",
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
         await callback.message.edit_reply_markup(reply_markup=None)
 
 

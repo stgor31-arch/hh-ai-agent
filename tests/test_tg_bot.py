@@ -40,6 +40,10 @@ class CallbackMessage:
         self.reply_markup = object()
         self.edited_to = None
         self.edits = 0
+        self.text_edits = []
+
+    async def edit_text(self, text, **kwargs):
+        self.text_edits.append((text, kwargs))
 
     async def edit_reply_markup(self, *, reply_markup):
         self.edited_to = reply_markup
@@ -84,7 +88,13 @@ async def test_unauthorized_callback_cannot_decide(isolated_db):
 
 
 @pytest.mark.asyncio
-async def test_authorized_approval_decides_once_and_removes_buttons(isolated_db, monkeypatch):
+@pytest.mark.parametrize(
+    ("action", "expected_status", "status_text"),
+    [("approve", "approved", "Одобрено"), ("reject", "rejected", "Пропущено")],
+)
+async def test_authorized_decision_updates_card_status_and_removes_buttons(
+    isolated_db, monkeypatch, action, expected_status, status_text
+):
     database.save_pending_vacancy(**pending())
     monkeypatch.setattr(tg_bot, "TG_USER_ID", "123")
     message = CallbackMessage()
@@ -95,15 +105,19 @@ async def test_authorized_approval_decides_once_and_removes_buttons(isolated_db,
 
     callback = SimpleNamespace(
         from_user=SimpleNamespace(id=123),
-        data="vacancy:approve:42",
+        data=f"vacancy:{action}:42",
         answer=answer,
         message=message,
     )
 
     await tg_bot.handle_vacancy_decision(callback)
 
-    assert database.get_vacancy("42").status == "approved"
-    assert answers == [(("Отклик поставлен в очередь",), {})]
+    assert database.get_vacancy("42").status == expected_status
+    assert answers == [(("Отклик поставлен в очередь" if action == "approve" else "Вакансия пропущена",), {})]
+    assert len(message.text_edits) == 1
+    assert status_text in message.text_edits[0][0]
+    assert "National KAM" in message.text_edits[0][0]
+    assert message.text_edits[0][1] == {"parse_mode": "HTML", "disable_web_page_preview": True}
     assert message.edited_to is None
     assert message.edits == 1
 
@@ -129,6 +143,8 @@ async def test_repeated_callback_is_inert(isolated_db, monkeypatch):
 
     assert database.get_vacancy("42").status == "approved"
     assert answers[-1] == (("Решение уже обработано",), {"show_alert": True})
+    assert len(message.text_edits) == 1
+    assert "Одобрено" in message.text_edits[0][0]
     assert message.edited_to is None
     assert message.edits == 1
 
