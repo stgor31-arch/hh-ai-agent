@@ -4,3 +4,5 @@ python-dotenv
 requests
 aiohttp
 playwright-stealth
+pytest
+pytest-asyncio

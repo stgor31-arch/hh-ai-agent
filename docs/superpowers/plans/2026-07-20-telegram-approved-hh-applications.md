@@ -81,6 +81,7 @@ def test_salary_policy_uses_published_upper_bound():
     assert not is_salary_eligible(SalaryData(None, 289_999, "RUR", "до 289 999 ₽"), 290_000)
     assert is_salary_eligible(SalaryData(None, 290_000, "RUR", "до 290 000 ₽"), 290_000)
     assert is_salary_eligible(SalaryData(300_000, None, "RUR", "от 300 000 ₽"), 290_000)
+    assert is_salary_eligible(SalaryData(250_000, None, "RUR", "от 250 000 ₽"), 290_000)
 
 
 def test_unknown_currency_or_period_is_not_invented():
@@ -127,7 +128,7 @@ def is_salary_eligible(salary: Optional[SalaryData], minimum_rub: int) -> bool:
         return True
     if salary.upper is not None:
         return salary.upper >= minimum_rub
-    return salary.lower is None or salary.lower >= minimum_rub
+    return True
 ```
 
 Replace `config.py` search settings with `SEARCH_AREA = 1`, `MIN_SALARY_RUB = 290_000`, the exact eight-query list, exact resume name, and a factual multiline `MY_RESUME_SUMMARY` matching the approved design. Add `SEARCH_INTERVAL_SECONDS = int(os.getenv("SEARCH_INTERVAL_SECONDS", "1800"))`.

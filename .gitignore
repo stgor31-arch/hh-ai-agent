@@ -1,6 +1,9 @@
 .env
+.env.rtf
 state.json
 agent.db
+captcha.png
+tmp/
 __pycache__/
 *.pyc
 .venv/
