@@ -1,13 +1,110 @@
-import os
 import asyncio
+import os
 import random
+import re
+from typing import Awaitable, Callable, Optional
+from urllib.parse import urlencode, urlparse
+
 from playwright.async_api import async_playwright
 from playwright_stealth import Stealth
+
 import database
-from ai_analyzer import is_vacancy_suitable, generate_cover_letter
-from config import SEARCH_QUERIES
+from ai_analyzer import VacancyAnalysis, analyze_vacancy, generate_cover_letter
+from config import MIN_SALARY_RUB, SEARCH_AREA, SEARCH_QUERIES, TARGET_RESUME_NAME
+from vacancy_rules import SalaryData, is_salary_eligible
+
 
 STATE_FILE = os.path.join(os.path.dirname(__file__), "state.json")
+
+DESCRIPTION_SELECTOR = 'div[data-qa="vacancy-description"]'
+EMPLOYER_SELECTOR = '[data-qa="vacancy-company-name"]'
+SALARY_SELECTOR = '[data-qa="vacancy-salary"]'
+LOCATION_SELECTORS = (
+    '[data-qa="vacancy-view-raw-address"]',
+    '[data-qa="vacancy-view-location"]',
+)
+RESPONSE_LINK_SELECTOR = 'a[data-qa="vacancy-response-link-top"]'
+RESUME_SELECTOR = (
+    '[data-qa="vacancy-response-resume-selector"], '
+    '[data-qa*="resume-select"], [data-qa*="resume-selector"]'
+)
+SUBMIT_SELECTOR = 'button[data-qa*="vacancy-response-submit"]:visible'
+SUCCESS_SELECTOR = '[data-qa="vacancy-response-success"]'
+ALREADY_RESPONDED_SELECTOR = 'text="Вы уже откликнулись"'
+UNAVAILABLE_SELECTORS = (
+    '[data-qa="vacancy-not-found"]',
+    'text="Вакансия в архиве"',
+    'text="Вакансия не найдена"',
+)
+
+
+class HHSubmissionError(RuntimeError):
+    """HH did not confirm an approved application submission."""
+
+
+def build_search_url(query: str) -> str:
+    """Return the approved Moscow-only HH search URL without junior filters."""
+    params = urlencode(
+        {"text": query, "order_by": "publication_time", "area": SEARCH_AREA}
+    )
+    return f"https://hh.ru/search/vacancy?{params}"
+
+
+def _vacancy_id(url: str) -> Optional[str]:
+    match = re.search(r"/vacancy/(\d+)", urlparse(url).path)
+    return match.group(1) if match else None
+
+
+def _number(value: Optional[str]) -> Optional[int]:
+    if value is None:
+        return None
+    digits = re.sub(r"\D", "", value)
+    return int(digits) if digits else None
+
+
+def _parse_salary_text(display: str) -> Optional[SalaryData]:
+    normalized = " ".join(display.replace("\xa0", " ").split())
+    if not normalized:
+        return None
+
+    numbers = [int(value.replace(" ", "")) for value in re.findall(r"\d[\d\s]*", normalized)]
+    currency = "RUB" if any(token in normalized.lower() for token in ("₽", "руб", "rur")) else None
+    if "$" in normalized or "usd" in normalized.lower():
+        currency = "USD"
+    if "€" in normalized or "eur" in normalized.lower():
+        currency = "EUR"
+    if not numbers:
+        return SalaryData(None, None, currency, normalized)
+
+    lowered = normalized.lower()
+    if len(numbers) >= 2:
+        lower, upper = numbers[0], numbers[1]
+    elif "до" in lowered:
+        lower, upper = None, numbers[0]
+    elif "от" in lowered:
+        lower, upper = numbers[0], None
+    else:
+        lower = upper = numbers[0]
+    return SalaryData(lower, upper, currency, normalized)
+
+
+async def _is_visible(locator) -> bool:
+    try:
+        return await locator.is_visible()
+    except Exception:
+        return False
+
+
+async def _visible_text(page, selector: str, fallback: str = "") -> str:
+    locator = page.locator(selector).first
+    if not await _is_visible(locator):
+        return fallback
+    try:
+        text = await locator.inner_text()
+    except Exception:
+        return fallback
+    return " ".join(text.split()) or fallback
+
 
 class HHClient:
     def __init__(self):
@@ -18,313 +115,295 @@ class HHClient:
 
     async def start(self):
         self.playwright = await async_playwright().start()
-        # Запуск в headless=False для того, чтобы в первый раз пользователь мог войти (ввести смс/пароль),
-        # либо полностью headless, если state.json существует.
         headless = os.path.exists(STATE_FILE)
         self.browser = await self.playwright.chromium.launch(headless=headless)
-        
-        user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+        user_agent = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+        )
         if os.path.exists(STATE_FILE):
-            self.context = await self.browser.new_context(storage_state=STATE_FILE, user_agent=user_agent)
+            self.context = await self.browser.new_context(
+                storage_state=STATE_FILE, user_agent=user_agent
+            )
         else:
             self.context = await self.browser.new_context(user_agent=user_agent)
-        
         self.page = await self.context.new_page()
         await Stealth().apply_stealth_async(self.page)
 
     async def login_if_needed(self):
-        print("Переходим на HH.ru для проверки авторизации...")
         await self.page.goto("https://hh.ru/")
-        await asyncio.sleep(3)
-        
-        # Ждем, пока страница реально прогрузится, чтобы не ловить "пустой" экран
-        await self.page.wait_for_load_state('networkidle')
-        await asyncio.sleep(2)
-        
-        # Ищем любую ссылку или кнопку с текстом "Войти"
+        await self.page.wait_for_load_state("networkidle")
         login_link = self.page.locator('a:has-text("Войти")')
         login_button = self.page.locator('button:has-text("Войти")')
-        
         if not await login_link.count() and not await login_button.count():
-            print("Уже авторизованы (кнопка 'Войти' не найдена).")
             return True
 
         if os.path.exists(STATE_FILE):
             os.remove(STATE_FILE)
-            print("❌ Файл сессии (state.json) недействителен. Я его удалил.")
-            print("Пожалуйста, перезапустите скрипт (python main.py), чтобы открылось окно браузера для входа.")
+            print("HH session is invalid; restart to authenticate in a visible browser.")
             return False
 
-        print("=========================================")
-        print("❗ НУЖНА АВТОРИЗАЦИЯ ❗")
-        print("1. В открывшемся браузере войдите в свой аккаунт HH.ru.")
-        print("2. Дождитесь, пока загрузится ваш профиль.")
-        print("3. ВЕРНИТЕСЬ В ЭТО ОКНО КОНСОЛИ И НАЖМИТЕ КЛАВИШУ ENTER.")
-        print("=========================================")
-        
+        print("Sign in to HH.ru in the opened browser, then press Enter here.")
         try:
-            # Ожидаем нажатия Enter (в отдельном потоке, чтобы не блокировать асинхронность)
-            await asyncio.to_thread(input, "👉 Нажмите ENTER здесь, когда войдете в аккаунт: ")
-            
-            print("⏳ Сохраняем сессию...")
-            await asyncio.sleep(2) # На всякий случай даем странице загрузиться
+            await asyncio.to_thread(input, "Press Enter after signing in: ")
             await self.context.storage_state(path=STATE_FILE)
-            print("✅ Авторизация успешна, состояние сохранено!")
             return True
-        except Exception as e:
-            print(f"❌ Произошла ошибка при сохранении авторизации: {e}")
+        except Exception as exc:
+            print(f"Could not save HH authentication state: {exc}")
             return False
 
-    async def search_and_apply(self, send_notification_func):
-        print("Начинаем поиск вакансий...")
-        for query in SEARCH_QUERIES:
-            print(f"\n======================================")
-            print(f"🔍 Поиск по запросу: {query}")
-            print(f"======================================")
-            
-            # Два режима поиска: сначала Питер (все графики), потом РФ (только удаленка)
-            search_configs = [
-                {"name": "Санкт-Петербург (любой график)", "params": "&area=2"},
-                {"name": "Вся Россия (только удаленка)", "params": "&area=113&schedule=remote"}
-            ]
-            
-            for config in search_configs:
-                print(f"📍 Режим: {config['name']}")
-                url = f"https://hh.ru/search/vacancy?text={query}&order_by=publication_time&experience=noExperience&experience=between1And3{config['params']}"
-                await self.page.goto(url)
-                await asyncio.sleep(3)
-                page_num = 1
-                while True:
-                    print(f"📄 Парсим страницу {page_num} по запросу '{query}' ({config['name']})...")
-                    vacancies = await self.page.locator('a[data-qa="serp-item__title"]').all()
-                
-                    # Собираем ссылки заранее, чтобы избежать ошибки Detached Node при долгом парсинге
-                    links_to_process = []
-                    for v in vacancies:
-                        href = await v.get_attribute("href")
-                        title = await v.inner_text()
-                        if href:
-                            links_to_process.append((title, href))
-                        
-                    for title, href in links_to_process:
-                        # Парсим ID вакансии из URL (https://hh.ru/vacancy/123456?...)
-                        job_id = None
-                        if "vacancy/" in href:
-                            job_id = href.split("vacancy/")[1].split("?")[0]
-                    
-                        if not job_id or database.is_job_applied(job_id):
-                            # print(f"Пропускаем (уже обработано): {title}") # Раскомментировать, если нужно видеть все пропуски
-                            continue
-                    
-                        print(f"👁️ Открываем вакансию: {title}")
-                        page = await self.context.new_page()
-                        await Stealth().apply_stealth_async(page)
-                        try:
-                            await page.goto(href)
-                            await asyncio.sleep(2)
-                        
-                            desc_loc = page.locator('div[data-qa="vacancy-description"]')
-                            # Если описания нет - возможно капча. Запускаем цикл решения.
-                            while not await desc_loc.is_visible():
-                                print(f"⚠️ Описание не найдено. Возможно, вылезла капча: {title}")
-                                import tg_bot
-                                
-                                try:
-                                    # Делаем скриншот видимой области (без full_page, чтобы не триггерить ресайз окна)
-                                    await page.screenshot(path="captcha.png")
-                                    await tg_bot.send_captcha_request("captcha.png", f"🚨 <b>Подозрение на капчу!</b>\nБот застрял на вакансии <i>{title}</i>.\n\nПожалуйста, введите текст с картинки прямо в этот чат (если там два слова, введите через пробел):")
-                                    
-                                    print("Ожидаем ввод капчи из Telegram...")
-                                    # Ожидание снятия блокировки (когда юзер введет текст)
-                                    await tg_bot.captcha_event.wait()
-                                    
-                                    # Вводим текст
-                                    solution = tg_bot.captcha_solution
-                                    print(f"Вводим решение: {solution}")
-                                    
-                                    input_field = page.locator('input[type="text"]').first
-                                    if await input_field.is_visible():
-                                        await input_field.click()
-                                        await asyncio.sleep(random.uniform(0.5, 1.2))
-                                        
-                                        for char in solution:
-                                            if char == " ":
-                                                await asyncio.sleep(random.uniform(0.6, 1.5)) # Медленный пробел между словами
-                                            await input_field.type(char, delay=random.randint(150, 400)) # Человечный ввод
-                                            
-                                        await asyncio.sleep(random.uniform(1.0, 2.5))
-                                        await input_field.press('Enter')
-                                        await asyncio.sleep(5) # Ждем прогрузки после ввода
-                                    else:
-                                        # Если поля ввода нет (возможно это галочка Cloudflare или вы уже решили её в другом браузере)
-                                        # Просто обновляем страницу, чтобы проверить, не снят ли бан по IP
-                                        print("Поле ввода не найдено. Обновляем страницу...")
-                                        await page.reload()
-                                        await asyncio.sleep(4)
-                                    
-                                    # Проверяем, появилось ли описание
-                                    desc_loc = page.locator('div[data-qa="vacancy-description"]')
-                                    if await desc_loc.is_visible():
-                                        try:
-                                            await send_notification_func("✅ Капча успешно пройдена! Бот продолжает работу.")
-                                        except:
-                                            pass
-                                        print("✅ Капча пройдена!")
-                                        break # Выходим из цикла решения капчи
-                                    else:
-                                        try:
-                                            await send_notification_func("❌ Капча решена неверно (или появилась новая). Пробуем еще раз!")
-                                        except:
-                                            pass
-                                        print("❌ Капча не пройдена. Повторная попытка...")
-                                        # Цикл while начнется заново: сделает новый скриншот и попросит ввод
-                                        
-                                except Exception as e:
-                                    print(f"Ошибка при обработке капчи: {e}")
-                                    break # В случае системной ошибки выходим, чтобы не зациклиться
-                            description = await desc_loc.inner_text()
+    async def _wait_for_description(self, page, title: str) -> None:
+        """Keep the existing human CAPTCHA workflow; never continue around it."""
+        description = page.locator(DESCRIPTION_SELECTOR).first
+        while not await _is_visible(description):
+            for selector in UNAVAILABLE_SELECTORS:
+                if await _is_visible(page.locator(selector).first):
+                    raise HHSubmissionError("Vacancy is no longer available")
+            print(f"CAPTCHA or unavailable vacancy while opening: {title}")
+            try:
+                import tg_bot
 
-                            # Базовый жесткий фильтр по названию, чтобы не пускать ИИ на очевидные сеньорские позиции, стажировки или неайтишные профессии
-                            title_lower = title.lower()
-                            stop_words = [
-                                "senior", "сеньор", "lead", "лид", "architect", "архитектор", "руководитель", "главный", 
-                                "стажер", "intern", "trainee", "стажировка", "менеджер", "manager", "дизайнер", "designer", 
-                                "hr", "аналитик", "analyst", "преподаватель", "педагог", "маркетолог", "продаж", "1с", "1c",
-                                "слесарь", "диспетчер", "ассистент", "риелтор", "учитель"
-                            ]
-                            if any(word in title_lower for word in stop_words):
-                                print(f"⏩ Пропускаем (Неподходящий грейд/профессия): {title}")
-                                continue
-                            
-                            # Анализ ИИ
-                            if await is_vacancy_suitable(title, description):
-                                print(f"✨ Вакансия подходит: {title}")
-                            
-                                cover_letter = await generate_cover_letter(title, description)
-                            
-                                # Пробуем откликнуться
-                                apply_btn = page.locator('a[data-qa="vacancy-response-link-top"]').first
-                                if await apply_btn.is_visible():
-                                    # Имитируем поведение человека перед откликом
-                                    await page.mouse.move(random.randint(100, 700), random.randint(100, 500))
-                                    await page.mouse.wheel(0, random.randint(200, 600))
-                                    await asyncio.sleep(random.uniform(0.8, 1.5))
-                                    await page.mouse.wheel(0, random.randint(-200, 100))
-                                    await asyncio.sleep(random.uniform(0.5, 1.0))
-                                    
-                                    await apply_btn.click()
-                                    # Даем время на открытие попапа ИЛИ загрузку новой страницы отклика
-                                    await asyncio.sleep(3)
-                                
-                                    # Шаг 0: Выбор нужного резюме (если их несколько)
-                                    try:
-                                        from config import TARGET_RESUME_NAME
-                                        if TARGET_RESUME_NAME:
-                                            resume_dropdown = page.locator('[data-qa*="resume-select"], [data-qa*="resume-selector"], [data-qa="vacancy-response-resume-selector"]').first
-                                            if await resume_dropdown.is_visible():
-                                                await resume_dropdown.click()
-                                                await asyncio.sleep(1)
-                                                # Кликаем по нужному резюме из выпадающего списка
-                                                target_resume_btn = page.locator(f'text="{TARGET_RESUME_NAME}"').first
-                                                if await target_resume_btn.is_visible():
-                                                    await target_resume_btn.click()
-                                                    await asyncio.sleep(1)
-                                    except Exception as e:
-                                        print(f"⚠️ Ошибка при выборе резюме: {e}")
-                                
-                                    # Шаг 1: Ищем кнопку "Написать/Добавить сопроводительное" (если поле изначально скрыто)
-                                    toggle_btn = page.locator('[data-qa*="letter-toggle"]').or_(
-                                        page.locator('text="Написать сопроводительное"')
-                                    ).or_(
-                                        page.locator('text="Добавить сопроводительное"')
-                                    ).first
-                                    if await toggle_btn.is_visible():
-                                        try:
-                                            await toggle_btn.click()
-                                            await asyncio.sleep(1)
-                                        except:
-                                            pass
-                                
-                                    # Шаг 2: Ищем ЛЮБОЕ многострочное поле (textarea) и ждем его появления (до 3 сек)
-                                    letter_sent = False
-                                    try:
-                                        letter_textarea = page.locator('textarea').first
-                                        await letter_textarea.wait_for(state="visible", timeout=3000)
-                                        await letter_textarea.fill(cover_letter)
-                                        letter_sent = True
-                                    except:
-                                        print(f"⚠️ Не удалось найти видимое поле (textarea) для письма: {title}")
-                                    
-                                    # Шаг 3: Отправка отклика (ищем любую видимую кнопку отправки)
-                                    submit_btn = page.locator('button[data-qa*="vacancy-response-submit"]:visible').first
-                                    if await submit_btn.is_visible():
-                                        await submit_btn.click() # РЕАЛЬНЫЙ ОТКЛИК
-                                        await asyncio.sleep(2)
-                                    
-                                        database.add_applied_job(job_id, title, href)
-                                    
-                                        import html
-                                        safe_cover_letter = html.escape(cover_letter)
-                                    
-                                        if letter_sent:
-                                            await send_notification_func(f"✅ Успешный отклик: <a href='{href}'>{title}</a>\n\n<b>Письмо:</b>\n<i>{safe_cover_letter}</i>")
-                                        else:
-                                            await send_notification_func(f"✅ Отклик без письма: <a href='{href}'>{title}</a>\n\n<i>(Работодатель отключил возможность отправки писем для этой вакансии)</i>")
-                                        print(f"✅ Отклик отправлен: {title}")
-                                else:
-                                    print(f"Кнопка отклика не найдена (возможно, уже откликались): {title}")
-                                    database.add_applied_job(job_id, title, href)
-                            else:
-                                print(f"❌ ИИ отклонил: {title}")
-                                database.add_applied_job(job_id, title, href) # Добавляем, чтобы больше не анализировать
-                            
-                        except Exception as e:
-                            print(f"Ошибка при обработке вакансии {title}: {e}")
-                        finally:
-                            await page.close()
-                    
-                    # После того как все вакансии на странице обработаны, проверяем кнопку "Дальше"
-                    next_btn = self.page.locator('a[data-qa="pager-next"]')
-                    if await next_btn.count() > 0 and await next_btn.is_visible():
-                        print("➡️ Переходим на следующую страницу...")
-                        await next_btn.click()
-                        await asyncio.sleep(4)
-                        page_num += 1
-                    else:
-                        print("🛑 Больше страниц нет, переходим к следующему запросу.")
-                        break
+                await page.screenshot(path="captcha.png")
+                await tg_bot.send_captcha_request(
+                    "captcha.png",
+                    "HH requires CAPTCHA input. Send the visible text in this Telegram chat.",
+                )
+                await tg_bot.captcha_event.wait()
+                solution = tg_bot.captcha_solution
+                input_field = page.locator('input[type="text"]').first
+                if not await _is_visible(input_field):
+                    raise HHSubmissionError("CAPTCHA input is not available")
+                await input_field.click()
+                for char in solution:
+                    if char == " ":
+                        await asyncio.sleep(random.uniform(0.6, 1.5))
+                    await input_field.type(char, delay=random.randint(150, 400))
+                await input_field.press("Enter")
+                await asyncio.sleep(3)
+            except HHSubmissionError:
+                raise
+            except Exception as exc:
+                raise HHSubmissionError("CAPTCHA could not be completed") from exc
+            description = page.locator(DESCRIPTION_SELECTOR).first
+
+    async def _extract_salary(self, page) -> tuple[Optional[SalaryData], str]:
+        salary_locator = page.locator(SALARY_SELECTOR).first
+        if not await _is_visible(salary_locator):
+            return None, "Зарплата не указана"
+
+        display = await _visible_text(page, SALARY_SELECTOR, "Зарплата не указана")
+        attributes = {}
+        for name in ("data-salary-from", "data-salary-to", "data-salary-currency"):
+            try:
+                attributes[name] = await salary_locator.get_attribute(name)
+            except Exception:
+                attributes[name] = None
+        if any(attributes.values()):
+            return (
+                SalaryData(
+                    _number(attributes["data-salary-from"]),
+                    _number(attributes["data-salary-to"]),
+                    attributes["data-salary-currency"] or None,
+                    display,
+                ),
+                display,
+            )
+        return _parse_salary_text(display), display
+
+    async def _extract_location(self, page) -> str:
+        for selector in LOCATION_SELECTORS:
+            location = await _visible_text(page, selector)
+            if location:
+                return location
+        return "Не указано"
+
+    async def collect_vacancies(
+        self, send_approval: Callable[[database.VacancyRecord], Awaitable[None]]
+    ) -> None:
+        """Discover and queue suitable vacancies; this method never opens HH response UI."""
+        if self.page is None or self.context is None:
+            raise RuntimeError("HH client has not been started")
+
+        for query in SEARCH_QUERIES:
+            await self.page.goto(build_search_url(query))
+            while True:
+                vacancies = await self.page.locator(
+                    'a[data-qa="serp-item__title"]'
+                ).all()
+                links = []
+                for vacancy in vacancies:
+                    href = await vacancy.get_attribute("href")
+                    title = await vacancy.inner_text()
+                    if href:
+                        links.append((" ".join(title.split()), href))
+
+                for title, href in links:
+                    job_id = _vacancy_id(href)
+                    if not job_id or database.is_job_applied(job_id):
+                        continue
+                    await self._collect_vacancy(job_id, title, href, send_approval)
+
+                next_page = self.page.locator('a[data-qa="pager-next"]').first
+                if not await _is_visible(next_page):
+                    break
+                await next_page.click()
+
+    async def _collect_vacancy(
+        self,
+        job_id: str,
+        title: str,
+        url: str,
+        send_approval: Callable[[database.VacancyRecord], Awaitable[None]],
+    ) -> None:
+        detail_page = await self.context.new_page()
+        try:
+            await detail_page.goto(url)
+            await self._wait_for_description(detail_page, title)
+            description = await _visible_text(detail_page, DESCRIPTION_SELECTOR)
+            employer = await _visible_text(detail_page, EMPLOYER_SELECTOR, "Не указан")
+            location = await self._extract_location(detail_page)
+            salary, salary_text = await self._extract_salary(detail_page)
+            if not is_salary_eligible(salary, MIN_SALARY_RUB):
+                database.save_filtered_vacancy(job_id, title, url, "salary")
+                return
+
+            analysis: VacancyAnalysis = await analyze_vacancy(title, description)
+            if not analysis.suitable:
+                database.save_filtered_vacancy(job_id, title, url, f"ai: {analysis.reason}")
+                return
+
+            cover_letter = await generate_cover_letter(title, description)
+            persisted = database.save_pending_vacancy(
+                job_id=job_id,
+                title=title,
+                url=url,
+                employer=employer,
+                salary_text=salary_text,
+                location=location,
+                description=description,
+                relevance=analysis.reason,
+                cover_letter=cover_letter,
+            )
+            if persisted:
+                record = database.get_vacancy(job_id)
+                if record is not None:
+                    await send_approval(record)
+        finally:
+            await detail_page.close()
+
+    async def _response_confirmed(self, page) -> bool:
+        for selector in (SUCCESS_SELECTOR, ALREADY_RESPONDED_SELECTOR):
+            marker = page.locator(selector).first
+            if await _is_visible(marker):
+                return True
+        return False
+
+    async def _wait_for_response_confirmation(self, page) -> None:
+        if await self._response_confirmed(page):
+            return
+        for selector in (SUCCESS_SELECTOR, ALREADY_RESPONDED_SELECTOR):
+            marker = page.locator(selector).first
+            try:
+                await marker.wait_for(state="visible", timeout=5000)
+                return
+            except Exception:
+                continue
+        raise HHSubmissionError("HH did not confirm the application submission")
+
+    async def submit_approved(self, record: database.VacancyRecord) -> None:
+        """Submit one already-claimed record and fail closed on every uncertainty."""
+        if record is None or record.status != "submitting":
+            raise PermissionError("Only an atomically claimed approved vacancy can submit")
+        persisted_record = database.get_vacancy(record.job_id)
+        if persisted_record is None or persisted_record.status != "submitting":
+            raise PermissionError("Vacancy is not currently claimed for submission")
+        record = persisted_record
+        if self.page is None:
+            raise RuntimeError("HH client has not been started")
+
+        try:
+            await self.page.goto(record.url)
+            await self._wait_for_description(self.page, record.title)
+            if await self._response_confirmed(self.page):
+                return
+
+            response_link = self.page.locator(RESPONSE_LINK_SELECTOR).first
+            if not await _is_visible(response_link):
+                raise HHSubmissionError("HH response flow is not available")
+            await response_link.click()
+
+            resume_selector = self.page.locator(RESUME_SELECTOR).first
+            configured_resume = self.page.locator(
+                f'text="{TARGET_RESUME_NAME}"'
+            ).first
+            if await _is_visible(resume_selector):
+                await resume_selector.click()
+                if not await _is_visible(configured_resume):
+                    raise HHSubmissionError("Configured resume is not available")
+                await configured_resume.click()
+            elif not await _is_visible(configured_resume):
+                raise HHSubmissionError("Configured resume cannot be verified")
+
+            textarea = self.page.locator("textarea").first
+            try:
+                await textarea.wait_for(state="visible", timeout=3000)
+                await textarea.fill(record.cover_letter)
+            except Exception as exc:
+                raise HHSubmissionError("Cover-letter field is not available") from exc
+
+            submit = self.page.locator(SUBMIT_SELECTOR).first
+            if not await _is_visible(submit):
+                raise HHSubmissionError("HH submit button is not available")
+            await submit.click()
+            await self._wait_for_response_confirmation(self.page)
+        except PermissionError:
+            raise
+        except Exception as exc:
+            error = exc if isinstance(exc, HHSubmissionError) else HHSubmissionError(str(exc))
+            database.mark_failed(record.job_id, str(error))
+            raise error
+
+    async def process_approved(self, job_id: str) -> bool:
+        """Atomically claim an approved queue record and submit it at most once."""
+        if not database.claim_approved_vacancy(job_id):
+            return False
+        record = database.get_vacancy(job_id)
+        try:
+            await self.submit_approved(record)
+        except Exception as exc:
+            database.mark_failed(job_id, str(exc))
+            raise
+        database.mark_submitted(job_id)
+        return True
 
     async def check_chats(self, send_notification_func):
-        print("Проверка новых сообщений в чатах HH...")
+        """Forward unread employer messages without affecting vacancy submission state."""
         await self.page.goto("https://hh.ru/applicant/negotiations")
-        await asyncio.sleep(3)
-        
-        # Находим список откликов с бейджем непрочитанных сообщений (надежный поиск через filter(has=...))
-        chat_cards = await self.page.locator('div[data-qa="negotiations-item"]').filter(has=self.page.locator('span[data-qa="negotiations-item-badge"]')).all()
-        
+        chat_cards = await self.page.locator(
+            'div[data-qa="negotiations-item"]'
+        ).filter(
+            has=self.page.locator('span[data-qa="negotiations-item-badge"]')
+        ).all()
         for chat_card in chat_cards:
-            
             title_loc = chat_card.locator('a[data-qa="negotiations-item-vacancy-link"]')
-            title = await title_loc.inner_text() if await title_loc.is_visible() else "Неизвестно"
-            
-            # Переходим в чат
+            title = await _visible_text(chat_card, 'a[data-qa="negotiations-item-vacancy-link"]', "Неизвестно")
             chat_link = await title_loc.get_attribute("href")
-            if chat_link:
-                chat_page = await self.context.new_page()
-                await Stealth().apply_stealth_async(chat_page)
+            if not chat_link:
+                continue
+            chat_page = await self.context.new_page()
+            try:
                 await chat_page.goto(f"https://hh.ru{chat_link}")
-                await asyncio.sleep(3)
-                
-                # Получаем последнее сообщение
                 messages = await chat_page.locator('div[data-qa="chat-message-text"]').all()
-                if messages:
-                    last_msg = await messages[-1].inner_text()
-                    msg_id = f"{chat_link}_{len(messages)}" # Примитивный ID
-                    
-                    if not database.is_message_processed(msg_id):
-                        database.add_processed_message(msg_id, chat_link, last_msg)
-                        await send_notification_func(f"🔔 <b>Новое сообщение от работодателя!</b>\nВакансия: {title}\n\n<i>{last_msg}</i>\n<a href='https://hh.ru{chat_link}'>Перейти к чату</a>")
-                
+                if not messages:
+                    continue
+                last_msg = await messages[-1].inner_text()
+                msg_id = f"{chat_link}_{len(messages)}"
+                if not database.is_message_processed(msg_id):
+                    database.add_processed_message(msg_id, chat_link, last_msg)
+                    await send_notification_func(
+                        f"New HH message for {title}: {last_msg}\nhttps://hh.ru{chat_link}"
+                    )
+            finally:
                 await chat_page.close()
 
     async def stop(self):
