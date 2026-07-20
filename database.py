@@ -88,11 +88,14 @@ def _has_status_check(conn: sqlite3.Connection) -> bool:
     normalized = " ".join(row[0].upper().split())
     required_columns = set(_VACANCY_STORAGE_COLUMNS.split(","))
     actual_columns = {item[1] for item in conn.execute("PRAGMA table_info(vacancies)")}
-    status_match = re.search(r"CHECK\s*\(\s*STATUS\s+IN\s*\(([^)]*)\)", normalized)
-    literals = set(re.findall(r"'([^']+)'", status_match.group(1))) if status_match else set()
+    status_literals = r",\s*".join(f"'{status.upper()}'" for status in _ALLOWED_STATUSES)
+    exact_check = re.search(
+        rf"CHECK\s*\(\s*STATUS\s+IN\s*\(\s*{status_literals}\s*\)\s*\)",
+        normalized,
+    )
     return (
-        "CHECK (STATUS IN" in normalized
-        and literals == {status.upper() for status in _ALLOWED_STATUSES}
+        exact_check is not None
+        and len(re.findall(r"\bCHECK\b", normalized)) == 1
         and required_columns == actual_columns
     )
 

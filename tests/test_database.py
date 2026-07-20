@@ -241,3 +241,13 @@ def test_init_db_rebuilds_queued_extra_status_to_manual_review(tmp_path, monkeyp
     record = database.get_vacancy("q")
     assert record.status == "failed"
     assert "queued" in record.error
+
+
+def test_status_check_with_or_archived_is_not_accepted(tmp_path):
+    path = tmp_path / "or-archived.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("""CREATE TABLE vacancies (
+            job_id TEXT PRIMARY KEY, title TEXT, url TEXT, employer TEXT, salary_text TEXT,
+            location TEXT, description TEXT, relevance TEXT, cover_letter TEXT,
+            status TEXT CHECK(status IN ('discovered','pending','approved','submitting','submitted','rejected','filtered','failed') OR status='archived'))""")
+        assert not database._has_status_check(conn)
