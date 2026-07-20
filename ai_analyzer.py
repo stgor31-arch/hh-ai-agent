@@ -135,7 +135,7 @@ def validate_cover_letter(letter: str) -> None:
     if len(cyrillic) < 10 or len(cyrillic) * 2 < len(alphabetic):
         raise AIServiceError("Сопроводительное письмо должно быть на русском языке")
     lowered = text.lower()
-    banned = ("developer", "разработчик", "visionforge", "github", "евгений", "google", "python", "typescript")
+    banned = ("developer", "разработчик", "visionforge", "github", "евгений", "google", "microsoft", "python", "typescript")
     if any(marker in lowered for marker in banned):
         raise AIServiceError("Сопроводительное письмо содержит неподтвержденное утверждение")
     for claim in __import__("re").findall(r"\b\d{1,4}%", text):

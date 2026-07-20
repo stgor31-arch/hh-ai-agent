@@ -75,7 +75,7 @@ def _parse_salary_text(display: str) -> Optional[SalaryData]:
     if "€" in normalized or "eur" in normalized.lower():
         currency = "EUR"
     if not numbers:
-        return SalaryData(None, None, currency, normalized)
+        return SalaryData(None, None, currency, normalized, _salary_period(normalized))
 
     lowered = normalized.lower()
     if len(numbers) >= 2:
@@ -86,7 +86,14 @@ def _parse_salary_text(display: str) -> Optional[SalaryData]:
         lower, upper = numbers[0], None
     else:
         lower = upper = numbers[0]
-    return SalaryData(lower, upper, currency, normalized)
+    return SalaryData(lower, upper, currency, normalized, _salary_period(normalized))
+
+
+def _salary_period(display: str) -> str:
+    lowered = display.lower()
+    if any(marker in lowered for marker in ("в час", "в день", "в смен", "в неделю", "в год", "за год", "per hour", "per day", "per shift", "per week", "per year")):
+        return "unknown"
+    return "monthly"
 
 
 async def _is_visible(locator) -> bool:
@@ -223,8 +230,9 @@ class HHClient:
                 SalaryData(
                     _number(attributes["data-salary-from"]),
                     _number(attributes["data-salary-to"]),
-                    attributes["data-salary-currency"] or None,
+                    attributes["data-salary-currency"] or ("RUB" if "₽" in display or "руб" in display.lower() else None),
                     display,
+                    _salary_period(display),
                 ),
                 display,
             )

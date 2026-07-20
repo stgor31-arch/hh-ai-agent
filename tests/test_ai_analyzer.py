@@ -70,6 +70,7 @@ async def test_analysis_transport_failure_raises(monkeypatch):
         "", "I am a developer at VisionForge.\nСтанислав Городилов",
         "Готов обсудить роль.\nЕвгений",
         "This is an English cover letter.\nСтанислав Городилов",
+        "Работал в Microsoft и увеличил продажи на 900%.\nСтанислав Городилов",
     ],
 )
 async def test_cover_letter_rejects_invalid_or_invented_claims(monkeypatch, letter):

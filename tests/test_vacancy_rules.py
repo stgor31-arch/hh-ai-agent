@@ -38,3 +38,5 @@ def test_unknown_currency_or_period_is_not_invented():
     assert is_salary_eligible(SalaryData(None, 1, "KZT", "до 1 KZT"), 290_000)
     assert is_salary_eligible(SalaryData(None, 1, "BYN", "до 1 BYN"), 290_000)
     assert is_salary_eligible(SalaryData(None, 1, None, "до 1"), 290_000)
+    assert is_salary_eligible(SalaryData(None, 1, "RUB", "до 1 ₽ в час", "unknown"), 290_000)
+    assert is_salary_eligible(SalaryData(None, 1, "RUB", "до 1 ₽ в смену", "unknown"), 290_000)

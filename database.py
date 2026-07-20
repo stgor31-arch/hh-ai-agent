@@ -90,6 +90,7 @@ def _has_status_check(conn: sqlite3.Connection) -> bool:
     return (
         "CHECK (STATUS IN" in normalized
         and all(f"'{status.upper()}'" in normalized for status in _ALLOWED_STATUSES)
+        and "'QUEUED'" not in normalized
         and required_columns == actual_columns
     )
 
@@ -234,7 +235,7 @@ def save_discovered_vacancy(
                 title=excluded.title, url=excluded.url, employer=excluded.employer,
                 salary_text=excluded.salary_text, location=excluded.location,
                 description=excluded.description, error=NULL, updated_at=CURRENT_TIMESTAMP
-            WHERE vacancies.status='discovered' OR (vacancies.status='failed' AND vacancies.error LIKE 'AI:%')""",
+            WHERE vacancies.status='discovered'""",
             (job_id, title, url, employer, salary_text, location, description),
         )
         return cursor.rowcount == 1
@@ -497,7 +498,7 @@ def reconcile_interrupted_submissions() -> int:
 def is_job_applied(job_id: str) -> bool:
     with sqlite3.connect(DB_PATH) as conn:
         return conn.execute(
-            "SELECT 1 FROM vacancies WHERE job_id = ? AND status NOT IN ('discovered', 'failed')", (job_id,)
+            "SELECT 1 FROM vacancies WHERE job_id = ? AND status != 'discovered'", (job_id,)
         ).fetchone() is not None
 
 

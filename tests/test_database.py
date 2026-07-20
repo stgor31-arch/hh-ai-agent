@@ -216,3 +216,11 @@ def test_interrupted_submission_becomes_durable_manual_review(isolated_db):
     record = database.get_vacancy("42")
     assert record.status == "failed"
     assert "manual review" in record.error
+
+
+def test_failed_discovery_requires_explicit_guarded_retry(isolated_db):
+    database.save_discovered_vacancy("42", "Title", "url", "e", "", "", "d")
+    database.mark_discovery_failed("42", "AI: offline")
+    assert database.is_job_applied("42")
+    assert database.retry_failed_discovery("42")
+    assert not database.is_job_applied("42")

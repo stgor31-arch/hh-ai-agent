@@ -8,6 +8,7 @@ class SalaryData:
     upper: Optional[int]
     currency: Optional[str]
     display: str
+    period: Optional[str] = "monthly"
 
 
 @dataclass(frozen=True)
@@ -22,9 +23,7 @@ class VacancyData:
 
 
 def is_salary_eligible(salary: Optional[SalaryData], minimum_rub: int) -> bool:
-    if salary is None or salary.currency not in ("RUR", "RUB"):
-        return True
-    if any(marker in salary.display.lower() for marker in ("в неделю", "в год", "за год", "weekly", "yearly", "per week", "per year")):
+    if salary is None or salary.currency not in ("RUR", "RUB") or salary.period != "monthly":
         return True
     if salary.upper is not None:
         return salary.upper >= minimum_rub
