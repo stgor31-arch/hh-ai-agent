@@ -1,4 +1,5 @@
 import os
+import re
 import sqlite3
 from dataclasses import dataclass
 from typing import Optional
@@ -87,10 +88,11 @@ def _has_status_check(conn: sqlite3.Connection) -> bool:
     normalized = " ".join(row[0].upper().split())
     required_columns = set(_VACANCY_STORAGE_COLUMNS.split(","))
     actual_columns = {item[1] for item in conn.execute("PRAGMA table_info(vacancies)")}
+    status_match = re.search(r"CHECK\s*\(\s*STATUS\s+IN\s*\(([^)]*)\)", normalized)
+    literals = set(re.findall(r"'([^']+)'", status_match.group(1))) if status_match else set()
     return (
         "CHECK (STATUS IN" in normalized
-        and all(f"'{status.upper()}'" in normalized for status in _ALLOWED_STATUSES)
-        and "'QUEUED'" not in normalized
+        and literals == {status.upper() for status in _ALLOWED_STATUSES}
         and required_columns == actual_columns
     )
 
@@ -474,7 +476,7 @@ def _transition(job_id: str, from_status: str, to_status: str, error: Optional[s
 
 
 def mark_submitted(job_id: str) -> None:
-    _transition(job_id, "submitting", "submitted", error=None)
+    mark_submitted_with_notification(job_id, f"✅ Отклик отправлен: {job_id}")
 
 
 def mark_submitted_with_notification(job_id: str, text: str) -> bool:
@@ -489,7 +491,12 @@ def mark_submitted_with_notification(job_id: str, text: str) -> bool:
 
 
 def mark_failed(job_id: str, error: str) -> None:
-    _transition(job_id, "submitting", "failed", error=error[:1000])
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE vacancies SET status='failed', error=?, notification_pending=1, notification_text=?, "
+            "updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND status='submitting'",
+            (error[:1000], f"❌ Не удалось отправить отклик: {job_id}", job_id),
+        )
 
 
 def reconcile_interrupted_submissions() -> int:

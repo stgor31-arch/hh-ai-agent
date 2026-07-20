@@ -91,4 +91,6 @@ async def test_cover_letter_accepts_russian_text_with_required_signature(monkeyp
 
     monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
 
-    assert "ключевыми" in await ai_analyzer.generate_cover_letter("National KAM", "JBP")
+    result = await ai_analyzer.generate_cover_letter("National KAM", "JBP")
+    assert "ключевыми" in result
+    assert "Буду рад" in result

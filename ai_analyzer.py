@@ -140,7 +140,16 @@ async def generate_cover_letter(vacancy_title: str, vacancy_description: str) ->
     except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise AIServiceError("Некорректное доказательное письмо от AI") from exc
     validate_cover_letter(letter)
-    return letter
+    return render_evidenced_cover_letter(evidence_ids)
+
+
+def render_evidenced_cover_letter(evidence_ids: list[str]) -> str:
+    """Render factual claims solely from approved evidence, never model prose."""
+    facts = "; ".join(PROFILE_EVIDENCE[item] for item in evidence_ids)
+    return (
+        "Буду рад обсудить, как мой релевантный опыт может быть полезен вашей команде: "
+        f"{facts}.\nСтанислав Городилов"
+    )
 
 
 def validate_cover_letter(letter: str) -> None:
@@ -157,12 +166,14 @@ def validate_cover_letter(letter: str) -> None:
     if len(cyrillic) < 10 or len(cyrillic) * 2 < len(alphabetic):
         raise AIServiceError("Сопроводительное письмо должно быть на русском языке")
     lowered = text.lower()
-    banned = ("developer", "разработчик", "visionforge", "github", "евгений", "google", "microsoft", "python", "typescript")
+    banned = ("developer", "разработчик", "visionforge", "github", "евгений", "google", "microsoft", "amazon", "python", "typescript")
     if any(marker in lowered for marker in banned):
         raise AIServiceError("Сопроводительное письмо содержит неподтвержденное утверждение")
     for claim in __import__("re").findall(r"\b\d{1,4}%", text):
         if claim not in {"40%", "3%"}:
             raise AIServiceError("Сопроводительное письмо содержит неподтвержденный показатель")
+    if any(marker in lowered for marker in ("10 лет", "3x", "в три раза")):
+        raise AIServiceError("Сопроводительное письмо содержит неподтвержденный факт")
 
 
 async def is_vacancy_suitable(vacancy_title: str, vacancy_description: str) -> bool:

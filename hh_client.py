@@ -91,7 +91,7 @@ def _parse_salary_text(display: str) -> Optional[SalaryData]:
 
 def _salary_period(display: str) -> str:
     lowered = display.lower()
-    if any(marker in lowered for marker in ("в час", "в день", "в смен", "в неделю", "в год", "за год", "per hour", "per day", "per shift", "per week", "per year")):
+    if any(marker in lowered for marker in ("в час", "за час", "в день", "за день", "в смен", "за смен", "в неделю", "в год", "за год", "per hour", "per day", "per shift", "per week", "per year")):
         return "unknown"
     return "monthly"
 
