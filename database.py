@@ -63,7 +63,10 @@ def init_db():
                 description TEXT NOT NULL,
                 relevance TEXT NOT NULL,
                 cover_letter TEXT NOT NULL,
-                status TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN (
+                    'discovered', 'pending', 'approved', 'submitting', 'submitted',
+                    'rejected', 'filtered', 'failed'
+                )),
                 error TEXT,
                 telegram_chat_id TEXT,
                 telegram_message_id INTEGER,
