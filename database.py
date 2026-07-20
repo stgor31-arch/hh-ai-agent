@@ -1,61 +1,224 @@
-import sqlite3
 import os
+import sqlite3
+from dataclasses import dataclass
+from typing import Optional
+
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "agent.db")
 
+
+@dataclass(frozen=True)
+class VacancyRecord:
+    job_id: str
+    title: str
+    url: str
+    employer: str
+    salary_text: str
+    location: str
+    description: str
+    relevance: str
+    cover_letter: str
+    status: str
+    error: Optional[str]
+
+
+_VACANCY_COLUMNS = (
+    "job_id,title,url,employer,salary_text,location,description,relevance,"
+    "cover_letter,status,error"
+)
+
+
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    # Таблица для откликнутых вакансий
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS applied_jobs (
-            id TEXT PRIMARY KEY,
-            title TEXT,
-            url TEXT,
-            applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    with sqlite3.connect(DB_PATH) as conn:
+        # Таблица для откликнутых вакансий оставлена для обратной совместимости.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS applied_jobs (
+                id TEXT PRIMARY KEY,
+                title TEXT,
+                url TEXT,
+                applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
         )
-    """)
-    # Таблица для истории сообщений чатов
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS chat_messages (
-            msg_id TEXT PRIMARY KEY,
-            chat_id TEXT,
-            text TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                msg_id TEXT PRIMARY KEY,
+                chat_id TEXT,
+                text TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
         )
-    """)
-    conn.commit()
-    conn.close()
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS vacancies (
+                job_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                employer TEXT NOT NULL,
+                salary_text TEXT NOT NULL,
+                location TEXT NOT NULL,
+                description TEXT NOT NULL,
+                relevance TEXT NOT NULL,
+                cover_letter TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT,
+                telegram_chat_id TEXT,
+                telegram_message_id INTEGER,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+
+def save_pending_vacancy(
+    job_id: str,
+    title: str,
+    url: str,
+    employer: str,
+    salary_text: str,
+    location: str,
+    description: str,
+    relevance: str,
+    cover_letter: str,
+) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            """
+            INSERT OR IGNORE INTO vacancies (
+                job_id, title, url, employer, salary_text, location, description,
+                relevance, cover_letter, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+            """,
+            (
+                job_id,
+                title,
+                url,
+                employer,
+                salary_text,
+                location,
+                description,
+                relevance,
+                cover_letter,
+            ),
+        )
+        return cursor.rowcount == 1
+
+
+def save_filtered_vacancy(job_id: str, title: str, url: str, reason: str) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            """
+            INSERT OR IGNORE INTO vacancies (
+                job_id, title, url, employer, salary_text, location, description,
+                relevance, cover_letter, status, error
+            ) VALUES (?, ?, ?, '', '', '', '', '', '', 'filtered', ?)
+            """,
+            (job_id, title, url, reason[:1000]),
+        )
+        return cursor.rowcount == 1
+
+
+def get_vacancy(job_id: str) -> Optional[VacancyRecord]:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            f"SELECT {_VACANCY_COLUMNS} FROM vacancies WHERE job_id=?", (job_id,)
+        ).fetchone()
+        return VacancyRecord(**dict(row)) if row else None
+
+
+def record_decision(job_id: str, decision: str) -> bool:
+    if decision not in {"approved", "rejected"}:
+        raise ValueError("Unsupported decision")
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "UPDATE vacancies SET status=?, updated_at=CURRENT_TIMESTAMP "
+            "WHERE job_id=? AND status='pending'",
+            (decision, job_id),
+        )
+        return cursor.rowcount == 1
+
+
+def claim_approved_vacancy(job_id: str) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "UPDATE vacancies SET status='submitting', updated_at=CURRENT_TIMESTAMP "
+            "WHERE job_id=? AND status='approved'",
+            (job_id,),
+        )
+        return cursor.rowcount == 1
+
+
+def list_approved_vacancies() -> list[VacancyRecord]:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            f"SELECT {_VACANCY_COLUMNS} FROM vacancies "
+            "WHERE status='approved' ORDER BY created_at"
+        )
+        return [VacancyRecord(**dict(row)) for row in rows]
+
+
+def set_telegram_message(job_id: str, chat_id: str, message_id: int) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE vacancies SET telegram_chat_id=?, telegram_message_id=?, "
+            "updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND status='pending'",
+            (chat_id, message_id, job_id),
+        )
+
+
+def _transition(job_id: str, from_status: str, to_status: str, error: Optional[str]) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "UPDATE vacancies SET status=?, error=?, updated_at=CURRENT_TIMESTAMP "
+            "WHERE job_id=? AND status=?",
+            (to_status, error, job_id, from_status),
+        )
+        return cursor.rowcount == 1
+
+
+def mark_submitted(job_id: str) -> None:
+    _transition(job_id, "submitting", "submitted", error=None)
+
+
+def mark_failed(job_id: str, error: str) -> None:
+    _transition(job_id, "submitting", "failed", error=error[:1000])
+
 
 def is_job_applied(job_id: str) -> bool:
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM applied_jobs WHERE id = ?", (job_id,))
-    result = cursor.fetchone()
-    conn.close()
-    return result is not None
+    with sqlite3.connect(DB_PATH) as conn:
+        return conn.execute(
+            "SELECT 1 FROM vacancies WHERE job_id = ?", (job_id,)
+        ).fetchone() is not None
+
 
 def add_applied_job(job_id: str, title: str, url: str):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("INSERT INTO applied_jobs (id, title, url) VALUES (?, ?, ?)", (job_id, title, url))
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO applied_jobs (id, title, url) VALUES (?, ?, ?)",
+            (job_id, title, url),
+        )
+
 
 def is_message_processed(msg_id: str) -> bool:
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM chat_messages WHERE msg_id = ?", (msg_id,))
-    result = cursor.fetchone()
-    conn.close()
-    return result is not None
+    with sqlite3.connect(DB_PATH) as conn:
+        return conn.execute(
+            "SELECT 1 FROM chat_messages WHERE msg_id = ?", (msg_id,)
+        ).fetchone() is not None
+
 
 def add_processed_message(msg_id: str, chat_id: str, text: str):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("INSERT INTO chat_messages (msg_id, chat_id, text) VALUES (?, ?, ?)", (msg_id, chat_id, text))
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO chat_messages (msg_id, chat_id, text) VALUES (?, ?, ?)",
+            (msg_id, chat_id, text),
+        )
+
 
 if __name__ == "__main__":
     init_db()
