@@ -117,9 +117,9 @@ async def test_authorized_decision_updates_card_status_and_removes_buttons(
     assert len(message.text_edits) == 1
     assert status_text in message.text_edits[0][0]
     assert "National KAM" in message.text_edits[0][0]
-    assert message.text_edits[0][1] == {"parse_mode": "HTML", "disable_web_page_preview": True}
+    assert message.text_edits[0][1] == {"parse_mode": "HTML", "disable_web_page_preview": True, "reply_markup": None}
     assert message.edited_to is None
-    assert message.edits == 1
+    assert message.edits == 0
 
 
 @pytest.mark.asyncio
@@ -146,7 +146,7 @@ async def test_repeated_callback_is_inert(isolated_db, monkeypatch):
     assert len(message.text_edits) == 1
     assert "Одобрено" in message.text_edits[0][0]
     assert message.edited_to is None
-    assert message.edits == 1
+    assert message.edits == 0
 
 
 @pytest.mark.asyncio
@@ -167,7 +167,7 @@ async def test_long_cover_letter_is_sent_in_safe_sized_messages_and_card_is_stor
 
     assert len(calls) > 1
     assert all(len(call["text"]) <= tg_bot.TELEGRAM_MESSAGE_LIMIT for call in calls)
-    assert calls[0]["reply_markup"].inline_keyboard[0][0].callback_data == "vacancy:approve:42"
+    assert calls[-1]["reply_markup"].inline_keyboard[0][0].callback_data == "vacancy:approve:42"
     assert all("<&>" not in call["text"] for call in calls)
 
     with database.sqlite3.connect(isolated_db) as conn:
@@ -221,13 +221,9 @@ async def test_pending_decision_ui_sync_retries_after_edit_failure(isolated_db, 
     async def edit_text(**kwargs):
         calls.append(("text", kwargs))
 
-    async def edit_markup(**kwargs):
-        calls.append(("markup", kwargs))
-
     monkeypatch.setattr(tg_bot.bot, "edit_message_text", edit_text)
-    monkeypatch.setattr(tg_bot.bot, "edit_message_reply_markup", edit_markup)
 
     await tg_bot.retry_pending_telegram_sync()
 
-    assert [kind for kind, _ in calls] == ["text", "markup"]
+    assert [kind for kind, _ in calls] == ["text"]
     assert not database.has_telegram_status_pending("42")

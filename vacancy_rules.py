@@ -24,6 +24,8 @@ class VacancyData:
 def is_salary_eligible(salary: Optional[SalaryData], minimum_rub: int) -> bool:
     if salary is None or salary.currency not in ("RUR", "RUB"):
         return True
+    if any(marker in salary.display.lower() for marker in ("в неделю", "в год", "за год", "weekly", "yearly", "per week", "per year")):
+        return True
     if salary.upper is not None:
         return salary.upper >= minimum_rub
     return True

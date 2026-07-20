@@ -155,6 +155,16 @@ async def submission_loop(client: HHClient) -> None:
     """Submit only records explicitly approved by the Telegram owner."""
     while True:
         try:
+            pending_notifications = database.list_pending_notifications()
+        except Exception:
+            pending_notifications = []
+        for job_id, text in pending_notifications:
+            try:
+                await send_notification(text)
+            except Exception:
+                continue
+            database.clear_pending_notification(job_id)
+        try:
             approved_records = database.list_approved_vacancies()
         except Exception:
             print("Approved vacancy queue is unavailable; retrying shortly.")
@@ -164,19 +174,19 @@ async def submission_loop(client: HHClient) -> None:
             try:
                 submitted = await client.process_approved(record.job_id)
                 if submitted:
-                    await send_notification(
-                        f"✅ Отклик отправлен: {html.escape(record.title)}"
-                    )
+                    success_text = f"✅ Отклик отправлен: {html.escape(record.title)}"
+                    try:
+                        await send_notification(success_text)
+                    except Exception:
+                        database.queue_notification(record.job_id, success_text)
             except asyncio.CancelledError:
                 raise
             except Exception:
+                failure_text = "❌ Не удалось отправить отклик: " f"{html.escape(record.title)}"
                 try:
-                    await send_notification(
-                        "❌ Не удалось отправить отклик: "
-                        f"{html.escape(record.title)}"
-                    )
+                    await send_notification(failure_text)
                 except Exception:
-                    print("Could not deliver the submission-failure notification.")
+                    database.queue_notification(record.job_id, failure_text)
         await asyncio.sleep(2)
 
 

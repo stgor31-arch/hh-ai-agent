@@ -123,6 +123,10 @@ async def send_vacancy_for_approval(record: database.VacancyRecord) -> None:
             disable_web_page_preview=True,
         )
     else:
+        cursor = database.get_delivery_cursor(record.job_id)
+        for index, cover_message in enumerate(cover_messages[cursor:], start=cursor):
+            await bot.send_message(chat_id=TG_USER_ID, text=cover_message, parse_mode="HTML")
+            database.set_delivery_cursor(record.job_id, index + 1)
         card_message = await bot.send_message(
             chat_id=TG_USER_ID,
             text=card,
@@ -130,10 +134,6 @@ async def send_vacancy_for_approval(record: database.VacancyRecord) -> None:
             reply_markup=markup,
             disable_web_page_preview=True,
         )
-
-    if send_cover_separately:
-        for cover_message in cover_messages:
-            await bot.send_message(chat_id=TG_USER_ID, text=cover_message, parse_mode="HTML")
     database.set_telegram_message(
         record.job_id, str(card_message.chat.id), card_message.message_id
     )
@@ -148,14 +148,12 @@ def _decision_card(record: database.VacancyRecord, decision_status: str = None) 
 async def _sync_decision_card(record: database.VacancyRecord, message=None, chat_id=None, message_id=None, decision_status=None) -> None:
     text = _decision_card(record, decision_status)
     if message is not None:
-        await message.edit_text(text, parse_mode="HTML", disable_web_page_preview=True)
-        await message.edit_reply_markup(reply_markup=None)
+        await message.edit_text(text, parse_mode="HTML", disable_web_page_preview=True, reply_markup=None)
         return
     await bot.edit_message_text(
         chat_id=chat_id, message_id=message_id, text=text,
-        parse_mode="HTML", disable_web_page_preview=True,
+        parse_mode="HTML", disable_web_page_preview=True, reply_markup=None,
     )
-    await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
 
 
 async def retry_pending_telegram_sync() -> None:

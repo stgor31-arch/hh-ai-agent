@@ -30,6 +30,7 @@ _VACANCY_STORAGE_COLUMNS = (
     "job_id,title,url,employer,salary_text,location,description,relevance,"
     "cover_letter,status,error,telegram_chat_id,telegram_message_id,"
     "telegram_status_pending,telegram_status_chat_id,telegram_status_message_id,"
+    "notification_pending,notification_text,delivery_cursor,"
     "created_at,updated_at"
 )
 _ALLOWED_STATUSES = (
@@ -67,6 +68,9 @@ def _create_vacancies_table(conn: sqlite3.Connection) -> None:
             telegram_status_pending TEXT,
             telegram_status_chat_id TEXT,
             telegram_status_message_id INTEGER,
+            notification_pending INTEGER NOT NULL DEFAULT 0,
+            notification_text TEXT,
+            delivery_cursor INTEGER NOT NULL DEFAULT 0,
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
@@ -117,6 +121,10 @@ def _migrate_vacancies_status_constraint(conn: sqlite3.Connection) -> None:
             elif column in {"created_at", "updated_at"}:
                 expressions.append("CURRENT_TIMESTAMP")
             elif column == "error" or column.startswith("telegram_"):
+                expressions.append("NULL")
+            elif column in {"notification_pending", "delivery_cursor"}:
+                expressions.append("0")
+            elif column == "notification_text":
                 expressions.append("NULL")
             else:
                 expressions.append("''")
@@ -221,7 +229,12 @@ def save_discovered_vacancy(
             """INSERT OR IGNORE INTO vacancies (
                 job_id, title, url, employer, salary_text, location, description,
                 relevance, cover_letter, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', 'discovered')""",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', 'discovered')
+            ON CONFLICT(job_id) DO UPDATE SET
+                title=excluded.title, url=excluded.url, employer=excluded.employer,
+                salary_text=excluded.salary_text, location=excluded.location,
+                description=excluded.description, error=NULL, updated_at=CURRENT_TIMESTAMP
+            WHERE vacancies.status='discovered' OR (vacancies.status='failed' AND vacancies.error LIKE 'AI:%')""",
             (job_id, title, url, employer, salary_text, location, description),
         )
         return cursor.rowcount == 1
@@ -396,6 +409,43 @@ def list_telegram_status_pending() -> list[tuple[VacancyRecord, str, str, int]]:
         ]
 
 
+def queue_notification(job_id: str, text: str) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE vacancies SET notification_pending=1, notification_text=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=?",
+            (text[:4000], job_id),
+        )
+
+
+def list_pending_notifications() -> list[tuple[str, str]]:
+    with sqlite3.connect(DB_PATH) as conn:
+        return conn.execute(
+            "SELECT job_id, notification_text FROM vacancies WHERE notification_pending=1 ORDER BY updated_at"
+        ).fetchall()
+
+
+def clear_pending_notification(job_id: str) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE vacancies SET notification_pending=0, notification_text=NULL, updated_at=CURRENT_TIMESTAMP WHERE job_id=?",
+            (job_id,),
+        )
+
+
+def get_delivery_cursor(job_id: str) -> int:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT delivery_cursor FROM vacancies WHERE job_id=?", (job_id,)).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+
+
+def set_delivery_cursor(job_id: str, cursor: int) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE vacancies SET delivery_cursor=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND status='pending'",
+            (cursor, job_id),
+        )
+
+
 def _transition(job_id: str, from_status: str, to_status: str, error: Optional[str]) -> bool:
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.execute(
@@ -428,7 +478,7 @@ def reconcile_interrupted_submissions() -> int:
 def is_job_applied(job_id: str) -> bool:
     with sqlite3.connect(DB_PATH) as conn:
         return conn.execute(
-            "SELECT 1 FROM vacancies WHERE job_id = ?", (job_id,)
+            "SELECT 1 FROM vacancies WHERE job_id = ? AND status NOT IN ('discovered', 'failed')", (job_id,)
         ).fetchone() is not None
 
 
