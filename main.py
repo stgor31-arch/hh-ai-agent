@@ -1,9 +1,18 @@
 import asyncio
 import html
+from urllib.parse import urlsplit, urlunsplit
 
+import aiohttp
 import database
-from config import SEARCH_INTERVAL_SECONDS, TG_BOT_TOKEN, TG_USER_ID
+from config import (
+    OLLAMA_MODEL,
+    OLLAMA_URL,
+    SEARCH_INTERVAL_SECONDS,
+    TG_BOT_TOKEN,
+    TG_USER_ID,
+)
 from hh_client import HHClient
+from playwright.async_api import async_playwright
 
 
 _TELEGRAM_TOKEN_PLACEHOLDERS = {"YOUR_BOT_TOKEN_HERE", "your_bot_token_here"}
@@ -52,6 +61,68 @@ def validate_startup() -> None:
         raise RuntimeError("Telegram user ID is not configured")
 
 
+def _ollama_tags_url() -> str:
+    parsed = urlsplit(OLLAMA_URL)
+    if not parsed.scheme or not parsed.netloc:
+        raise RuntimeError("Ollama URL is not configured")
+    return urlunsplit((parsed.scheme, parsed.netloc, "/api/tags", "", ""))
+
+
+def _configured_model_is_available(data) -> bool:
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, list):
+        return False
+
+    for model in models:
+        name = model.get("name") if isinstance(model, dict) else None
+        if not isinstance(name, str):
+            continue
+        if name == OLLAMA_MODEL or name.split(":", 1)[0] == OLLAMA_MODEL:
+            return True
+    return False
+
+
+async def validate_runtime_dependencies() -> None:
+    """Prove the configured Ollama model and Chromium are usable before startup."""
+    try:
+        timeout = aiohttp.ClientTimeout(total=5)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(_ollama_tags_url()) as response:
+                if response.status != 200:
+                    raise RuntimeError("Ollama model list is unavailable")
+                data = await response.json()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise RuntimeError("Ollama is unavailable or not ready") from exc
+
+    if not _configured_model_is_available(data):
+        raise RuntimeError("Configured Ollama model is not available")
+
+    playwright = None
+    browser = None
+    try:
+        playwright = await async_playwright().start()
+        browser = await playwright.chromium.launch(headless=True)
+        await browser.close()
+        browser = None
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise RuntimeError("Chromium is unavailable or cannot launch") from exc
+    finally:
+        if browser is not None:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+        if playwright is not None:
+            try:
+                await playwright.stop()
+            except Exception:
+                pass
+
+
 async def search_loop(client: HHClient) -> None:
     """Collect suitable vacancies and send cards; never submit an HH response."""
     while True:
@@ -96,6 +167,7 @@ async def submission_loop(client: HHClient) -> None:
 async def main() -> None:
     """Start the approval-only workflow and close every session on shutdown."""
     validate_startup()
+    await validate_runtime_dependencies()
     global bot
     from tg_bot import bot as telegram_bot
 
