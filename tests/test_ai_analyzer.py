@@ -1,0 +1,31 @@
+import pytest
+
+import ai_analyzer
+
+
+def test_cover_letter_prompt_has_correct_identity():
+    prompt = ai_analyzer.build_cover_letter_prompt("National KAM", "JBP и сети")
+
+    assert "Станислав Городилов" in prompt
+    assert "VisionForge" not in prompt
+    assert "Евгений" not in prompt
+    assert "не придумывай" in prompt.lower()
+
+
+def test_analysis_prompt_targets_commercial_leadership():
+    prompt = ai_analyzer.build_analysis_prompt("Директор по продажам", "FMCG")
+
+    assert "ключев" in prompt.lower()
+    assert "commercial" in prompt.lower()
+    assert "написанием кода" not in prompt.lower()
+
+
+@pytest.mark.asyncio
+async def test_model_failure_raises_instead_of_creating_fallback(monkeypatch):
+    async def fail(*args, **kwargs):
+        raise OSError("offline")
+
+    monkeypatch.setattr(ai_analyzer, "_call_ollama", fail)
+
+    with pytest.raises(ai_analyzer.AIServiceError):
+        await ai_analyzer.generate_cover_letter("National KAM", "JBP")
