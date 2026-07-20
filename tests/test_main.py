@@ -308,6 +308,9 @@ async def test_main_closes_telegram_session_when_browser_shutdown_fails(monkeypa
             events.append("login")
             return True
 
+        async def reconcile_interrupted_submissions(self):
+            events.append("reconcile")
+
         async def stop(self):
             events.append("browser-stop")
             raise RuntimeError("browser close failed")

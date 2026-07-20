@@ -28,7 +28,9 @@ _VACANCY_COLUMNS = (
 )
 _VACANCY_STORAGE_COLUMNS = (
     "job_id,title,url,employer,salary_text,location,description,relevance,"
-    "cover_letter,status,error,telegram_chat_id,telegram_message_id,created_at,updated_at"
+    "cover_letter,status,error,telegram_chat_id,telegram_message_id,"
+    "telegram_status_pending,telegram_status_chat_id,telegram_status_message_id,"
+    "created_at,updated_at"
 )
 _ALLOWED_STATUSES = (
     "discovered",
@@ -62,6 +64,9 @@ def _create_vacancies_table(conn: sqlite3.Connection) -> None:
             error TEXT,
             telegram_chat_id TEXT,
             telegram_message_id INTEGER,
+            telegram_status_pending TEXT,
+            telegram_status_chat_id TEXT,
+            telegram_status_message_id INTEGER,
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
@@ -318,6 +323,15 @@ def list_approved_vacancies() -> list[VacancyRecord]:
         return [VacancyRecord(**dict(row)) for row in rows]
 
 
+def list_submitting_vacancies() -> list[VacancyRecord]:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            f"SELECT {_VACANCY_COLUMNS} FROM vacancies WHERE status='submitting' ORDER BY updated_at"
+        )
+        return [VacancyRecord(**dict(row)) for row in rows]
+
+
 def list_pending_vacancies_without_telegram() -> list[VacancyRecord]:
     """Return approval cards that were saved but never acknowledged by Telegram."""
     with sqlite3.connect(DB_PATH) as conn:
@@ -336,6 +350,50 @@ def set_telegram_message(job_id: str, chat_id: str, message_id: int) -> None:
             "updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND status='pending'",
             (chat_id, message_id, job_id),
         )
+
+
+def mark_telegram_status_pending(
+    job_id: str, status: str, chat_id: str, message_id: int
+) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE vacancies SET telegram_status_pending=?, telegram_status_chat_id=?, "
+            "telegram_status_message_id=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=?",
+            (status, str(chat_id), message_id, job_id),
+        )
+
+
+def clear_telegram_status_pending(job_id: str) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE vacancies SET telegram_status_pending=NULL, telegram_status_chat_id=NULL, "
+            "telegram_status_message_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE job_id=?",
+            (job_id,),
+        )
+
+
+def has_telegram_status_pending(job_id: str) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        return conn.execute(
+            "SELECT 1 FROM vacancies WHERE job_id=? AND telegram_status_pending IS NOT NULL",
+            (job_id,),
+        ).fetchone() is not None
+
+
+def list_telegram_status_pending() -> list[tuple[VacancyRecord, str, str, int]]:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            f"SELECT {_VACANCY_COLUMNS}, telegram_status_pending, telegram_status_chat_id, "
+            "telegram_status_message_id FROM vacancies "
+            "WHERE telegram_status_pending IS NOT NULL ORDER BY updated_at"
+        ).fetchall()
+        return [
+            (VacancyRecord(**{key: row[key] for key in _VACANCY_COLUMNS.split(',')}),
+             row["telegram_status_pending"], row["telegram_status_chat_id"],
+             row["telegram_status_message_id"])
+            for row in rows
+        ]
 
 
 def _transition(job_id: str, from_status: str, to_status: str, error: Optional[str]) -> bool:

@@ -209,3 +209,25 @@ async def test_telegram_preflight_requires_owner_chat(monkeypatch):
     monkeypatch.setattr(tg_bot.bot, "get_me", get_me)
     monkeypatch.setattr(tg_bot.bot, "get_chat", get_chat)
     await tg_bot.validate_telegram_delivery()
+
+
+@pytest.mark.asyncio
+async def test_pending_decision_ui_sync_retries_after_edit_failure(isolated_db, monkeypatch):
+    database.save_pending_vacancy(**pending())
+    assert database.record_decision("42", "approved")
+    database.mark_telegram_status_pending("42", "approved", "123", 777)
+    calls = []
+
+    async def edit_text(**kwargs):
+        calls.append(("text", kwargs))
+
+    async def edit_markup(**kwargs):
+        calls.append(("markup", kwargs))
+
+    monkeypatch.setattr(tg_bot.bot, "edit_message_text", edit_text)
+    monkeypatch.setattr(tg_bot.bot, "edit_message_reply_markup", edit_markup)
+
+    await tg_bot.retry_pending_telegram_sync()
+
+    assert [kind for kind, _ in calls] == ["text", "markup"]
+    assert not database.has_telegram_status_pending("42")

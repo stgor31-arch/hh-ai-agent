@@ -139,6 +139,35 @@ async def send_vacancy_for_approval(record: database.VacancyRecord) -> None:
     )
 
 
+def _decision_card(record: database.VacancyRecord) -> str:
+    card, _ = build_vacancy_card(record)
+    status = "✅ <b>Одобрено</b>" if record.status == "approved" else "❌ <b>Пропущено</b>"
+    return f"{status}\n\n{card}"
+
+
+async def _sync_decision_card(record: database.VacancyRecord, message=None, chat_id=None, message_id=None) -> None:
+    text = _decision_card(record)
+    if message is not None:
+        await message.edit_text(text, parse_mode="HTML", disable_web_page_preview=True)
+        await message.edit_reply_markup(reply_markup=None)
+        return
+    await bot.edit_message_text(
+        chat_id=chat_id, message_id=message_id, text=text,
+        parse_mode="HTML", disable_web_page_preview=True,
+    )
+    await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
+
+
+async def retry_pending_telegram_sync() -> None:
+    """Repair committed Telegram decisions whose UI update previously failed."""
+    for record, _status, chat_id, message_id in database.list_telegram_status_pending():
+        try:
+            await _sync_decision_card(record, chat_id=chat_id, message_id=message_id)
+        except Exception:
+            continue
+        database.clear_telegram_status_pending(record.job_id)
+
+
 @dp.callback_query(F.data.startswith("vacancy:"))
 async def handle_vacancy_decision(callback: CallbackQuery):
     """Applies a single owner-authorized decision to a pending vacancy."""
@@ -152,24 +181,36 @@ async def handle_vacancy_decision(callback: CallbackQuery):
         if len(parts) == 3 and parts[0] == "vacancy"
         else None
     )
-    if decision is None or not database.record_decision(parts[2], decision):
+    if decision is None:
+        await callback.answer("Решение уже обработано", show_alert=True)
+        return
+
+    changed = database.record_decision(parts[2], decision)
+    record = database.get_vacancy(parts[2])
+    if not changed:
+        if record is not None and callback.message is not None and database.has_telegram_status_pending(record.job_id):
+            try:
+                await _sync_decision_card(record, message=callback.message)
+            except Exception:
+                await callback.answer("Решение уже обработано", show_alert=True)
+                return
+            database.clear_telegram_status_pending(record.job_id)
         await callback.answer("Решение уже обработано", show_alert=True)
         return
 
     await callback.answer(
         "Отклик поставлен в очередь" if decision == "approved" else "Вакансия пропущена"
     )
-    if callback.message is not None:
-        record = database.get_vacancy(parts[2])
-        if record is not None:
-            card, _ = build_vacancy_card(record)
-            status = "✅ <b>Одобрено</b>" if decision == "approved" else "❌ <b>Пропущено</b>"
-            await callback.message.edit_text(
-                f"{status}\n\n{card}",
-                parse_mode="HTML",
-                disable_web_page_preview=True,
-            )
-        await callback.message.edit_reply_markup(reply_markup=None)
+    if record is not None and callback.message is not None:
+        chat_id = getattr(getattr(callback.message, "chat", None), "id", TG_USER_ID)
+        message_id = getattr(callback.message, "message_id", None)
+        if message_id is not None:
+            database.mark_telegram_status_pending(record.job_id, record.status, chat_id, message_id)
+        try:
+            await _sync_decision_card(record, message=callback.message)
+        except Exception:
+            return
+        database.clear_telegram_status_pending(record.job_id)
 
 
 async def send_notification(text: str):

@@ -420,6 +420,23 @@ class HHClient:
         database.mark_submitted(job_id)
         return True
 
+    async def reconcile_interrupted_submissions(self) -> None:
+        """Resolve a restart-interrupted response without ever clicking submit again."""
+        for record in database.list_submitting_vacancies():
+            try:
+                async with self._page_lock:
+                    await self.page.goto(record.url)
+                    await self._wait_for_description(self.page, record.title)
+                    confirmed = await self._response_confirmed(self.page)
+            except Exception:
+                confirmed = False
+            if confirmed:
+                database.mark_submitted(record.job_id)
+            else:
+                database.mark_failed(
+                    record.job_id, "Interrupted submission requires manual review"
+                )
+
     async def check_chats(self, send_notification_func):
         """Forward unread employer messages without affecting vacancy submission state."""
         await self.page.goto("https://hh.ru/applicant/negotiations")

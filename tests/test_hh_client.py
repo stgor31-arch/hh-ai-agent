@@ -504,3 +504,34 @@ async def test_first_login_does_not_save_state_until_hh_is_authenticated(monkeyp
     assert not await client.login_if_needed()
     assert client.context.saved == []
     assert not state_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_submission_uses_hh_marker_without_duplicate_click(isolated_db):
+    database.save_pending_vacancy(**pending())
+    assert database.record_decision("42", "approved")
+    assert database.claim_approved_vacancy("42")
+    client = HHClient()
+    client.page = SubmissionPage()
+    client.page.success = True
+
+    await client.reconcile_interrupted_submissions()
+
+    assert database.get_vacancy("42").status == "submitted"
+    assert client.page.submit.clicks == 0
+
+
+@pytest.mark.asyncio
+async def test_interrupted_submission_without_hh_marker_requires_manual_review(isolated_db):
+    database.save_pending_vacancy(**pending())
+    assert database.record_decision("42", "approved")
+    assert database.claim_approved_vacancy("42")
+    client = HHClient()
+    client.page = SubmissionPage()
+
+    await client.reconcile_interrupted_submissions()
+
+    record = database.get_vacancy("42")
+    assert record.status == "failed"
+    assert "manual review" in record.error
+    assert client.page.submit.clicks == 0

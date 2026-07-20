@@ -50,6 +50,12 @@ async def validate_telegram_delivery() -> None:
     await validate_delivery()
 
 
+async def retry_pending_telegram_sync() -> None:
+    from tg_bot import retry_pending_telegram_sync as retry_sync
+
+    await retry_sync()
+
+
 def validate_startup() -> None:
     """Reject placeholder Telegram settings before opening the HH browser."""
     token = str(TG_BOT_TOKEN or "").strip()
@@ -133,6 +139,10 @@ async def search_loop(client: HHClient) -> None:
     """Collect suitable vacancies and send cards; never submit an HH response."""
     while True:
         try:
+            await retry_pending_telegram_sync()
+        except Exception:
+            print("Telegram status sync will retry shortly.")
+        try:
             await client.collect_vacancies(send_vacancy_for_approval)
         except asyncio.CancelledError:
             raise
@@ -180,7 +190,6 @@ async def main() -> None:
 
     bot = telegram_bot
     database.init_db()
-    database.reconcile_interrupted_submissions()
     print("Database initialized.")
 
     client = HHClient()
@@ -190,6 +199,8 @@ async def main() -> None:
         if not await client.login_if_needed():
             print("HH authorization was not completed. Shutting down.")
             return
+
+        await client.reconcile_interrupted_submissions()
 
         await send_notification("🤖 ИИ-агент запущен: вакансии ждут подтверждения в Telegram.")
         tasks = [
