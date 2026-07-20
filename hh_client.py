@@ -31,6 +31,7 @@ RESUME_SELECTOR = (
 SUBMIT_SELECTOR = 'button[data-qa*="vacancy-response-submit"]:visible'
 SUCCESS_SELECTOR = '[data-qa="vacancy-response-success"]'
 ALREADY_RESPONDED_SELECTOR = 'text="Вы уже откликнулись"'
+RESUME_DIALOG_SELECTOR = '[role="dialog"], [data-qa*="resume-select"]'
 UNAVAILABLE_SELECTORS = (
     '[data-qa="vacancy-not-found"]',
     'text="Вакансия в архиве"',
@@ -106,12 +107,28 @@ async def _visible_text(page, selector: str, fallback: str = "") -> str:
     return " ".join(text.split()) or fallback
 
 
+async def _exact_control_text(locator) -> str:
+    """Read the selected control value/text without accepting unrelated page text."""
+    try:
+        value = await locator.get_attribute("value")
+    except Exception:
+        value = None
+    if value:
+        return " ".join(value.split())
+    try:
+        text = await locator.inner_text()
+    except Exception:
+        return ""
+    return " ".join(text.split())
+
+
 class HHClient:
     def __init__(self):
         self.playwright = None
         self.browser = None
         self.context = None
         self.page = None
+        self._page_lock = asyncio.Lock()
 
     async def start(self):
         self.playwright = await async_playwright().start()
@@ -224,6 +241,20 @@ class HHClient:
         if self.page is None or self.context is None:
             raise RuntimeError("HH client has not been started")
 
+        async with self._page_lock:
+            await self._redeliver_pending(send_approval)
+            await self._collect_search_results(send_approval)
+
+    async def _redeliver_pending(
+        self, send_approval: Callable[[database.VacancyRecord], Awaitable[None]]
+    ) -> None:
+        for record in database.list_pending_vacancies_without_telegram():
+            await send_approval(record)
+
+    async def _collect_search_results(
+        self, send_approval: Callable[[database.VacancyRecord], Awaitable[None]]
+    ) -> None:
+
         for query in SEARCH_QUERIES:
             await self.page.goto(build_search_url(query))
             while True:
@@ -322,46 +353,55 @@ class HHClient:
             raise RuntimeError("HH client has not been started")
 
         try:
-            await self.page.goto(record.url)
-            await self._wait_for_description(self.page, record.title)
-            if await self._response_confirmed(self.page):
-                return
-
-            response_link = self.page.locator(RESPONSE_LINK_SELECTOR).first
-            if not await _is_visible(response_link):
-                raise HHSubmissionError("HH response flow is not available")
-            await response_link.click()
-
-            resume_selector = self.page.locator(RESUME_SELECTOR).first
-            configured_resume = self.page.locator(
-                f'text="{TARGET_RESUME_NAME}"'
-            ).first
-            if await _is_visible(resume_selector):
-                await resume_selector.click()
-                if not await _is_visible(configured_resume):
-                    raise HHSubmissionError("Configured resume is not available")
-                await configured_resume.click()
-            elif not await _is_visible(configured_resume):
-                raise HHSubmissionError("Configured resume cannot be verified")
-
-            textarea = self.page.locator("textarea").first
-            try:
-                await textarea.wait_for(state="visible", timeout=3000)
-                await textarea.fill(record.cover_letter)
-            except Exception as exc:
-                raise HHSubmissionError("Cover-letter field is not available") from exc
-
-            submit = self.page.locator(SUBMIT_SELECTOR).first
-            if not await _is_visible(submit):
-                raise HHSubmissionError("HH submit button is not available")
-            await submit.click()
-            await self._wait_for_response_confirmation(self.page)
+            async with self._page_lock:
+                await self._submit_in_browser(record)
         except PermissionError:
             raise
         except Exception as exc:
             error = exc if isinstance(exc, HHSubmissionError) else HHSubmissionError(str(exc))
             database.mark_failed(record.job_id, str(error))
             raise error
+
+    async def _submit_in_browser(self, record: database.VacancyRecord) -> None:
+        await self.page.goto(record.url)
+        await self._wait_for_description(self.page, record.title)
+        if await self._response_confirmed(self.page):
+            return
+
+        response_link = self.page.locator(RESPONSE_LINK_SELECTOR).first
+        if not await _is_visible(response_link):
+            raise HHSubmissionError("HH response flow is not available")
+        await response_link.click()
+
+        resume_selector = self.page.locator(RESUME_SELECTOR).first
+        if not await _is_visible(resume_selector):
+            raise HHSubmissionError("Configured resume control is not available")
+        await resume_selector.click()
+
+        candidate_selector = f'text="{TARGET_RESUME_NAME}"'
+        configured_resume = resume_selector.locator(candidate_selector).first
+        if not await _is_visible(configured_resume):
+            resume_dialog = self.page.locator(RESUME_DIALOG_SELECTOR).first
+            if await _is_visible(resume_dialog):
+                configured_resume = resume_dialog.locator(candidate_selector).first
+        if not await _is_visible(configured_resume):
+            raise HHSubmissionError("Configured resume is not available")
+        await configured_resume.click()
+        if await _exact_control_text(resume_selector) != TARGET_RESUME_NAME:
+            raise HHSubmissionError("Configured resume cannot be verified")
+
+        textarea = self.page.locator("textarea").first
+        try:
+            await textarea.wait_for(state="visible", timeout=3000)
+            await textarea.fill(record.cover_letter)
+        except Exception as exc:
+            raise HHSubmissionError("Cover-letter field is not available") from exc
+
+        submit = self.page.locator(SUBMIT_SELECTOR).first
+        if not await _is_visible(submit):
+            raise HHSubmissionError("HH submit button is not available")
+        await submit.click()
+        await self._wait_for_response_confirmation(self.page)
 
     async def process_approved(self, job_id: str) -> bool:
         """Atomically claim an approved queue record and submit it at most once."""

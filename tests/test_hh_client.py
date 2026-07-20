@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import types
 from dataclasses import replace
@@ -35,12 +36,15 @@ from hh_client import HHClient, build_search_url
 
 
 class FakeLocator:
-    def __init__(self, *, visible=False, text="", href=None, items=None, on_click=None):
+    def __init__(
+        self, *, visible=False, text="", href=None, items=None, on_click=None, children=None
+    ):
         self.visible = visible
         self.text = text
         self.href = href
         self.items = items or []
         self.on_click = on_click
+        self.children = children or {}
         self.clicks = 0
         self.filled = None
 
@@ -62,6 +66,9 @@ class FakeLocator:
 
     async def get_attribute(self, name):
         return self.href if name == "href" else None
+
+    def locator(self, selector):
+        return self.children.get(selector, FakeLocator())
 
     async def click(self):
         self.clicks += 1
@@ -128,7 +135,15 @@ class DiscoveryContext:
 
 class SubmissionPage:
     def __init__(
-        self, *, has_resume=True, has_resume_selector=True, has_success=True, unavailable=False
+        self,
+        *,
+        has_resume=True,
+        has_resume_selector=True,
+        has_success=True,
+        unavailable=False,
+        selected_resume=None,
+        selection_updates_control=True,
+        has_unscoped_resume_text=False,
     ):
         self.has_resume = has_resume
         self.has_resume_selector = has_resume_selector
@@ -138,6 +153,26 @@ class SubmissionPage:
         self.success = False
         self.submit = FakeLocator(visible=True, on_click=self._submitted)
         self.letter = FakeLocator(visible=True)
+        self.resume_control = FakeLocator(
+            visible=has_resume_selector,
+            text=selected_resume or hh_client.TARGET_RESUME_NAME,
+        )
+        self.resume_choice = FakeLocator(
+            visible=has_resume,
+            text=hh_client.TARGET_RESUME_NAME,
+            on_click=(
+                lambda: setattr(self.resume_control, "text", hh_client.TARGET_RESUME_NAME)
+                if selection_updates_control
+                else None
+            ),
+        )
+        self.resume_control.children[
+            f'text="{hh_client.TARGET_RESUME_NAME}"'
+        ] = self.resume_choice
+        self.unscoped_resume = FakeLocator(
+            visible=has_unscoped_resume_text,
+            text=hh_client.TARGET_RESUME_NAME,
+        )
 
     def _submitted(self):
         self.success = True
@@ -153,9 +188,9 @@ class SubmissionPage:
         if selector == 'a[data-qa="vacancy-response-link-top"]':
             return FakeLocator(visible=True, on_click=lambda: setattr(self, "response_open", True))
         if "resume-select" in selector or "resume-selector" in selector:
-            return FakeLocator(visible=self.has_resume_selector)
+            return self.resume_control
         if selector == f'text="{hh_client.TARGET_RESUME_NAME}"':
-            return FakeLocator(visible=self.has_resume, text=hh_client.TARGET_RESUME_NAME)
+            return self.unscoped_resume
         if selector == "textarea":
             return self.letter
         if "vacancy-response-submit" in selector:
@@ -165,6 +200,27 @@ class SubmissionPage:
         if "Вы уже откликнулись" in selector:
             return FakeLocator()
         return FakeLocator()
+
+
+class InterleavingPage(SubmissionPage):
+    def __init__(self):
+        super().__init__()
+        self.search_started = asyncio.Event()
+        self.release_search = asyncio.Event()
+        self.urls = []
+
+    async def goto(self, url):
+        self.urls.append(url)
+        if "/search/vacancy" in url:
+            self.search_started.set()
+            await self.release_search.wait()
+
+    def locator(self, selector):
+        if selector == 'a[data-qa="serp-item__title"]':
+            return FakeLocator(items=[])
+        if selector == 'a[data-qa="pager-next"]':
+            return FakeLocator()
+        return super().locator(selector)
 
 
 def pending(job_id="42"):
@@ -303,6 +359,78 @@ async def test_missing_resume_selector_without_exact_resume_evidence_fails_close
 
     assert client.page.submit.clicks == 0
     assert database.get_vacancy("42").status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_unscoped_matching_resume_text_cannot_validate_wrong_selected_resume(isolated_db):
+    database.save_pending_vacancy(**pending())
+    assert database.record_decision("42", "approved")
+    client = HHClient()
+    client.page = SubmissionPage(
+        selected_resume="Другое резюме",
+        selection_updates_control=False,
+        has_unscoped_resume_text=True,
+    )
+
+    with pytest.raises(hh_client.HHSubmissionError, match="resume"):
+        await client.process_approved("42")
+
+    assert client.page.submit.clicks == 0
+    assert database.get_vacancy("42").status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_collection_and_submission_cannot_interleave_shared_page_navigation(isolated_db):
+    database.save_pending_vacancy(**pending(job_id="43"))
+    assert database.record_decision("43", "approved")
+    client = HHClient()
+    client.page = InterleavingPage()
+    client.context = object()
+
+    collecting = asyncio.create_task(client.collect_vacancies(lambda _record: None))
+    await client.page.search_started.wait()
+    submitting = asyncio.create_task(client.process_approved("43"))
+    await asyncio.sleep(0)
+
+    assert client.page.urls == [build_search_url(hh_client.SEARCH_QUERIES[0])]
+    client.page.release_search.set()
+    await collecting
+    assert await submitting is True
+    assert client.page.urls[-1] == "https://hh.ru/vacancy/43"
+
+
+@pytest.mark.asyncio
+async def test_pending_vacancy_is_redelivered_after_telegram_callback_failure(
+    monkeypatch, isolated_db
+):
+    client = HHClient()
+    client.page = DiscoveryPage()
+    client.context = DiscoveryContext(VacancyPage())
+
+    async def suitable(_title, _description):
+        return hh_client.VacancyAnalysis(True, "Есть релевантный опыт")
+
+    async def letter(_title, _description):
+        return "Письмо"
+
+    async def telegram_unavailable(_record):
+        raise RuntimeError("Telegram unavailable")
+
+    delivered = []
+
+    async def delivered_after_retry(record):
+        delivered.append(record)
+
+    monkeypatch.setattr(hh_client, "SEARCH_QUERIES", ["National KAM"])
+    monkeypatch.setattr(hh_client, "analyze_vacancy", suitable)
+    monkeypatch.setattr(hh_client, "generate_cover_letter", letter)
+
+    with pytest.raises(RuntimeError, match="Telegram unavailable"):
+        await client.collect_vacancies(telegram_unavailable)
+
+    assert database.get_vacancy("42").status == "pending"
+    await client.collect_vacancies(delivered_after_retry)
+    assert delivered == [database.get_vacancy("42")]
 
 
 @pytest.mark.asyncio

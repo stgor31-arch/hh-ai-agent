@@ -231,6 +231,17 @@ def list_approved_vacancies() -> list[VacancyRecord]:
         return [VacancyRecord(**dict(row)) for row in rows]
 
 
+def list_pending_vacancies_without_telegram() -> list[VacancyRecord]:
+    """Return approval cards that were saved but never acknowledged by Telegram."""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            f"SELECT {_VACANCY_COLUMNS} FROM vacancies "
+            "WHERE status='pending' AND telegram_message_id IS NULL ORDER BY created_at"
+        )
+        return [VacancyRecord(**dict(row)) for row in rows]
+
+
 def set_telegram_message(job_id: str, chat_id: str, message_id: int) -> None:
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
