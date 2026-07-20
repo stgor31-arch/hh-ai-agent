@@ -100,7 +100,17 @@ async def analyze_vacancy(vacancy_title: str, vacancy_description: str) -> Vacan
     raw = await _request_model(build_analysis_prompt(vacancy_title, vacancy_description))
     try:
         data = json.loads(raw)
-        return VacancyAnalysis(bool(data["suitable"]), str(data["reason"]).strip())
+        if not isinstance(data, dict):
+            raise TypeError("Ответ модели должен быть JSON-объектом")
+
+        suitable = data["suitable"]
+        reason = data["reason"]
+        if type(suitable) is not bool:
+            raise TypeError("Поле suitable должно быть булевым")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("Поле reason должно быть непустой строкой")
+
+        return VacancyAnalysis(suitable, reason.strip())
     except (ValueError, KeyError, TypeError) as exc:
         raise AIServiceError("Некорректный ответ модели при анализе вакансии") from exc
 

@@ -29,3 +29,35 @@ async def test_model_failure_raises_instead_of_creating_fallback(monkeypatch):
 
     with pytest.raises(ai_analyzer.AIServiceError):
         await ai_analyzer.generate_cover_letter("National KAM", "JBP")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_response",
+    [
+        "[]",
+        '{"suitable": "false", "reason": "Подходит"}',
+        '{"suitable": false, "reason": null}',
+        '{"suitable": false, "reason": ""}',
+        '{"suitable": false}',
+    ],
+)
+async def test_analysis_rejects_malformed_model_response(monkeypatch, raw_response):
+    async def respond(*args, **kwargs):
+        return raw_response
+
+    monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
+
+    with pytest.raises(ai_analyzer.AIServiceError):
+        await ai_analyzer.analyze_vacancy("National KAM", "JBP")
+
+
+@pytest.mark.asyncio
+async def test_analysis_transport_failure_raises(monkeypatch):
+    async def fail(*args, **kwargs):
+        raise OSError("offline")
+
+    monkeypatch.setattr(ai_analyzer, "_call_ollama", fail)
+
+    with pytest.raises(ai_analyzer.AIServiceError):
+        await ai_analyzer.analyze_vacancy("National KAM", "JBP")
