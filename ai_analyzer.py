@@ -116,9 +116,28 @@ async def analyze_vacancy(vacancy_title: str, vacancy_description: str) -> Vacan
 
 
 async def generate_cover_letter(vacancy_title: str, vacancy_description: str) -> str:
-    return await _request_model(
-        build_cover_letter_prompt(vacancy_title, vacancy_description)
-    )
+    letter = await _request_model(build_cover_letter_prompt(vacancy_title, vacancy_description))
+    validate_cover_letter(letter)
+    return letter
+
+
+def validate_cover_letter(letter: str) -> None:
+    """Reject unsafe model output before it can be persisted or submitted."""
+    text = str(letter or "").strip()
+    if not text or len(text) > 3_000:
+        raise AIServiceError("Некорректная длина сопроводительного письма")
+    if not text.endswith("Станислав Городилов"):
+        raise AIServiceError("Сопроводительное письмо не содержит обязательную подпись")
+    alphabetic = [character for character in text if character.isalpha()]
+    cyrillic = [
+        character for character in alphabetic if "А" <= character.upper() <= "Я"
+    ]
+    if len(cyrillic) < 10 or len(cyrillic) * 2 < len(alphabetic):
+        raise AIServiceError("Сопроводительное письмо должно быть на русском языке")
+    lowered = text.lower()
+    banned = ("developer", "разработчик", "visionforge", "github", "евгений")
+    if any(marker in lowered for marker in banned):
+        raise AIServiceError("Сопроводительное письмо содержит неподтвержденное утверждение")
 
 
 async def is_vacancy_suitable(vacancy_title: str, vacancy_description: str) -> bool:

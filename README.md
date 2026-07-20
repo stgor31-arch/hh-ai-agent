@@ -43,9 +43,10 @@ or a non-numeric user ID before opening the HH.ru browser.
 
 Edit `config.py` to set the exact HH.ru resume name, resume summary, and search
 queries. The supplied search rules are intentionally limited to Moscow
-(`SEARCH_AREA = 1`) and vacancies with a stated lower salary of at least
-290,000 RUB (`MIN_SALARY_RUB = 290_000`). Vacancies without a qualifying salary
-are filtered out.
+(`SEARCH_AREA = 1`) and vacancies with a stated RUB/RUR upper salary of at least
+290,000 RUB (`MIN_SALARY_RUB = 290_000`). The threshold is applied only where
+HH explicitly gives a RUB/RUR upper bound; foreign, unknown, or missing salary
+currency/period is left for manual review rather than converted or rejected.
 
 ## First run and login
 

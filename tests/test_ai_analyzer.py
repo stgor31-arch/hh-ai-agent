@@ -61,3 +61,32 @@ async def test_analysis_transport_failure_raises(monkeypatch):
 
     with pytest.raises(ai_analyzer.AIServiceError):
         await ai_analyzer.analyze_vacancy("National KAM", "JBP")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "letter",
+    [
+        "", "I am a developer at VisionForge.\nСтанислав Городилов",
+        "Готов обсудить роль.\nЕвгений",
+        "This is an English cover letter.\nСтанислав Городилов",
+    ],
+)
+async def test_cover_letter_rejects_invalid_or_invented_claims(monkeypatch, letter):
+    async def respond(*_args, **_kwargs):
+        return letter
+
+    monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
+
+    with pytest.raises(ai_analyzer.AIServiceError):
+        await ai_analyzer.generate_cover_letter("National KAM", "JBP")
+
+
+@pytest.mark.asyncio
+async def test_cover_letter_accepts_russian_text_with_required_signature(monkeypatch):
+    async def respond(*_args, **_kwargs):
+        return "Буду рад обсудить опыт работы с ключевыми клиентами.\nСтанислав Городилов"
+
+    monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
+
+    assert "ключевыми" in await ai_analyzer.generate_cover_letter("National KAM", "JBP")

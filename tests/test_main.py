@@ -322,9 +322,14 @@ async def test_main_closes_telegram_session_when_browser_shutdown_fails(monkeypa
     async def preflight():
         events.append("preflight")
 
+    async def telegram_preflight():
+        events.append("telegram-preflight")
+
     monkeypatch.setattr(main, "validate_startup", lambda: events.append("validate"))
     monkeypatch.setattr(main, "validate_runtime_dependencies", preflight, raising=False)
+    monkeypatch.setattr(main, "validate_telegram_delivery", telegram_preflight, raising=False)
     monkeypatch.setattr(main.database, "init_db", lambda: events.append("database"))
+    monkeypatch.setattr(main.database, "reconcile_interrupted_submissions", lambda: None)
     monkeypatch.setattr(main, "HHClient", Client)
     monkeypatch.setattr(main, "send_notification", no_op)
     monkeypatch.setattr(main, "start_bot", no_op)
@@ -337,5 +342,5 @@ async def test_main_closes_telegram_session_when_browser_shutdown_fails(monkeypa
     with pytest.raises(RuntimeError, match="browser close failed"):
         await main.main()
 
-    assert events[:5] == ["validate", "preflight", "database", "browser-start", "login"]
+    assert events[:6] == ["validate", "preflight", "telegram-preflight", "database", "browser-start", "login"]
     assert events[-2:] == ["browser-stop", "telegram-close"]

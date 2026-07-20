@@ -75,7 +75,14 @@ def _has_status_check(conn: sqlite3.Connection) -> bool:
     ).fetchone()
     if row is None or row[0] is None:
         return False
-    return "CHECK (STATUS IN" in " ".join(row[0].upper().split())
+    normalized = " ".join(row[0].upper().split())
+    required_columns = set(_VACANCY_STORAGE_COLUMNS.split(","))
+    actual_columns = {item[1] for item in conn.execute("PRAGMA table_info(vacancies)")}
+    return (
+        "CHECK (STATUS IN" in normalized
+        and all(f"'{status.upper()}'" in normalized for status in _ALLOWED_STATUSES)
+        and required_columns <= actual_columns
+    )
 
 
 def _migrate_vacancies_status_constraint(conn: sqlite3.Connection) -> None:
@@ -94,9 +101,23 @@ def _migrate_vacancies_status_constraint(conn: sqlite3.Connection) -> None:
             )
         conn.execute("ALTER TABLE vacancies RENAME TO vacancies_unconstrained")
         _create_vacancies_table(conn)
+        source_columns = {
+            item[1]
+            for item in conn.execute("PRAGMA table_info(vacancies_unconstrained)")
+        }
+        expressions = []
+        for column in _VACANCY_STORAGE_COLUMNS.split(","):
+            if column in source_columns:
+                expressions.append(f'"{column}"')
+            elif column in {"created_at", "updated_at"}:
+                expressions.append("CURRENT_TIMESTAMP")
+            elif column in {"telegram_chat_id", "telegram_message_id", "error"}:
+                expressions.append("NULL")
+            else:
+                expressions.append("''")
         conn.execute(
             f"INSERT INTO vacancies ({_VACANCY_STORAGE_COLUMNS}) "
-            f"SELECT {_VACANCY_STORAGE_COLUMNS} FROM vacancies_unconstrained"
+            f"SELECT {', '.join(expressions)} FROM vacancies_unconstrained"
         )
         conn.execute("DROP TABLE vacancies_unconstrained")
     except Exception:
@@ -140,6 +161,16 @@ def init_db():
             """
         )
         _ensure_vacancies_table(conn)
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO vacancies (
+                job_id, title, url, employer, salary_text, location, description,
+                relevance, cover_letter, status
+            )
+            SELECT id, COALESCE(title, ''), COALESCE(url, ''), '', '', '', '', '', '', 'submitted'
+            FROM applied_jobs
+            """
+        )
 
 
 def save_pending_vacancy(
@@ -172,6 +203,62 @@ def save_pending_vacancy(
                 relevance,
                 cover_letter,
             ),
+        )
+        return cursor.rowcount == 1
+
+
+def save_discovered_vacancy(
+    job_id: str, title: str, url: str, employer: str, salary_text: str,
+    location: str, description: str,
+) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            """INSERT OR IGNORE INTO vacancies (
+                job_id, title, url, employer, salary_text, location, description,
+                relevance, cover_letter, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', 'discovered')""",
+            (job_id, title, url, employer, salary_text, location, description),
+        )
+        return cursor.rowcount == 1
+
+
+def finalize_discovery(job_id: str, relevance: str, cover_letter: str) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "UPDATE vacancies SET relevance=?, cover_letter=?, status='pending', "
+            "error=NULL, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND status='discovered'",
+            (relevance, cover_letter, job_id),
+        )
+        return cursor.rowcount == 1
+
+
+def mark_discovery_failed(job_id: str, error: str) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "UPDATE vacancies SET status='failed', error=?, updated_at=CURRENT_TIMESTAMP "
+            "WHERE job_id=? AND status='discovered'",
+            (error[:1000], job_id),
+        )
+        return cursor.rowcount == 1
+
+
+def mark_discovered_filtered(job_id: str, reason: str) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "UPDATE vacancies SET status='filtered', error=?, updated_at=CURRENT_TIMESTAMP "
+            "WHERE job_id=? AND status='discovered'",
+            (reason[:1000], job_id),
+        )
+        return cursor.rowcount == 1
+
+
+def retry_failed_discovery(job_id: str) -> bool:
+    """Guarded retry path for AI failures that never reached an approval card."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "UPDATE vacancies SET status='discovered', error=NULL, updated_at=CURRENT_TIMESTAMP "
+            "WHERE job_id=? AND status='failed' AND error LIKE 'AI:%'",
+            (job_id,),
         )
         return cursor.rowcount == 1
 
@@ -267,6 +354,17 @@ def mark_submitted(job_id: str) -> None:
 
 def mark_failed(job_id: str, error: str) -> None:
     _transition(job_id, "submitting", "failed", error=error[:1000])
+
+
+def reconcile_interrupted_submissions() -> int:
+    """Preserve interrupted submissions for manual review instead of retrying blindly."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "UPDATE vacancies SET status='failed', error=?, updated_at=CURRENT_TIMESTAMP "
+            "WHERE status='submitting'",
+            ("Interrupted submission requires manual review",),
+        )
+        return cursor.rowcount
 
 
 def is_job_applied(job_id: str) -> bool:

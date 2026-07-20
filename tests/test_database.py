@@ -161,3 +161,58 @@ def test_init_db_preserves_legacy_table_when_statuses_cannot_be_migrated(
         assert conn.execute(
             "SELECT 1 FROM sqlite_master WHERE name='vacancies_unconstrained'"
         ).fetchone() is None
+
+
+def test_init_db_imports_legacy_applied_jobs_as_submitted(tmp_path, monkeypatch):
+    path = tmp_path / "legacy-applied.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE applied_jobs (id TEXT PRIMARY KEY, title TEXT, url TEXT)")
+        conn.execute(
+            "INSERT INTO applied_jobs VALUES ('99', 'Already sent', 'https://hh.ru/vacancy/99')"
+        )
+
+    monkeypatch.setattr(database, "DB_PATH", str(path))
+    database.init_db()
+
+    assert database.is_job_applied("99")
+    assert database.get_vacancy("99").status == "submitted"
+    assert not database.save_pending_vacancy(**{**pending(), "job_id": "99"})
+
+
+def test_init_db_rebuilds_incomplete_status_constraint_and_columns(tmp_path, monkeypatch):
+    path = tmp_path / "incomplete-schema.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            """CREATE TABLE vacancies (
+                job_id TEXT PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL,
+                employer TEXT NOT NULL, salary_text TEXT NOT NULL, location TEXT NOT NULL,
+                description TEXT NOT NULL, relevance TEXT NOT NULL, cover_letter TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'submitted')),
+                error TEXT
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO vacancies VALUES ('42','National KAM','https://hh.ru/vacancy/42',"
+            "'Example','','Москва','JBP','reason','letter','pending',NULL)"
+        )
+
+    monkeypatch.setattr(database, "DB_PATH", str(path))
+    database.init_db()
+
+    with sqlite3.connect(path) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(vacancies)")}
+        assert {"telegram_chat_id", "telegram_message_id", "updated_at"} <= columns
+    assert database.claim_approved_vacancy("42") is False
+    assert database.record_decision("42", "approved")
+    assert database.claim_approved_vacancy("42")
+
+
+def test_interrupted_submission_becomes_durable_manual_review(isolated_db):
+    database.save_pending_vacancy(**pending())
+    assert database.record_decision("42", "approved")
+    assert database.claim_approved_vacancy("42")
+
+    assert database.reconcile_interrupted_submissions() == 1
+    record = database.get_vacancy("42")
+    assert record.status == "failed"
+    assert "manual review" in record.error

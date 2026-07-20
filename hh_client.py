@@ -9,7 +9,7 @@ from playwright.async_api import async_playwright
 from playwright_stealth import Stealth
 
 import database
-from ai_analyzer import VacancyAnalysis, analyze_vacancy, generate_cover_letter
+from ai_analyzer import AIServiceError, VacancyAnalysis, analyze_vacancy, generate_cover_letter
 from config import MIN_SALARY_RUB, SEARCH_AREA, SEARCH_QUERIES, TARGET_RESUME_NAME
 from vacancy_rules import SalaryData, is_salary_eligible
 
@@ -163,6 +163,9 @@ class HHClient:
         print("Sign in to HH.ru in the opened browser, then press Enter here.")
         try:
             await asyncio.to_thread(input, "Press Enter after signing in: ")
+            if await login_link.count() or await login_button.count():
+                print("HH sign-in is still incomplete; session was not saved.")
+                return False
             await self.context.storage_state(path=STATE_FILE)
             return True
         except Exception as exc:
@@ -294,27 +297,28 @@ class HHClient:
             employer = await _visible_text(detail_page, EMPLOYER_SELECTOR, "Не указан")
             location = await self._extract_location(detail_page)
             salary, salary_text = await self._extract_salary(detail_page)
-            if not is_salary_eligible(salary, MIN_SALARY_RUB):
-                database.save_filtered_vacancy(job_id, title, url, "salary")
-                return
-
-            analysis: VacancyAnalysis = await analyze_vacancy(title, description)
-            if not analysis.suitable:
-                database.save_filtered_vacancy(job_id, title, url, f"ai: {analysis.reason}")
-                return
-
-            cover_letter = await generate_cover_letter(title, description)
-            persisted = database.save_pending_vacancy(
-                job_id=job_id,
-                title=title,
-                url=url,
-                employer=employer,
-                salary_text=salary_text,
-                location=location,
-                description=description,
-                relevance=analysis.reason,
-                cover_letter=cover_letter,
+            database.save_discovered_vacancy(
+                job_id, title, url, employer, salary_text, location, description
             )
+            if not is_salary_eligible(salary, MIN_SALARY_RUB):
+                database.mark_discovered_filtered(job_id, "salary")
+                return
+
+            try:
+                analysis: VacancyAnalysis = await analyze_vacancy(title, description)
+            except AIServiceError as exc:
+                database.mark_discovery_failed(job_id, f"AI: {exc}")
+                return
+            if not analysis.suitable:
+                database.mark_discovered_filtered(job_id, f"ai: {analysis.reason}")
+                return
+
+            try:
+                cover_letter = await generate_cover_letter(title, description)
+            except AIServiceError as exc:
+                database.mark_discovery_failed(job_id, f"AI: {exc}")
+                return
+            persisted = database.finalize_discovery(job_id, analysis.reason, cover_letter)
             if persisted:
                 record = database.get_vacancy(job_id)
                 if record is not None:

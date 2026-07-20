@@ -131,13 +131,12 @@ async def send_vacancy_for_approval(record: database.VacancyRecord) -> None:
             disable_web_page_preview=True,
         )
 
-    database.set_telegram_message(
-        record.job_id, str(card_message.chat.id), card_message.message_id
-    )
-
     if send_cover_separately:
         for cover_message in cover_messages:
             await bot.send_message(chat_id=TG_USER_ID, text=cover_message, parse_mode="HTML")
+    database.set_telegram_message(
+        record.job_id, str(card_message.chat.id), card_message.message_id
+    )
 
 
 @dp.callback_query(F.data.startswith("vacancy:"))
@@ -180,10 +179,18 @@ async def send_notification(text: str):
         print(text)
         return
         
+    await bot.send_message(chat_id=TG_USER_ID, text=text, parse_mode="HTML")
+
+
+async def validate_telegram_delivery() -> None:
+    """Verify both token and owner chat before HH automation can start."""
     try:
-        await bot.send_message(chat_id=TG_USER_ID, text=text, parse_mode="HTML")
-    except Exception as e:
-        print(f"Ошибка при отправке сообщения в TG: {e}")
+        me = await bot.get_me()
+        chat = await bot.get_chat(TG_USER_ID)
+    except Exception as exc:
+        raise RuntimeError("Telegram bot or authorized chat is unreachable") from exc
+    if me is None or chat is None or str(chat.id) != str(TG_USER_ID):
+        raise RuntimeError("Telegram bot or authorized chat is unreachable")
 
 @dp.message(Command("start"))
 async def cmd_start(message: Message):

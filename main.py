@@ -44,6 +44,12 @@ async def start_bot() -> None:
     await run_bot()
 
 
+async def validate_telegram_delivery() -> None:
+    from tg_bot import validate_telegram_delivery as validate_delivery
+
+    await validate_delivery()
+
+
 def validate_startup() -> None:
     """Reject placeholder Telegram settings before opening the HH browser."""
     token = str(TG_BOT_TOKEN or "").strip()
@@ -168,11 +174,13 @@ async def main() -> None:
     """Start the approval-only workflow and close every session on shutdown."""
     validate_startup()
     await validate_runtime_dependencies()
+    await validate_telegram_delivery()
     global bot
     from tg_bot import bot as telegram_bot
 
     bot = telegram_bot
     database.init_db()
+    database.reconcile_interrupted_submissions()
     print("Database initialized.")
 
     client = HHClient()

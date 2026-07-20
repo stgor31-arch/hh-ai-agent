@@ -22,7 +22,7 @@ class VacancyData:
 
 
 def is_salary_eligible(salary: Optional[SalaryData], minimum_rub: int) -> bool:
-    if salary is None or salary.currency not in (None, "RUR", "RUB"):
+    if salary is None or salary.currency not in ("RUR", "RUB"):
         return True
     if salary.upper is not None:
         return salary.upper >= minimum_rub

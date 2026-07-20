@@ -19,11 +19,14 @@ if "playwright_stealth" not in sys.modules:
     sys.modules["playwright_stealth"] = playwright_stealth
 
 if "aiohttp" not in sys.modules:
-    aiohttp = types.ModuleType("aiohttp")
-    aiohttp.ClientError = OSError
-    aiohttp.ClientTimeout = object
-    aiohttp.ClientSession = object
-    sys.modules["aiohttp"] = aiohttp
+    try:
+        import aiohttp  # noqa: F401
+    except ImportError:
+        aiohttp = types.ModuleType("aiohttp")
+        aiohttp.ClientError = OSError
+        aiohttp.ClientTimeout = object
+        aiohttp.ClientSession = object
+        sys.modules["aiohttp"] = aiohttp
 
 if "dotenv" not in sys.modules:
     dotenv = types.ModuleType("dotenv")
@@ -299,7 +302,7 @@ async def test_collection_persists_and_sends_approval_without_submission(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_collection_does_not_turn_analysis_failure_into_permanent_filter(
+async def test_collection_persists_ai_failure_for_guarded_retry(
     monkeypatch, isolated_db
 ):
     client = HHClient()
@@ -307,15 +310,18 @@ async def test_collection_does_not_turn_analysis_failure_into_permanent_filter(
     client.context = DiscoveryContext(VacancyPage())
 
     async def unavailable_model(_title, _description):
-        raise RuntimeError("AI unavailable")
+        raise hh_client.AIServiceError("AI unavailable")
 
     monkeypatch.setattr(hh_client, "SEARCH_QUERIES", ["National KAM"])
     monkeypatch.setattr(hh_client, "analyze_vacancy", unavailable_model)
 
-    with pytest.raises(RuntimeError, match="AI unavailable"):
-        await client.collect_vacancies(lambda _record: None)
+    await client.collect_vacancies(lambda _record: None)
 
-    assert database.get_vacancy("42") is None
+    record = database.get_vacancy("42")
+    assert record.status == "failed"
+    assert record.error.startswith("AI:")
+    assert database.retry_failed_discovery("42")
+    assert database.get_vacancy("42").status == "discovered"
 
 
 @pytest.mark.asyncio
@@ -459,3 +465,42 @@ async def test_unavailable_vacancy_fails_closed_without_captcha_or_submit(isolat
 
     assert client.page.submit.clicks == 0
     assert database.get_vacancy("42").status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_first_login_does_not_save_state_until_hh_is_authenticated(monkeypatch, tmp_path):
+    class LoginLocator:
+        async def count(self):
+            return 1
+
+    class LoginPage:
+        async def goto(self, _url):
+            return None
+
+        async def wait_for_load_state(self, _state):
+            return None
+
+        def locator(self, _selector):
+            return LoginLocator()
+
+    class Context:
+        def __init__(self):
+            self.saved = []
+
+        async def storage_state(self, *, path):
+            self.saved.append(path)
+
+    client = HHClient()
+    client.page = LoginPage()
+    client.context = Context()
+    state_file = tmp_path / "state.json"
+    monkeypatch.setattr(hh_client, "STATE_FILE", str(state_file))
+
+    async def entered(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(hh_client.asyncio, "to_thread", entered)
+
+    assert not await client.login_if_needed()
+    assert client.context.saved == []
+    assert not state_file.exists()

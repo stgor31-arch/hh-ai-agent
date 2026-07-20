@@ -175,3 +175,37 @@ async def test_long_cover_letter_is_sent_in_safe_sized_messages_and_card_is_stor
             "SELECT telegram_chat_id, telegram_message_id FROM vacancies WHERE job_id='42'"
         ).fetchone()
     assert metadata == ("123", 777)
+
+
+@pytest.mark.asyncio
+async def test_later_cover_chunk_failure_leaves_card_retryable(isolated_db, monkeypatch):
+    database.save_pending_vacancy(**pending(cover_letter="Письмо " * 5_000))
+    monkeypatch.setattr(tg_bot, "TG_USER_ID", "123")
+    calls = []
+
+    async def fail_second(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 2:
+            raise RuntimeError("telegram unavailable")
+        return SimpleNamespace(chat=SimpleNamespace(id=123), message_id=777)
+
+    monkeypatch.setattr(tg_bot.bot, "send_message", fail_second)
+    with pytest.raises(RuntimeError, match="telegram unavailable"):
+        await tg_bot.send_vacancy_for_approval(database.get_vacancy("42"))
+
+    with database.sqlite3.connect(isolated_db) as conn:
+        assert conn.execute("SELECT telegram_message_id FROM vacancies WHERE job_id='42'").fetchone() == (None,)
+
+
+@pytest.mark.asyncio
+async def test_telegram_preflight_requires_owner_chat(monkeypatch):
+    async def get_me():
+        return SimpleNamespace(id=1)
+
+    async def get_chat(_chat_id):
+        return SimpleNamespace(id=123)
+
+    monkeypatch.setattr(tg_bot, "TG_USER_ID", "123")
+    monkeypatch.setattr(tg_bot.bot, "get_me", get_me)
+    monkeypatch.setattr(tg_bot.bot, "get_chat", get_chat)
+    await tg_bot.validate_telegram_delivery()
