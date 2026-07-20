@@ -224,3 +224,20 @@ def test_failed_discovery_requires_explicit_guarded_retry(isolated_db):
     assert database.is_job_applied("42")
     assert database.retry_failed_discovery("42")
     assert not database.is_job_applied("42")
+
+
+def test_init_db_rebuilds_queued_extra_status_to_manual_review(tmp_path, monkeypatch):
+    path = tmp_path / "queued-schema.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("""CREATE TABLE vacancies (
+            job_id TEXT PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL, employer TEXT NOT NULL,
+            salary_text TEXT NOT NULL, location TEXT NOT NULL, description TEXT NOT NULL,
+            relevance TEXT NOT NULL, cover_letter TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('discovered','pending','approved','submitting','submitted','rejected','filtered','failed','queued')),
+            error TEXT)""")
+        conn.execute("INSERT INTO vacancies VALUES ('q','t','u','','','','','','','queued',NULL)")
+    monkeypatch.setattr(database, "DB_PATH", str(path))
+    database.init_db()
+    record = database.get_vacancy("q")
+    assert record.status == "failed"
+    assert "queued" in record.error

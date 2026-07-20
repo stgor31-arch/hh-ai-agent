@@ -1,4 +1,5 @@
 import pytest
+import json
 
 import ai_analyzer
 
@@ -75,7 +76,7 @@ async def test_analysis_transport_failure_raises(monkeypatch):
 )
 async def test_cover_letter_rejects_invalid_or_invented_claims(monkeypatch, letter):
     async def respond(*_args, **_kwargs):
-        return letter
+        return json.dumps({"evidence_ids": ["fmcg_leadership", "key_accounts"], "letter": letter})
 
     monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
 
@@ -86,7 +87,7 @@ async def test_cover_letter_rejects_invalid_or_invented_claims(monkeypatch, lett
 @pytest.mark.asyncio
 async def test_cover_letter_accepts_russian_text_with_required_signature(monkeypatch):
     async def respond(*_args, **_kwargs):
-        return "Буду рад обсудить опыт работы с ключевыми клиентами.\nСтанислав Городилов"
+        return json.dumps({"evidence_ids": ["fmcg_leadership", "key_accounts"], "letter": "Буду рад обсудить опыт работы с ключевыми клиентами.\nСтанислав Городилов"})
 
     monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
 

@@ -17,6 +17,15 @@ class AIServiceError(RuntimeError):
     """The AI service did not produce a response that is safe to use."""
 
 
+PROFILE_EVIDENCE = {
+    "fmcg_leadership": "18 лет в продажах и FMCG",
+    "key_accounts": "работа с федеральными ключевыми клиентами",
+    "jbp": "Joint Business Planning и коммерческие переговоры",
+    "sales_growth": "рост продаж клиентов более чем на 40% в 2023–2025 годах",
+    "trade_budget": "управление трейд-маркетинговым бюджетом свыше 150 млн рублей",
+}
+
+
 def build_analysis_prompt(vacancy_title: str, vacancy_description: str) -> str:
     return f"""
 Ты оцениваешь вакансии для руководителя по ключевым клиентам и коммерческого
@@ -62,8 +71,9 @@ def build_cover_letter_prompt(vacancy_title: str, vacancy_description: str) -> s
 3. Не придумывай опыт, достижения, компании, навыки, образование, ссылки или
    требования вакансии, которых нет в исходных данных.
 4. Не упоминай нерелевантные технические проекты, стек разработки или ИИ.
-5. Верни только текст письма, без кавычек, Markdown и пояснений.
-6. Последняя строка письма — «Станислав Городилов».
+5. Верни JSON: {{"evidence_ids":["ровно 2-3 id"],"letter":"текст"}}.
+6. evidence_ids выбирай только из: {", ".join(PROFILE_EVIDENCE)}.
+7. Последняя строка letter — «Станислав Городилов».
 """.strip()
 
 
@@ -116,7 +126,19 @@ async def analyze_vacancy(vacancy_title: str, vacancy_description: str) -> Vacan
 
 
 async def generate_cover_letter(vacancy_title: str, vacancy_description: str) -> str:
-    letter = await _request_model(build_cover_letter_prompt(vacancy_title, vacancy_description))
+    raw = await _request_model(build_cover_letter_prompt(vacancy_title, vacancy_description))
+    try:
+        payload = json.loads(raw)
+        evidence_ids = payload["evidence_ids"]
+        letter = payload["letter"]
+        if not isinstance(evidence_ids, list) or not 2 <= len(evidence_ids) <= 3:
+            raise ValueError("evidence IDs")
+        if len(set(evidence_ids)) != len(evidence_ids) or not all(item in PROFILE_EVIDENCE for item in evidence_ids):
+            raise ValueError("unknown evidence")
+        if not isinstance(letter, str):
+            raise TypeError("letter")
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise AIServiceError("Некорректное доказательное письмо от AI") from exc
     validate_cover_letter(letter)
     return letter
 

@@ -99,6 +99,14 @@ def _migrate_vacancies_status_constraint(conn: sqlite3.Connection) -> None:
     placeholders = ", ".join("?" for _ in _ALLOWED_STATUSES)
     conn.execute("BEGIN IMMEDIATE")
     try:
+        legacy_columns = {item[1] for item in conn.execute("PRAGMA table_info(vacancies)")}
+        if "error" in legacy_columns:
+            conn.execute(
+                "UPDATE vacancies SET status='failed', error=COALESCE(error, 'Legacy queued state requires review') "
+                "WHERE status='queued'"
+            )
+        else:
+            conn.execute("UPDATE vacancies SET status='failed' WHERE status='queued'")
         invalid_statuses = conn.execute(
             f"SELECT DISTINCT status FROM vacancies WHERE status NOT IN ({placeholders}) "
             "OR status IS NULL",
