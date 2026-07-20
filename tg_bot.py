@@ -139,14 +139,14 @@ async def send_vacancy_for_approval(record: database.VacancyRecord) -> None:
     )
 
 
-def _decision_card(record: database.VacancyRecord) -> str:
+def _decision_card(record: database.VacancyRecord, decision_status: str = None) -> str:
     card, _ = build_vacancy_card(record)
-    status = "✅ <b>Одобрено</b>" if record.status == "approved" else "❌ <b>Пропущено</b>"
+    status = "✅ <b>Одобрено</b>" if decision_status == "approved" or record.status in {"approved", "submitted", "submitting"} else "❌ <b>Пропущено</b>"
     return f"{status}\n\n{card}"
 
 
-async def _sync_decision_card(record: database.VacancyRecord, message=None, chat_id=None, message_id=None) -> None:
-    text = _decision_card(record)
+async def _sync_decision_card(record: database.VacancyRecord, message=None, chat_id=None, message_id=None, decision_status=None) -> None:
+    text = _decision_card(record, decision_status)
     if message is not None:
         await message.edit_text(text, parse_mode="HTML", disable_web_page_preview=True)
         await message.edit_reply_markup(reply_markup=None)
@@ -160,9 +160,9 @@ async def _sync_decision_card(record: database.VacancyRecord, message=None, chat
 
 async def retry_pending_telegram_sync() -> None:
     """Repair committed Telegram decisions whose UI update previously failed."""
-    for record, _status, chat_id, message_id in database.list_telegram_status_pending():
+    for record, decision_status, chat_id, message_id in database.list_telegram_status_pending():
         try:
-            await _sync_decision_card(record, chat_id=chat_id, message_id=message_id)
+            await _sync_decision_card(record, chat_id=chat_id, message_id=message_id, decision_status=decision_status)
         except Exception:
             continue
         database.clear_telegram_status_pending(record.job_id)

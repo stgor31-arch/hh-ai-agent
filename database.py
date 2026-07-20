@@ -86,7 +86,7 @@ def _has_status_check(conn: sqlite3.Connection) -> bool:
     return (
         "CHECK (STATUS IN" in normalized
         and all(f"'{status.upper()}'" in normalized for status in _ALLOWED_STATUSES)
-        and required_columns <= actual_columns
+        and required_columns == actual_columns
     )
 
 
@@ -116,7 +116,7 @@ def _migrate_vacancies_status_constraint(conn: sqlite3.Connection) -> None:
                 expressions.append(f'"{column}"')
             elif column in {"created_at", "updated_at"}:
                 expressions.append("CURRENT_TIMESTAMP")
-            elif column in {"telegram_chat_id", "telegram_message_id", "error"}:
+            elif column == "error" or column.startswith("telegram_"):
                 expressions.append("NULL")
             else:
                 expressions.append("''")
