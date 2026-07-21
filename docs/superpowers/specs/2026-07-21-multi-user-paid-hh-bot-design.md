@@ -60,8 +60,9 @@ The Telegram onboarding is a resumable state machine:
 10. Search starts and the bot shows `/status`, `/settings`, and subscription
     controls.
 
-The HH authorization page is the only required external browser interaction. All
-other setup and daily operation happen in Telegram.
+HH authorization requires an external browser. Users who choose Robokassa also
+open the standalone account and checkout pages in a normal browser; Stars buyers
+remain inside Telegram. All other setup and daily operation happen in Telegram.
 
 ## 4. Search profiles
 
@@ -143,17 +144,42 @@ The commercial model is a manually renewed 30-day subscription.
 - Expiry pauses discovery, delivery, and new submissions, while retaining settings
   and history under the data-retention policy.
 
-Because the subscription is a digital service sold inside Telegram, payment is
-made in Telegram Stars. The bot shows `290 ₽` only as a reference price and shows
-the actual payable Stars amount before confirmation. `subscription_price_stars`
-and `regular_price_stars` are administrator-controlled values so the operator can
-adjust for Telegram economics without a software release. The paid amount and
-entitlement are immutable on each payment record.
+The service supports two payment channels that grant the same entitlement:
 
-Access activates only after a verified Telegram successful-payment update that
-matches a server-created, single-use invoice payload. The service supports
-`/paysupport`, records refunds, and revokes or recalculates entitlement after a
-confirmed refund. Payment callbacks and invoice payloads are idempotent.
+1. **Telegram Stars:** the bot may sell the digital subscription only through a
+   native Stars invoice. It shows `290 ₽` as a reference price and the actual
+   payable Stars amount before confirmation. `subscription_price_stars` and
+   `regular_price_stars` are administrator-controlled values so the operator can
+   adjust for Telegram economics without a software release.
+2. **Robokassa on the standalone website:** an authenticated user may purchase the
+   subscription for `290 ₽` by card or SBP on the service's independent HTTPS
+   account page. Robokassa checkout is not embedded as a Telegram Mini App and is
+   not presented as a non-Stars invoice inside the bot. The website has its own
+   offer acceptance, order creation, payment status, and support path.
+
+The account page may be reached independently in a normal browser. Telegram can
+show a neutral link to the user's standalone account, but the product must not
+claim that an external checkout is exempt from Telegram's rules. Telegram's
+published policy says an external portal does not remove the Stars requirement
+for digital services sold inside a bot, so the Robokassa route has a residual
+platform-policy risk that must be reviewed again before launch.
+
+Both channels write immutable payment records with provider, provider charge ID,
+currency, gross amount, order, entitlement dates, and refund state. A purchase
+extends the current paid period rather than overlapping or replacing it. Before
+creating an invoice or order, the service shows the resulting entitlement dates
+and prevents accidental duplicate purchase for the same intended period.
+
+Stars access activates only after a verified Telegram `successful_payment` update
+matching a server-created, single-use invoice payload. Robokassa access activates
+only after a signed server-to-server notification is independently verified
+against the expected order, amount, currency, and unpaid state. A browser redirect
+or HTTP success alone never activates access. Provider events and invoice/order
+payloads are idempotent.
+
+The service supports `/paysupport`, provider-specific refunds, and entitlement
+revocation or recalculation after a confirmed refund. A payment is refunded only
+through its original provider; cross-provider refunds are prohibited.
 
 As a self-employed operator, the owner must record taxable receipts and provide
 the required receipt to the customer. The production payment flow must expose the
@@ -189,7 +215,9 @@ Use a modular monolith deployed on one VPS for the first release:
 
 - **Telegram bot:** onboarding, settings, cards, decisions, payments, support,
   and admin commands.
-- **Internal API:** short-lived HH authorization endpoints and health endpoints.
+- **Internal API and account site:** short-lived HH authorization endpoints,
+  authenticated billing/account pages, Robokassa return and webhook endpoints,
+  and health endpoints.
 - **Scheduler:** creates due search, reminder, and maintenance jobs.
 - **Search workers:** isolated Playwright contexts for discovery and extraction.
 - **Submission workers:** consume only explicitly approved records.
@@ -216,7 +244,8 @@ The minimum durable entities are:
   delivery and decision state;
 - `submission_attempts`: atomic claim, HH evidence, error class, timestamps;
 - `subscriptions`: entitlement class, start, expiry, promotional eligibility;
-- `payments`: Telegram charge identifiers, Stars amount, invoice payload, status;
+- `payments`: provider, Telegram or Robokassa charge identifiers, currency, gross
+  amount, invoice/order payload, entitlement dates, receipt reference, and status;
 - `invitations`: hashed single-use token, expiry, issuer and redemption;
 - `audit_events`: security and state changes without sensitive payloads;
 - `notifications`: durable outbound messages and retry state.
@@ -252,7 +281,8 @@ User commands:
 - `/help` — explanation and support path;
 - `/status` — HH connection, profile, trial/subscription, and queue status;
 - `/settings` — manage resumes and up to three search profiles;
-- `/subscription` — current entitlement and manual renewal;
+- `/subscription` — current entitlement, native Stars renewal, and a neutral link
+  to the standalone account page;
 - `/paysupport` — payment and refund support;
 - `/delete_me` — confirmed disconnect and data deletion request.
 
@@ -268,8 +298,9 @@ The release requires automated tests for:
 2. invitation redemption and unauthorized `/start` behavior;
 3. resumable onboarding and versioned consent;
 4. three-card trial accounting, including delivery failures and concurrency;
-5. payment invoice integrity, duplicate updates, refunds, promotion eligibility,
-   reminders, expiry, and manual renewal;
+5. Stars invoice and Robokassa order integrity, signed provider notifications,
+   duplicate updates, cross-provider overlap prevention, provider-specific refunds,
+   promotion eligibility, reminders, expiry, and manual renewal;
 6. profile limits and deterministic vacancy deduplication;
 7. evidence-only letters and model failure closing safely;
 8. approval-only submission, repeated callbacks, concurrent workers, and HH.ru
@@ -279,9 +310,10 @@ The release requires automated tests for:
 11. log redaction and absence of cross-user information in Telegram messages.
 
 Before general availability, run an end-to-end pilot with 5-10 invited users,
-test Telegram Stars in the supported test environment, perform a controlled real
-payment and refund, restore a backup, expire and reconnect an HH.ru session, and
-verify that no response can be sent without the owning user's explicit approval.
+test Telegram Stars and Robokassa in their supported test environments, perform a
+controlled real payment and refund through each provider, restore a backup, expire
+and reconnect an HH.ru session, and verify that no response can be sent without
+the owning user's explicit approval.
 
 ## 14. Delivery phases
 
@@ -291,8 +323,9 @@ verify that no response can be sent without the owning user's explicit approval.
    and isolated browser workers.
 3. **Search and approval:** profiles, scheduler, vacancy cards, trial limits, and
    approval-only submission.
-4. **Payments:** Telegram Stars, entitlements, promotion, reminders, support,
-   refund handling, and operator receipt workflow.
+4. **Payments:** Telegram Stars, standalone Robokassa checkout, unified
+   entitlements, promotion, reminders, support, provider-specific refund handling,
+   and operator receipt workflow.
 5. **Operations:** Docker Compose deployment, monitoring, backups, restore test,
    rate limits, and administrator controls.
 6. **Pilot and expansion:** 5-10 users, defect and load review, then controlled
@@ -314,6 +347,8 @@ verify that no response can be sent without the owning user's explicit approval.
 
 - Telegram Bot Payments for Digital Goods and Services:
   <https://core.telegram.org/bots/payments-stars>
+- Robokassa agreement and tariffs for self-employed merchants:
+  <https://robokassa.com/media/dogovori/main_docs/dogovor_robokassa.pdf>
 - Federal Tax Service guidance for Professional Income Tax receipts:
   <https://npd.nalog.ru/faq/>
 
