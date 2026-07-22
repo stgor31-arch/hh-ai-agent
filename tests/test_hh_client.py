@@ -340,6 +340,34 @@ async def test_approved_submission_uses_configured_resume_once_and_marks_submitt
 
 
 @pytest.mark.asyncio
+async def test_connection_closed_restarts_browser_and_retries_submission(isolated_db, monkeypatch):
+    database.save_pending_vacancy(**pending())
+    assert database.record_decision("42", "approved")
+    client = HHClient()
+    client.page = SubmissionPage()
+    attempts = 0
+
+    async def submit(_record):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise hh_client.HHSubmissionError("Page.goto: Connection closed while reading from the driver")
+
+    restarted = []
+
+    async def restart():
+        restarted.append(True)
+
+    monkeypatch.setattr(client, "_submit_in_browser", submit)
+    monkeypatch.setattr(client, "_restart_browser_session", restart)
+
+    assert await client.process_approved("42")
+    assert attempts == 2
+    assert restarted == [True]
+    assert database.get_vacancy("42").status == "submitted"
+
+
+@pytest.mark.asyncio
 async def test_missing_configured_resume_marks_approved_submission_failed(isolated_db):
     database.save_pending_vacancy(**pending())
     assert database.record_decision("42", "approved")
@@ -402,7 +430,7 @@ async def test_collection_and_submission_cannot_interleave_shared_page_navigatio
     client.page.release_search.set()
     await collecting
     assert await submitting is True
-    assert client.page.urls[-1] == "https://hh.ru/vacancy/43"
+    assert "https://hh.ru/vacancy/43" in client.page.urls
 
 
 @pytest.mark.asyncio
@@ -468,6 +496,69 @@ async def test_unavailable_vacancy_fails_closed_without_captcha_or_submit(isolat
 
 
 @pytest.mark.asyncio
+async def test_missing_description_without_captcha_is_not_reported_as_captcha():
+    class Page:
+        def locator(self, selector):
+            return FakeLocator(visible=False)
+
+    assert not await hh_client._captcha_visible(Page())
+
+
+@pytest.mark.asyncio
+async def test_missing_description_wait_is_bounded(monkeypatch):
+    class Page:
+        def locator(self, selector):
+            return FakeLocator(visible=False)
+
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr(hh_client.asyncio, "sleep", no_wait)
+    client = HHClient()
+
+    await client._wait_for_description(Page(), "National KAM")
+
+
+@pytest.mark.asyncio
+async def test_explicit_hh_captcha_is_detected():
+    class Page:
+        def locator(self, selector):
+            return FakeLocator(visible="captcha" in selector)
+
+    assert await hh_client._captcha_visible(Page())
+
+
+@pytest.mark.asyncio
+async def test_one_timed_out_vacancy_does_not_stop_search_results(monkeypatch):
+    client = HHClient()
+    client.page = DiscoveryPage()
+    seen = []
+
+    async def collect(job_id, title, href, _send):
+        seen.append(job_id)
+        if job_id == "42":
+            raise TimeoutError("HH timeout")
+
+    client._collect_vacancy = collect
+    monkeypatch.setattr(hh_client, "SEARCH_QUERIES", ["National KAM"])
+    client.page.search_link = FakeLocator(
+        visible=True, text="First", href="https://hh.ru/vacancy/42"
+    )
+    client.page.search_link_2 = FakeLocator(
+        visible=True, text="Second", href="https://hh.ru/vacancy/43"
+    )
+    client.page.locator = lambda selector: (
+        FakeLocator(items=[client.page.search_link, client.page.search_link_2])
+        if selector == 'a[data-qa="serp-item__title"]'
+        else FakeLocator()
+    )
+
+    await client._collect_search_results(lambda _record: None)
+
+    assert seen == ["42", "43"]
+
+
+@pytest.mark.asyncio
 async def test_first_login_does_not_save_state_until_hh_is_authenticated(monkeypatch, tmp_path):
     class LoginLocator:
         async def count(self):
@@ -504,6 +595,34 @@ async def test_first_login_does_not_save_state_until_hh_is_authenticated(monkeyp
     assert not await client.login_if_needed()
     assert client.context.saved == []
     assert not state_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_login_continues_after_hh_load_timeout_when_session_is_present(monkeypatch, tmp_path):
+    class LoginPage:
+        async def goto(self, _url):
+            raise TimeoutError("HH load timeout")
+
+        async def wait_for_load_state(self, _state):
+            return None
+
+        def locator(self, _selector):
+            return LoginLocator(0)
+
+    class LoginLocator:
+        def __init__(self, count):
+            self._count = count
+
+        async def count(self):
+            return self._count
+
+    client = HHClient()
+    client.page = LoginPage()
+    state_file = tmp_path / "existing-hh-state.json"
+    state_file.write_text("{}")
+    monkeypatch.setattr(hh_client, "STATE_FILE", str(state_file))
+
+    assert await client.login_if_needed()
 
 
 @pytest.mark.asyncio

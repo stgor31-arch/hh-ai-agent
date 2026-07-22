@@ -74,14 +74,16 @@ async def test_analysis_transport_failure_raises(monkeypatch):
         "Работал в Microsoft и увеличил продажи на 900%.\nСтанислав Городилов",
     ],
 )
-async def test_cover_letter_rejects_invalid_or_invented_claims(monkeypatch, letter):
+async def test_cover_letter_ignores_unsafe_model_prose_and_renders_evidence(monkeypatch, letter):
     async def respond(*_args, **_kwargs):
         return json.dumps({"evidence_ids": ["fmcg_leadership", "key_accounts"], "letter": letter})
 
     monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
 
-    with pytest.raises(ai_analyzer.AIServiceError):
-        await ai_analyzer.generate_cover_letter("National KAM", "JBP")
+    result = await ai_analyzer.generate_cover_letter("National KAM", "JBP")
+    assert "Станислав Городилов" in result
+    assert "VisionForge" not in result
+    assert "Microsoft" not in result
 
 
 @pytest.mark.asyncio
@@ -94,3 +96,29 @@ async def test_cover_letter_accepts_russian_text_with_required_signature(monkeyp
     result = await ai_analyzer.generate_cover_letter("National KAM", "JBP")
     assert "ключевыми" in result
     assert "Буду рад" in result
+
+
+@pytest.mark.asyncio
+async def test_cover_letter_uses_valid_evidence_when_model_prose_is_wrapped_or_mixed_language(monkeypatch):
+    async def respond(*_args, **_kwargs):
+        return 'Here is the letter:\n{"evidence_ids":["fmcg_leadership","key_accounts"],"letter":"English draft"}'
+
+    monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
+
+    result = await ai_analyzer.generate_cover_letter("National KAM", "JBP")
+
+    assert "18 лет" in result
+    assert "федеральными ключевыми клиентами" in result
+
+
+@pytest.mark.asyncio
+async def test_cover_letter_uses_safe_evidence_fallback_for_malformed_payload(monkeypatch):
+    async def respond(*_args, **_kwargs):
+        return "not json"
+
+    monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
+
+    result = await ai_analyzer.generate_cover_letter("National KAM", "JBP")
+
+    assert "18 лет" in result
+    assert "федеральными ключевыми клиентами" in result

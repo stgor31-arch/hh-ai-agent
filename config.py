@@ -14,8 +14,10 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3") # Укажите исполь
 
 # HH.ru настройки
 SEARCH_AREA = 1
-MIN_SALARY_RUB = 290_000
+MIN_SALARY_RUB = 250_000
 SEARCH_INTERVAL_SECONDS = int(os.getenv("SEARCH_INTERVAL_SECONDS", "1800"))
+HH_SUBMISSIONS_ENABLED = os.getenv("HH_SUBMISSIONS_ENABLED", "0") == "1"
+HH_HEADLESS = os.getenv("HH_HEADLESS", "0") == "1"
 
 # Ключевые слова для поиска вакансий в Москве
 SEARCH_QUERIES = [

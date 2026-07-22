@@ -77,6 +77,16 @@ def test_submitting_record_reaches_submitted_or_failed_terminal_state(isolated_d
     assert record.error is None
 
 
+def test_connection_closed_submission_can_be_requeued_safely(isolated_db):
+    database.save_pending_vacancy(**pending())
+    database.record_decision("42", "approved")
+    database.claim_approved_vacancy("42")
+    database.mark_failed("42", "Page.goto: Connection closed while reading from the driver")
+
+    assert database.retry_connection_closed_submissions() == 1
+    assert database.get_vacancy("42").status == "approved"
+
+
 def test_schema_rejects_invalid_vacancy_status(isolated_db):
     database.save_pending_vacancy(**pending())
 

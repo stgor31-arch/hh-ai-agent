@@ -1,10 +1,13 @@
 import asyncio
 import html
+import time
+from datetime import datetime
 from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 import database
 from config import (
+    HH_SUBMISSIONS_ENABLED,
     OLLAMA_MODEL,
     OLLAMA_URL,
     SEARCH_INTERVAL_SECONDS,
@@ -138,15 +141,23 @@ async def validate_runtime_dependencies() -> None:
 async def search_loop(client: HHClient) -> None:
     """Collect suitable vacancies and send cards; never submit an HH response."""
     while True:
+        from tg_bot import set_runtime_status
+
         try:
             await retry_pending_telegram_sync()
         except Exception:
             print("Telegram status sync will retry shortly.")
         try:
             await client.collect_vacancies(send_vacancy_for_approval)
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            next_search = datetime.fromtimestamp(
+                time.time() + SEARCH_INTERVAL_SECONDS
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            set_runtime_status(last_search_at=now, next_search_at=next_search, last_error="")
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
+            set_runtime_status(last_error=str(exc)[:300])
             print("Vacancy collection failed; the next search will retry.")
         await asyncio.sleep(SEARCH_INTERVAL_SECONDS)
 
@@ -164,6 +175,9 @@ async def submission_loop(client: HHClient) -> None:
             except Exception:
                 continue
             database.clear_pending_notification(job_id)
+        if not HH_SUBMISSIONS_ENABLED:
+            await asyncio.sleep(2)
+            continue
         try:
             approved_records = database.list_approved_vacancies()
         except Exception:
@@ -211,6 +225,8 @@ async def main() -> None:
     bot = telegram_bot
     database.init_db()
     print("Database initialized.")
+    from tg_bot import set_runtime_status
+    set_runtime_status(started_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
     client = HHClient()
     tasks = []
@@ -221,6 +237,7 @@ async def main() -> None:
             return
 
         await client.reconcile_interrupted_submissions()
+        database.retry_connection_closed_submissions()
 
         await send_notification("🤖 ИИ-агент запущен: вакансии ждут подтверждения в Telegram.")
         tasks = [

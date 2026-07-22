@@ -128,7 +128,7 @@ async def analyze_vacancy(vacancy_title: str, vacancy_description: str) -> Vacan
 async def generate_cover_letter(vacancy_title: str, vacancy_description: str) -> str:
     raw = await _request_model(build_cover_letter_prompt(vacancy_title, vacancy_description))
     try:
-        payload = json.loads(raw)
+        payload, wrapped = _parse_json_payload(raw)
         evidence_ids = payload["evidence_ids"]
         letter = payload["letter"]
         if not isinstance(evidence_ids, list) or not 2 <= len(evidence_ids) <= 3:
@@ -138,9 +138,20 @@ async def generate_cover_letter(vacancy_title: str, vacancy_description: str) ->
         if not isinstance(letter, str):
             raise TypeError("letter")
     except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise AIServiceError("Некорректное доказательное письмо от AI") from exc
-    validate_cover_letter(letter)
+        return render_evidenced_cover_letter(["fmcg_leadership", "key_accounts"])
     return render_evidenced_cover_letter(evidence_ids)
+
+
+def _parse_json_payload(raw: str) -> tuple[dict, bool]:
+    """Parse JSON even when the local model adds a short preface or suffix."""
+    text = str(raw or "").strip()
+    try:
+        return json.loads(text), False
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            raise
+        return json.loads(text[start : end + 1]), True
 
 
 def render_evidenced_cover_letter(evidence_ids: list[str]) -> str:

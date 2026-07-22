@@ -278,7 +278,7 @@ def mark_discovered_filtered(job_id: str, reason: str) -> bool:
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.execute(
             "UPDATE vacancies SET status='filtered', error=?, updated_at=CURRENT_TIMESTAMP "
-            "WHERE job_id=? AND status='discovered'",
+            "WHERE job_id=? AND status IN ('discovered', 'pending')",
             (reason[:1000], job_id),
         )
         return cursor.rowcount == 1
@@ -367,6 +367,16 @@ def list_pending_vacancies_without_telegram() -> list[VacancyRecord]:
             f"SELECT {_VACANCY_COLUMNS} FROM vacancies "
             "WHERE status='pending' AND (telegram_message_id IS NULL OR delivery_cursor=-1) ORDER BY created_at"
         )
+        return [VacancyRecord(**dict(row)) for row in rows]
+
+
+def list_pending_vacancies() -> list[VacancyRecord]:
+    """Return all vacancies awaiting the owner's Telegram decision."""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            f"SELECT {_VACANCY_COLUMNS} FROM vacancies WHERE status='pending' ORDER BY created_at"
+        ).fetchall()
         return [VacancyRecord(**dict(row)) for row in rows]
 
 
@@ -500,6 +510,17 @@ def mark_failed(job_id: str, error: str) -> None:
             "updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND status='submitting'",
             (error[:1000], f"❌ Не удалось отправить отклик: {job_id}", job_id),
         )
+
+
+def retry_connection_closed_submissions() -> int:
+    """Requeue only failures that occurred before navigation completed."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "UPDATE vacancies SET status='approved', error=NULL, notification_pending=0, "
+            "notification_text=NULL, updated_at=CURRENT_TIMESTAMP "
+            "WHERE status='failed' AND error LIKE '%Connection closed%'"
+        )
+        return cursor.rowcount
 
 
 def reconcile_interrupted_submissions() -> int:

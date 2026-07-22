@@ -1,11 +1,13 @@
 import asyncio
 import html
+from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.filters import Command
 
 import database
+import filter_store
 from config import TG_BOT_TOKEN, TG_USER_ID
 
 
@@ -13,6 +15,57 @@ TELEGRAM_MESSAGE_LIMIT = 4096
 
 bot = Bot(token=TG_BOT_TOKEN)
 dp = Dispatcher()
+RUNTIME_STATUS = {
+    "started_at": None,
+    "last_search_at": None,
+    "next_search_at": None,
+    "last_error": "",
+}
+
+
+def set_runtime_status(**values) -> None:
+    RUNTIME_STATUS.update(values)
+
+
+def _status_time(value) -> str:
+    return str(value) if value else "не выполнялся"
+
+
+def build_status_text() -> str:
+    pending = len(database.list_pending_vacancies())
+    approved = len(database.list_approved_vacancies())
+    error = RUNTIME_STATUS.get("last_error") or "нет"
+    icon = "🟡" if RUNTIME_STATUS.get("last_error") else "🟢"
+    return (
+        f"{icon} Агент работает\n\n"
+        f"Запущен: {_status_time(RUNTIME_STATUS.get('started_at'))}\n"
+        f"Последний поиск: {_status_time(RUNTIME_STATUS.get('last_search_at'))}\n"
+        f"Следующий поиск: {_status_time(RUNTIME_STATUS.get('next_search_at'))}\n"
+        f"Ожидают подтверждения: {pending}\n"
+        f"Одобрено к отправке: {approved}\n"
+        f"Последняя ошибка: {html.escape(error)}"
+    )
+
+
+def filters_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="♻️ Сбросить фильтры", callback_data="filters:reset"),
+    ]])
+
+
+def build_filters_text() -> str:
+    return (
+        f"{filter_store.format_filters()}\n\n"
+        "Команды изменения:\n"
+        "<code>/filter_add Текст запроса</code>\n"
+        "<code>/filter_remove Текст запроса</code>\n"
+        "<code>/salary 250000</code>\n"
+        "<code>/allow_add коммерческое</code>\n"
+        "<code>/allow_remove коммерческое</code>\n"
+        "<code>/block_add маркетолог</code>\n"
+        "<code>/block_remove маркетолог</code>\n"
+        "<code>/filters_reset</code>"
+    )
 
 
 def _escape_limited(value: str, limit: int) -> str:
@@ -247,6 +300,130 @@ async def cmd_start(message: Message):
     else:
         await message.answer(f"Извините, у вас нет доступа к этому боту.\nВаш ID: <code>{message.from_user.id}</code>\nСкопируйте его и пропишите в файл .env как TG_USER_ID, после чего перезапустите скрипт.")
 
+
+@dp.message(Command("status"))
+async def cmd_status(message: Message):
+    if str(message.from_user.id) != TG_USER_ID:
+        await message.answer("Нет доступа")
+        return
+    await message.answer(build_status_text(), parse_mode="HTML")
+
+
+@dp.message(Command("filters"))
+async def cmd_filters(message: Message):
+    if str(message.from_user.id) != TG_USER_ID:
+        await message.answer("Нет доступа")
+        return
+    await message.answer(build_filters_text(), parse_mode="HTML", reply_markup=filters_keyboard())
+
+
+@dp.message(Command("filter_add"))
+async def cmd_filter_add(message: Message):
+    if str(message.from_user.id) != TG_USER_ID:
+        await message.answer("Нет доступа")
+        return
+    query = (message.text or "").partition(" ")[2].strip()
+    if not query:
+        await message.answer("Укажите запрос: /filter_add Директор по продажам")
+        return
+    data = filter_store.load_filters()
+    if query.lower() not in {item.lower() for item in data["search_queries"]}:
+        data["search_queries"].append(query[:120])
+        filter_store.save_filters(data)
+    await message.answer(build_filters_text(), parse_mode="HTML", reply_markup=filters_keyboard())
+
+
+@dp.message(Command("filter_remove"))
+async def cmd_filter_remove(message: Message):
+    if str(message.from_user.id) != TG_USER_ID:
+        await message.answer("Нет доступа")
+        return
+    query = (message.text or "").partition(" ")[2].strip()
+    data = filter_store.load_filters()
+    remaining = [item for item in data["search_queries"] if item.lower() != query.lower()]
+    if query and len(remaining) != len(data["search_queries"]):
+        data["search_queries"] = remaining
+        filter_store.save_filters(data)
+    await message.answer(build_filters_text(), parse_mode="HTML", reply_markup=filters_keyboard())
+
+
+@dp.message(Command("salary"))
+async def cmd_salary(message: Message):
+    if str(message.from_user.id) != TG_USER_ID:
+        await message.answer("Нет доступа")
+        return
+    raw = (message.text or "").partition(" ")[2].strip().replace(" ", "")
+    try:
+        salary = int(raw)
+    except ValueError:
+        await message.answer("Укажите сумму целым числом: /salary 250000")
+        return
+    data = filter_store.load_filters()
+    data["min_salary_rub"] = salary
+    filter_store.save_filters(data)
+    await message.answer(build_filters_text(), parse_mode="HTML", reply_markup=filters_keyboard())
+
+
+async def _edit_marker(message: Message, field: str, add: bool) -> None:
+    if str(message.from_user.id) != TG_USER_ID:
+        await message.answer("Нет доступа")
+        return
+    marker = (message.text or "").partition(" ")[2].strip()
+    if not marker:
+        await message.answer("Укажите текст маркера после команды")
+        return
+    data = filter_store.load_filters()
+    values = data[field]
+    if add:
+        if marker.lower() not in {item.lower() for item in values}:
+            values.append(marker[:120])
+    else:
+        values[:] = [item for item in values if item.lower() != marker.lower()]
+    filter_store.save_filters(data)
+    await message.answer(build_filters_text(), parse_mode="HTML", reply_markup=filters_keyboard())
+
+
+@dp.message(Command("allow_add"))
+async def cmd_allow_add(message: Message):
+    await _edit_marker(message, "allowed_markers", True)
+
+
+@dp.message(Command("allow_remove"))
+async def cmd_allow_remove(message: Message):
+    await _edit_marker(message, "allowed_markers", False)
+
+
+@dp.message(Command("block_add"))
+async def cmd_block_add(message: Message):
+    await _edit_marker(message, "blocked_markers", True)
+
+
+@dp.message(Command("block_remove"))
+async def cmd_block_remove(message: Message):
+    await _edit_marker(message, "blocked_markers", False)
+
+
+@dp.message(Command("filters_reset"))
+async def cmd_filters_reset(message: Message):
+    if str(message.from_user.id) != TG_USER_ID:
+        await message.answer("Нет доступа")
+        return
+    filter_store.reset_filters()
+    await message.answer(build_filters_text(), parse_mode="HTML", reply_markup=filters_keyboard())
+
+
+@dp.callback_query(F.data == "filters:reset")
+async def handle_filters_reset(callback: CallbackQuery):
+    if str(callback.from_user.id) != TG_USER_ID:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    filter_store.reset_filters()
+    await callback.answer("Фильтры сброшены")
+    if callback.message is not None:
+        await callback.message.edit_text(
+            build_filters_text(), parse_mode="HTML", reply_markup=filters_keyboard()
+        )
+
 captcha_event = asyncio.Event()
 captcha_solution = ""
 
@@ -279,6 +456,7 @@ async def handle_text(message: Message):
 async def start_bot():
     """Запускает бота (long-polling)"""
     print("Запуск Telegram-бота...")
+    await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
 if __name__ == "__main__":

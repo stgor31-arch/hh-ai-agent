@@ -67,6 +67,56 @@ def test_card_contains_escaped_vacancy_data_and_decision_buttons(isolated_db):
     ]
 
 
+def test_status_text_reports_runtime_and_queue_counts(isolated_db, monkeypatch):
+    database.save_pending_vacancy(**pending())
+    monkeypatch.setattr(
+        tg_bot,
+        "RUNTIME_STATUS",
+        {
+            "started_at": "2026-07-21 12:00",
+            "last_search_at": "2026-07-21 12:10",
+            "next_search_at": "2026-07-21 12:40",
+            "last_error": "",
+        },
+    )
+
+    text = tg_bot.build_status_text()
+
+    assert "🟢 Агент работает" in text
+    assert "Последний поиск: 2026-07-21 12:10" in text
+    assert "Следующий поиск: 2026-07-21 12:40" in text
+    assert "Ожидают подтверждения: 1" in text
+
+
+def test_status_text_turns_yellow_after_search_error(isolated_db, monkeypatch):
+    monkeypatch.setattr(
+        tg_bot,
+        "RUNTIME_STATUS",
+        {
+            "started_at": "2026-07-21 12:00",
+            "last_search_at": None,
+            "next_search_at": None,
+            "last_error": "HH timeout",
+        },
+    )
+
+    assert tg_bot.build_status_text().startswith("🟡 Агент работает")
+
+
+def test_filters_text_exposes_active_queries_and_edit_commands(monkeypatch, tmp_path):
+    monkeypatch.setattr(tg_bot.filter_store, "FILTERS_PATH", tmp_path / "filters.json")
+    text = tg_bot.build_filters_text()
+    assert "Активные фильтры" in text
+    assert "Директор по продажам" in text
+    assert "/filter_add" in text
+    assert "/salary 250000" in text
+
+
+def test_filters_keyboard_has_reset_action():
+    markup = tg_bot.filters_keyboard()
+    assert markup.inline_keyboard[0][0].callback_data == "filters:reset"
+
+
 @pytest.mark.asyncio
 async def test_unauthorized_callback_cannot_decide(isolated_db):
     database.save_pending_vacancy(**pending())

@@ -4,7 +4,7 @@ from vacancy_rules import SalaryData, is_salary_eligible
 
 def test_candidate_search_configuration():
     assert SEARCH_AREA == 1
-    assert MIN_SALARY_RUB == 290_000
+    assert MIN_SALARY_RUB == 250_000
     assert TARGET_RESUME_NAME == "Старший менеджер по работе с ключевыми клиентами"
     assert SEARCH_QUERIES == [
         "National KAM", "Group KAM", "Head of Key Accounts",

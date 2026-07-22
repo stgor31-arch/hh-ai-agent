@@ -221,6 +221,7 @@ async def test_search_loop_only_collects(monkeypatch):
 @pytest.mark.asyncio
 async def test_submission_loop_processes_approved_queue_record(monkeypatch):
     record = SimpleNamespace(job_id="42", title="National KAM")
+    monkeypatch.setattr(main, "HH_SUBMISSIONS_ENABLED", True)
     processed = []
     notifications = []
 
