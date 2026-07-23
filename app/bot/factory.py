@@ -6,7 +6,10 @@ from app.bot.middleware import TenantContextMiddleware
 from app.bot.onboarding import OnboardingService, register_onboarding_handlers
 from app.config import get_settings
 from app.db import async_session_factory
+from app.repositories.profiles import ProfileRepository
 from app.repositories.users import UsersRepository
+from app.services.profile_editor import ProfileEditor
+from app.bot.settings_handlers import SettingsController, register_settings_handlers
 
 
 def create_bot() -> Bot:
@@ -19,15 +22,22 @@ def create_dispatcher(users_repository=None) -> Dispatcher:
     """Build a dispatcher for the additive multi-user flow, not legacy routes."""
 
     repository = users_repository
+    settings = get_settings()
     if repository is None:
         repository = UsersRepository(
             async_session_factory,
-            administrator_telegram_ids=get_settings().administrator_telegram_ids,
+            administrator_telegram_ids=settings.administrator_telegram_ids,
         )
     router = Router(name="onboarding")
     router.message.outer_middleware(TenantContextMiddleware(repository))
     router.callback_query.outer_middleware(TenantContextMiddleware(repository))
     register_onboarding_handlers(router, OnboardingService(repository))
+    profiles_repository = ProfileRepository(
+        async_session_factory, max_active_profiles=settings.max_active_profiles
+    )
+    register_settings_handlers(
+        router, SettingsController(ProfileEditor(profiles_repository), profiles_repository)
+    )
     dispatcher = Dispatcher()
     dispatcher.include_router(router)
     return dispatcher

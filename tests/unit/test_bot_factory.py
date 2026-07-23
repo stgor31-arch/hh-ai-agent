@@ -27,7 +27,7 @@ async def test_dispatcher_injects_configured_administrator_allowlist(monkeypatch
     monkeypatch.setattr(
         bot_factory,
         "get_settings",
-        lambda: SimpleNamespace(administrator_telegram_ids=(501, 502)),
+        lambda: SimpleNamespace(administrator_telegram_ids=(501, 502), max_active_profiles=3),
     )
     monkeypatch.setattr(bot_factory, "UsersRepository", CapturingRepository)
 
