@@ -42,7 +42,7 @@ async def user_repo():
             session.add(admin)
         admin_user_id = admin.id
     try:
-        yield UsersRepository(factory), factory, admin_user_id
+        yield UsersRepository(factory, administrator_telegram_ids={1}), factory, admin_user_id
     finally:
         await engine.dispose()
         async with bootstrap_engine.begin() as connection:
@@ -128,3 +128,82 @@ async def test_suspended_user_cannot_consume_another_invitation(user_repo):
             select(Invitation).where(Invitation.token_hash == hash_token(token))
         )
     assert invitation.redeemed_at is None
+
+
+@pytest.mark.asyncio
+async def test_deleted_user_cannot_consume_another_invitation(user_repo):
+    repository, factory, admin_user_id = user_repo
+    async with factory() as session:
+        async with session.begin():
+            session.add(User(telegram_id=105, state="deleted"))
+    token = await repository.create_invitation(
+        admin_user_id, datetime.now(timezone.utc) + timedelta(minutes=5)
+    )
+
+    with pytest.raises(InvitationUnavailable):
+        await repository.redeem_invitation(token, telegram_id=105)
+
+    async with factory() as session:
+        invitation = await session.scalar(
+            select(Invitation).where(Invitation.token_hash == hash_token(token))
+        )
+    assert invitation.redeemed_at is None
+
+
+@pytest.mark.asyncio
+async def test_invitation_expiring_while_waiting_for_row_lock_is_unavailable(user_repo):
+    repository, factory, admin_user_id = user_repo
+    token = await repository.create_invitation(
+        admin_user_id, datetime.now(timezone.utc) + timedelta(milliseconds=300)
+    )
+
+    with pytest.raises(RuntimeError, match="rollback lock holder"):
+        async with factory() as locking_session:
+            async with locking_session.begin():
+                await locking_session.scalar(
+                    select(Invitation)
+                    .where(Invitation.token_hash == hash_token(token))
+                    .with_for_update()
+                )
+                redemption = asyncio.create_task(
+                    repository.redeem_invitation(token, telegram_id=106)
+                )
+                await asyncio.sleep(0.6)
+                raise RuntimeError("rollback lock holder")
+
+    with pytest.raises(InvitationUnavailable):
+        await redemption
+
+
+@pytest.mark.asyncio
+async def test_two_invitations_racing_for_one_telegram_account_create_one_user(user_repo):
+    repository, factory, admin_user_id = user_repo
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    first_token = await repository.create_invitation(admin_user_id, expires_at)
+    second_token = await repository.create_invitation(admin_user_id, expires_at)
+
+    results = await asyncio.gather(
+        repository.redeem_invitation(first_token, telegram_id=107),
+        repository.redeem_invitation(second_token, telegram_id=107),
+    )
+
+    assert {result.telegram_id for result in results} == {107}
+    assert len({result.id for result in results}) == 1
+    async with factory() as session:
+        users = await session.scalars(select(User).where(User.telegram_id == 107))
+    assert len(list(users)) == 1
+
+
+@pytest.mark.asyncio
+async def test_only_configured_administrator_can_create_invitation(user_repo):
+    repository, factory, _ = user_repo
+    async with factory() as session:
+        async with session.begin():
+            non_admin = User(telegram_id=108)
+            session.add(non_admin)
+        non_admin_id = non_admin.id
+
+    with pytest.raises(InvitationUnavailable):
+        await repository.create_invitation(
+            non_admin_id, datetime.now(timezone.utc) + timedelta(minutes=5)
+        )

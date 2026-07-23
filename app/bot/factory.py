@@ -15,10 +15,13 @@ def create_bot() -> Bot:
     return Bot(token=get_settings().telegram_bot_token)
 
 
-def create_dispatcher(users_repository=None) -> Dispatcher:
+def create_dispatcher(users_repository=None, *, administrator_telegram_ids=()) -> Dispatcher:
     """Build a dispatcher for the additive multi-user flow, not legacy routes."""
 
-    repository = users_repository or UsersRepository(async_session_factory)
+    repository = users_repository or UsersRepository(
+        async_session_factory,
+        administrator_telegram_ids=administrator_telegram_ids,
+    )
     router = Router(name="onboarding")
     router.message.outer_middleware(TenantContextMiddleware(repository))
     router.callback_query.outer_middleware(TenantContextMiddleware(repository))

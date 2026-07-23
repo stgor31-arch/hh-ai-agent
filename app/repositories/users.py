@@ -23,8 +23,9 @@ class ConsentUnavailable(Exception):
 class UsersRepository:
     """Store users and invitations in short tenant-safe transactions."""
 
-    def __init__(self, session_factory):
+    def __init__(self, session_factory, *, administrator_telegram_ids=()):
         self._session_factory = session_factory
+        self._administrator_telegram_ids = frozenset(administrator_telegram_ids)
 
     async def create_invitation(self, admin_user_id, expires_at: datetime) -> str:
         """Create a single-use invitation and return its never-persisted token."""
@@ -34,6 +35,16 @@ class UsersRepository:
         raw_token = secrets.token_urlsafe(32)
         async with self._session_factory() as session:
             async with session.begin():
+                administrator = await session.scalar(
+                    select(User)
+                    .where(
+                        User.id == admin_user_id,
+                        User.telegram_id.in_(self._administrator_telegram_ids),
+                    )
+                    .with_for_update()
+                )
+                if administrator is None:
+                    raise InvitationUnavailable("invitation issuer is unavailable")
                 invitation = Invitation(
                     token_hash=hash_token(raw_token),
                     issued_by_user_id=admin_user_id,
@@ -46,7 +57,6 @@ class UsersRepository:
         """Atomically redeem an invitation for one Telegram account."""
 
         token_hash = hash_token(raw_token)
-        now = datetime.now(timezone.utc)
         async with self._session_factory() as session:
             async with session.begin():
                 invitation = await session.scalar(
@@ -54,6 +64,7 @@ class UsersRepository:
                     .where(Invitation.token_hash == token_hash)
                     .with_for_update()
                 )
+                now = await session.scalar(select(func.clock_timestamp()))
                 if (
                     invitation is None
                     or invitation.redeemed_at is not None
@@ -109,7 +120,7 @@ class UsersRepository:
 
     async def accept_consent(
         self,
-        telegram_id: int,
+        user_id,
         offer_version: str,
         privacy_version: str,
         consent_version: str,
@@ -121,7 +132,7 @@ class UsersRepository:
             async with session.begin():
                 user = await session.scalar(
                     select(User)
-                    .where(User.telegram_id == telegram_id)
+                    .where(User.id == user_id)
                     .with_for_update()
                 )
                 if user is None or user.state != UserState.TERMS_PENDING:

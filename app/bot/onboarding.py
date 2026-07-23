@@ -49,10 +49,10 @@ class OnboardingService:
                 )
         return self._resume_reply(user)
 
-    async def accept_consent(self, telegram_id: int) -> OnboardingReply:
+    async def accept_consent(self, user_id) -> OnboardingReply:
         try:
             user = await self._users_repository.accept_consent(
-                telegram_id,
+                user_id,
                 OFFER_VERSION,
                 PRIVACY_VERSION,
                 CONSENT_VERSION,
@@ -92,8 +92,8 @@ def register_onboarding_handlers(router: Router, service: OnboardingService) -> 
         await message.answer(reply.text, reply_markup=markup)
 
     @router.callback_query(F.data == "onboarding:accept_consent")
-    async def accept_consent(callback: CallbackQuery) -> None:
-        reply = await service.accept_consent(callback.from_user.id)
+    async def accept_consent(callback: CallbackQuery, user_id) -> None:
+        reply = await service.accept_consent(user_id)
         await callback.answer()
         if callback.message is not None:
             await callback.message.answer(reply.text)

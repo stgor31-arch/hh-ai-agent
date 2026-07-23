@@ -43,7 +43,7 @@ async def bot_harness():
             )
         )
     factory = async_sessionmaker(engine, expire_on_commit=False)
-    repository = UsersRepository(factory)
+    repository = UsersRepository(factory, administrator_telegram_ids={1})
 
     class BotHarness:
         async def message(self, telegram_id, text):
@@ -86,13 +86,15 @@ async def test_uninvited_start_does_not_create_user(bot_harness):
 
 @pytest.mark.asyncio
 async def test_start_resumes_terms_then_hh_after_versioned_consent(bot_harness):
-    harness, repository, _, admin_user_id = bot_harness
+    harness, repository, factory, admin_user_id = bot_harness
     token = await repository.create_invitation(
         admin_user_id, datetime.now(timezone.utc) + timedelta(minutes=5)
     )
 
     invited = await harness.message(telegram_id=405, text="/start " + token)
-    accepted = await OnboardingService(repository).accept_consent(405)
+    async with factory() as session:
+        user = await repository.get_by_telegram_id(405, session=session)
+    accepted = await OnboardingService(repository).accept_consent(user.id)
     resumed = await harness.message(telegram_id=405, text="/start")
 
     assert invited.state == UserState.TERMS_PENDING
@@ -110,7 +112,10 @@ async def test_consent_stores_all_document_versions_and_utc_timestamp(bot_harnes
     )
     await harness.message(telegram_id=406, text="/start " + token)
 
-    await OnboardingService(repository).accept_consent(406)
+    async with factory() as session:
+        user = await repository.get_by_telegram_id(406, session=session)
+
+    await OnboardingService(repository).accept_consent(user.id)
 
     async with factory() as session:
         user = await repository.get_by_telegram_id(406, session=session)
@@ -128,7 +133,7 @@ async def test_middleware_rejects_unauthorized_and_suspended_users(bot_harness):
     handled = []
 
     async def handler(event, data):
-        handled.append(data["tenant_user"].telegram_id)
+        handled.append((data["tenant_user"].telegram_id, data["user_id"]))
         return "handled"
 
     unauthorized = SimpleNamespace(from_user=SimpleNamespace(id=407), text="/status")
@@ -141,6 +146,42 @@ async def test_middleware_rejects_unauthorized_and_suspended_users(bot_harness):
     suspended = SimpleNamespace(from_user=SimpleNamespace(id=408), text="/status")
     assert await middleware(handler, suspended, {}) is None
     assert handled == []
+
+
+@pytest.mark.asyncio
+async def test_middleware_injects_internal_user_id_for_authorized_tenant(bot_harness):
+    _, repository, factory, _ = bot_harness
+    middleware = TenantContextMiddleware(repository)
+    async with factory() as session:
+        async with session.begin():
+            user = User(telegram_id=410)
+            session.add(user)
+        user_id = user.id
+
+    async def handler(event, data):
+        return data["user_id"]
+
+    event = SimpleNamespace(from_user=SimpleNamespace(id=410), text="/status")
+    assert await middleware(handler, event, {}) == user_id
+
+
+@pytest.mark.asyncio
+async def test_consent_is_authorized_by_internal_user_id_not_telegram_id(bot_harness):
+    harness, repository, factory, admin_user_id = bot_harness
+    token = await repository.create_invitation(
+        admin_user_id, datetime.now(timezone.utc) + timedelta(minutes=5)
+    )
+    await harness.message(telegram_id=411, text="/start " + token)
+    async with factory() as session:
+        invited = await repository.get_by_telegram_id(411, session=session)
+
+    accepted = await OnboardingService(repository).accept_consent(invited.id)
+
+    assert accepted.state == UserState.HH_PENDING
+    async with factory() as session:
+        persisted = await repository.get_by_telegram_id(411, session=session)
+    assert persisted.id == invited.id
+    assert persisted.state == UserState.HH_PENDING
 
 
 @pytest.mark.asyncio
