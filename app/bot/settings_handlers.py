@@ -19,6 +19,7 @@ class SettingsResult:
     text: str
     stale: bool = False
     draft_version: object = None
+    markup: object = None
 
 
 class PendingProfileEdit(BaseFilter):
@@ -149,6 +150,11 @@ class SettingsController:
             draft = await self._editor.update(
                 user_id, profile_id, field, value, draft_version
             )
+        except ValueError:
+            return SettingsResult(
+                "Проверьте значение и попробуйте ещё раз. Черновик сохранён без изменений.",
+                draft_version=draft_version,
+            )
         except DraftUnavailable:
             self._pending_fields.pop(key, None)
             return SettingsResult("Черновик устарел. Открыта текущая версия профиля.", True)
@@ -161,22 +167,22 @@ class SettingsController:
     async def save(self, user_id, profile_id, draft_version):
         draft = await self._editor.draft(user_id, profile_id)
         if draft is None or draft.draft_version != draft_version:
-            return SettingsResult("Черновик устарел. Показана текущая версия профиля.", True)
+            return await self.stale_view(user_id, profile_id)
         try:
             await self._editor.confirm_draft(user_id, profile_id, draft_version)
         except DraftUnavailable:
-            return SettingsResult("Черновик устарел. Показана текущая версия профиля.", True)
+            return await self.stale_view(user_id, profile_id)
         self._pending_fields.pop((user_id, str(profile_id)), None)
         return SettingsResult("Настройки сохранены: создана новая версия профиля.")
 
     async def cancel(self, user_id, profile_id, draft_version):
         draft = await self._editor.draft(user_id, profile_id)
         if draft is None or draft.draft_version != draft_version:
-            return SettingsResult("Черновик устарел. Показана текущая версия профиля.", True)
+            return await self.stale_view(user_id, profile_id)
         try:
             await self._editor.cancel_draft(user_id, profile_id, draft_version)
         except DraftUnavailable:
-            return SettingsResult("Черновик устарел. Показана текущая версия профиля.", True)
+            return await self.stale_view(user_id, profile_id)
         self._pending_fields.pop((user_id, str(profile_id)), None)
         return SettingsResult("Изменения отменены.")
 
@@ -209,8 +215,65 @@ class SettingsController:
         lines = ["Настройки поиска:"]
         for profile in profiles:
             state = "работает" if profile.is_active else "пауза"
-            lines.append("• %s — %s" % (profile.name, state))
+            lines.append(
+                "• %s — %s, изменён %s"
+                % (profile.name, state, self._format_time(profile.updated_at))
+            )
         return "\n".join(lines)
+
+    async def profile_view(self, user_id, profile_id, refresh_draft=False):
+        """Render every active setting, optionally renewing a live draft lease."""
+
+        profile, version, resume = await self._profiles.profile_details(user_id, profile_id)
+        if refresh_draft:
+            draft = await self._editor.touch_draft(user_id, profile_id)
+        else:
+            draft = await self._editor.draft(user_id, profile_id)
+        lines = [
+            profile.name,
+            "Статус: %s" % ("работает" if profile.is_active else "пауза"),
+            "Версия: %s" % version.version,
+            "Изменено: %s" % self._format_time(profile.updated_at),
+            "Запросы: %s" % self._join(version.queries),
+            "Должности: %s" % self._join(version.target_titles),
+            "Регион: %s" % version.hh_area_name,
+            "Зарплата: %s ₽"
+            % (version.minimum_salary_rub if version.minimum_salary_rub else "не указана"),
+            "Без зарплаты: %s" % ("да" if version.include_without_salary else "нет"),
+            "Формат работы: %s" % self._join(version.work_formats),
+            "Резюме: %s" % resume.title,
+            "Предпочтения: %s" % (version.additional_preferences or "—"),
+        ]
+        if draft is not None:
+            lines.append("Черновик %s: несохранённые изменения восстановлены." % draft.draft_version)
+            markup = draft_actions_keyboard(profile_id, draft.draft_version)
+            draft_version = draft.draft_version
+        else:
+            markup = profile_actions_keyboard(profile_id, profile.is_active)
+            draft_version = None
+        return SettingsResult(
+            "\n".join(lines), draft_version=draft_version, markup=markup
+        )
+
+    async def stale_view(self, user_id, profile_id):
+        """Read current state only; stale callback payloads must not mutate it."""
+
+        if self._profiles is None:
+            return SettingsResult("Черновик устарел. Показана текущая версия профиля.", True)
+        view = await self.profile_view(user_id, profile_id)
+        return SettingsResult(
+            "Черновик устарел. Показана текущая версия профиля.\n\n" + view.text,
+            True,
+            markup=view.markup,
+        )
+
+    @staticmethod
+    def _join(values):
+        return ", ".join(values or ()) or "—"
+
+    @staticmethod
+    def _format_time(value):
+        return value.strftime("%Y-%m-%d %H:%M UTC") if value is not None else "—"
 
 
 def register_settings_handlers(router: Router, controller: SettingsController) -> None:
@@ -243,22 +306,13 @@ def register_settings_handlers(router: Router, controller: SettingsController) -
     @router.callback_query(F.data.startswith("profile:"))
     async def open_profile(callback: CallbackQuery, user_id) -> None:
         profile_id = (callback.data or "").split(":", 1)[1]
-        markup = None
         try:
-            profile = await controller._profiles.profile(user_id, profile_id)
-            version = await controller._profiles.current_version(user_id, profile_id)
-            text = "%s\nВерсия %s\nРегион: %s\nЗарплата: %s ₽" % (
-                profile.name,
-                version.version,
-                version.hh_area_name,
-                version.minimum_salary_rub or "не указана",
-            )
-            markup = profile_actions_keyboard(profile_id, profile.is_active)
+            result = await controller.profile_view(user_id, profile_id, refresh_draft=True)
         except (PermissionError, ValueError):
-            text = "Профиль недоступен. Показаны текущие настройки."
+            result = SettingsResult("Профиль недоступен. Показаны текущие настройки.", True)
         await callback.answer()
         if callback.message is not None:
-            await callback.message.answer(text, reply_markup=markup)
+            await callback.message.answer(result.text, reply_markup=result.markup)
 
     @router.callback_query(F.data.startswith("edit:"))
     async def edit(callback: CallbackQuery, user_id) -> None:
@@ -272,7 +326,7 @@ def register_settings_handlers(router: Router, controller: SettingsController) -
             result = SettingsResult("Профиль или поле недоступны.", True)
         await callback.answer()
         if callback.message is not None:
-            await callback.message.answer(result.text)
+            await callback.message.answer(result.text, reply_markup=result.markup)
 
     @router.callback_query(F.data.startswith("save:"))
     async def save(callback: CallbackQuery, user_id) -> None:
@@ -283,7 +337,7 @@ def register_settings_handlers(router: Router, controller: SettingsController) -
             result = SettingsResult("Черновик устарел. Показаны текущие настройки.", True)
         await callback.answer()
         if callback.message is not None:
-            await callback.message.answer(result.text)
+            await callback.message.answer(result.text, reply_markup=result.markup)
 
     @router.callback_query(F.data.startswith("cancel:"))
     async def cancel(callback: CallbackQuery, user_id) -> None:
@@ -294,7 +348,7 @@ def register_settings_handlers(router: Router, controller: SettingsController) -
             result = SettingsResult("Черновик устарел. Показаны текущие настройки.", True)
         await callback.answer()
         if callback.message is not None:
-            await callback.message.answer(result.text)
+            await callback.message.answer(result.text, reply_markup=result.markup)
 
     @router.callback_query(F.data.startswith("archive:"))
     async def archive_request(callback: CallbackQuery, user_id) -> None:

@@ -58,3 +58,98 @@ async def test_only_a_pending_edit_consumes_a_regular_text_message():
     assert await filter_(SimpleNamespace(), user_id=1) is False
     controller._pending_fields[(1, "profile-id")] = ("queries", 1)
     assert await filter_(SimpleNamespace(), user_id=1) is True
+
+
+@pytest.mark.asyncio
+async def test_invalid_value_keeps_durable_draft_and_returns_corrective_message():
+    class Editor:
+        async def update(self, *args):
+            raise ValueError("salary must be a positive RUB amount")
+
+    controller = SettingsController(Editor())
+    controller._pending_fields[(1, "profile-id")] = ("minimum_salary_rub", 4)
+
+    result = await controller.submit_value(1, "profile-id", "много")
+
+    assert result.stale is False
+    assert "проверьте" in result.text.lower()
+    assert controller._pending_fields[(1, "profile-id")] == ("minimum_salary_rub", 4)
+
+
+@pytest.mark.asyncio
+async def test_profile_and_stale_rendering_include_complete_current_state():
+    profile = SimpleNamespace(
+        id="profile-id", name="Sales", is_active=True, updated_at=None
+    )
+    version = SimpleNamespace(
+        version=3,
+        queries=["sales director"],
+        target_titles=["Sales Director"],
+        hh_area_name="Москва",
+        minimum_salary_rub=290000,
+        include_without_salary=True,
+        work_formats=["remote"],
+        additional_preferences="B2B",
+    )
+    resume = SimpleNamespace(id="resume-id", title="Основное резюме")
+
+    class Profiles:
+        async def profile_details(self, user_id, profile_id):
+            return profile, version, resume
+
+    class Editor:
+        async def draft(self, user_id, profile_id):
+            return None
+
+    controller = SettingsController(Editor(), Profiles())
+    view = await controller.profile_view(1, "profile-id")
+    stale = await controller.stale_view(1, "profile-id")
+
+    for label in (
+        "Изменено",
+        "Запросы",
+        "Должности",
+        "Зарплата",
+        "Без зарплаты",
+        "Формат работы",
+        "Резюме",
+        "Предпочтения",
+    ):
+        assert label in view.text
+        assert label in stale.text
+
+
+@pytest.mark.asyncio
+async def test_restart_view_recovers_live_draft_revision_and_save_cancel_controls():
+    profile = SimpleNamespace(
+        id="profile-id", name="Sales", is_active=True, updated_at=None
+    )
+    version = SimpleNamespace(
+        version=1,
+        queries=["sales"],
+        target_titles=["Sales"],
+        hh_area_name="Москва",
+        minimum_salary_rub=290000,
+        include_without_salary=False,
+        work_formats=["remote"],
+        additional_preferences=None,
+    )
+    resume = SimpleNamespace(id="resume-id", title="Основное резюме")
+
+    class Profiles:
+        async def profile_details(self, user_id, profile_id):
+            return profile, version, resume
+
+    class RestartedEditor:
+        async def touch_draft(self, user_id, profile_id):
+            return SimpleNamespace(draft_version=7, values={"minimum_salary_rub": 350000})
+
+        async def draft(self, user_id, profile_id):
+            return SimpleNamespace(draft_version=7, values={"minimum_salary_rub": 350000})
+
+    controller = SettingsController(RestartedEditor(), Profiles())
+    view = await controller.profile_view(1, "profile-id", refresh_draft=True)
+
+    assert "Черновик 7" in view.text
+    callbacks = [button.callback_data for row in view.markup.inline_keyboard for button in row]
+    assert callbacks == ["save:profile-id:7", "cancel:profile-id:7"]

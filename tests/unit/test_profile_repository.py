@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models import Base, Resume, SearchProfileDraft, User
 from app.repositories.profiles import DraftUnavailable, ProfileLimitReached, ProfileRepository
+from app.services.profile_editor import ProfileEditor
 
 
 def _test_database_url():
@@ -172,3 +173,41 @@ async def test_pause_resume_copy_and_archive_are_tenant_scoped(profile_repo):
     assert (await repository.current_version(user_id, copied.id)).version == 1
     await repository.archive(user_id, profile.id)
     assert [item.id for item in await repository.list_profiles(user_id)] == [copied.id]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_confirm_creates_exactly_one_next_version(profile_repo):
+    repository, user_id, _, resume_id, _ = profile_repo
+    profile = await repository.create(user_id, "Sales", _base_values(resume_id))
+    draft = await repository.save_draft(
+        user_id, profile.id, {"minimum_salary_rub": 350000}
+    )
+
+    results = await asyncio.gather(
+        repository.confirm_draft(user_id, profile.id, draft.draft_version),
+        repository.confirm_draft(user_id, profile.id, draft.draft_version),
+        return_exceptions=True,
+    )
+
+    assert sum(not isinstance(result, Exception) for result in results) == 1
+    assert sum(isinstance(result, DraftUnavailable) for result in results) == 1
+    assert (await repository.current_version(user_id, profile.id)).version == 2
+
+
+@pytest.mark.asyncio
+async def test_reopening_live_draft_refreshes_expiry_and_recovers_values_after_restart(profile_repo):
+    repository, user_id, _, resume_id, _ = profile_repo
+    profile = await repository.create(user_id, "Sales", _base_values(resume_id))
+    draft = await repository.save_draft(
+        user_id, profile.id, {"minimum_salary_rub": 350000}
+    )
+
+    restarted_editor = ProfileEditor(repository)
+    recovered = await restarted_editor.begin_edit(
+        user_id, profile.id, "minimum_salary_rub"
+    )
+
+    assert recovered.draft_version == draft.draft_version
+    assert recovered.value == 350000
+    live_draft = await repository.draft(user_id, profile.id)
+    assert live_draft.expires_at > draft.expires_at

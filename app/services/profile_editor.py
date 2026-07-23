@@ -1,14 +1,67 @@
 """Validation and field-by-field editing for durable search-profile drafts."""
 
+import asyncio
 import inspect
+import json
 import re
 from dataclasses import dataclass
+from functools import partial
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
 from app.repositories.profiles import DraftUnavailable
 
 
 _SPACE = re.compile(r"\s+")
 _SALARY = re.compile(r"^[0-9][0-9\s\u00a0]*(?:\s*(?:руб\.?|₽))?$", re.IGNORECASE)
+
+
+class HHAreaResolver:
+    """Bounded adapter for the public HH area suggestion endpoint."""
+
+    _URL = "https://api.hh.ru/suggests/areas"
+
+    def __init__(self, *, fetch_json=None, timeout_seconds=5, max_results=10):
+        if timeout_seconds <= 0 or max_results <= 0:
+            raise ValueError("HH.ru area resolver bounds must be positive")
+        self._fetch_json = fetch_json or self._fetch_json_from_hh
+        self._timeout_seconds = timeout_seconds
+        self._max_results = max_results
+
+    async def __call__(self, query):
+        text = str(query).strip()
+        if not text:
+            raise ValueError("Введите название региона HH.ru")
+        url = "%s?%s" % (self._URL, urlencode({"text": text}))
+        try:
+            payload = self._fetch_json(url, self._timeout_seconds)
+            if inspect.isawaitable(payload):
+                payload = await payload
+        except (OSError, ValueError, json.JSONDecodeError):
+            raise ValueError("Не удалось проверить регион HH.ru. Повторите попытку.")
+        items = payload.get("items", ()) if isinstance(payload, dict) else ()
+        areas = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            area_id = str(item.get("id", "")).strip()
+            name = str(item.get("text", item.get("name", ""))).strip()
+            if area_id and name:
+                areas.append({"id": area_id, "name": name})
+            if len(areas) == self._max_results:
+                break
+        return areas
+
+    async def _fetch_json_from_hh(self, url, timeout_seconds):
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            None, partial(self._fetch_json_sync, url, timeout_seconds)
+        )
+
+    @staticmethod
+    def _fetch_json_sync(url, timeout_seconds):
+        with urlopen(url, timeout=timeout_seconds) as response:
+            return json.loads(response.read(1024 * 1024).decode("utf-8"))
 
 
 def validate_salary(value):
@@ -119,6 +172,9 @@ class ProfileEditor:
     async def draft(self, user_id, profile_id):
         return await self._profiles.draft(user_id, profile_id)
 
+    async def touch_draft(self, user_id, profile_id):
+        return await self._profiles.touch_draft(user_id, profile_id)
+
     async def cancel_draft(self, user_id, profile_id, expected_draft_version=None):
         return await self._profiles.cancel_draft(
             user_id, profile_id, expected_draft_version=expected_draft_version
@@ -133,7 +189,20 @@ class ProfileEditor:
             return {field: validate_salary(value)}
         if field == "include_without_salary":
             if isinstance(value, str):
-                value = value.strip().casefold() in ("да", "yes", "true", "1")
+                normalized = value.strip().casefold()
+                choices = {
+                    "да": True,
+                    "yes": True,
+                    "true": True,
+                    "1": True,
+                    "нет": False,
+                    "no": False,
+                    "false": False,
+                    "0": False,
+                }
+                if normalized not in choices:
+                    raise ValueError("Введите «да» или «нет» для вакансий без зарплаты")
+                value = choices[normalized]
             if not isinstance(value, bool):
                 raise ValueError("include_without_salary must be yes or no")
             return {field: value}

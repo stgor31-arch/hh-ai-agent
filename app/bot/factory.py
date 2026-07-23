@@ -4,12 +4,12 @@ from aiogram import Bot, Dispatcher, Router
 
 from app.bot.middleware import TenantContextMiddleware
 from app.bot.onboarding import OnboardingService, register_onboarding_handlers
+from app.bot.settings_handlers import SettingsController, register_settings_handlers
 from app.config import get_settings
 from app.db import async_session_factory
 from app.repositories.profiles import ProfileRepository
 from app.repositories.users import UsersRepository
-from app.services.profile_editor import ProfileEditor
-from app.bot.settings_handlers import SettingsController, register_settings_handlers
+from app.services.profile_editor import HHAreaResolver, ProfileEditor
 
 
 def create_bot() -> Bot:
@@ -36,7 +36,11 @@ def create_dispatcher(users_repository=None) -> Dispatcher:
         async_session_factory, max_active_profiles=settings.max_active_profiles
     )
     register_settings_handlers(
-        router, SettingsController(ProfileEditor(profiles_repository), profiles_repository)
+        router,
+        SettingsController(
+            ProfileEditor(profiles_repository, area_lookup=HHAreaResolver()),
+            profiles_repository,
+        ),
     )
     dispatcher = Dispatcher()
     dispatcher.include_router(router)

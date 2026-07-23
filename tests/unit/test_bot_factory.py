@@ -13,6 +13,7 @@ os.environ.setdefault(
 os.environ.setdefault("SESSION_ENCRYPTION_ACTIVE_VERSION", "v1")
 
 import app.bot.factory as bot_factory
+from app.services.profile_editor import HHAreaResolver
 
 
 @pytest.mark.asyncio
@@ -35,3 +36,23 @@ async def test_dispatcher_injects_configured_administrator_allowlist(monkeypatch
 
     assert captured["session_factory"] is bot_factory.async_session_factory
     assert captured["administrator_telegram_ids"] == (501, 502)
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_wires_a_live_bounded_hh_area_resolver(monkeypatch):
+    captured = {}
+
+    class CapturingEditor:
+        def __init__(self, profiles_repository, *, area_lookup):
+            captured["area_lookup"] = area_lookup
+
+    monkeypatch.setattr(
+        bot_factory,
+        "get_settings",
+        lambda: SimpleNamespace(administrator_telegram_ids=(), max_active_profiles=3),
+    )
+    monkeypatch.setattr(bot_factory, "ProfileEditor", CapturingEditor)
+
+    bot_factory.create_dispatcher()
+
+    assert isinstance(captured["area_lookup"], HHAreaResolver)

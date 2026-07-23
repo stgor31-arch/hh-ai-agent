@@ -120,6 +120,8 @@ class ProfileRepository:
                     )
                     session.add(draft)
                     await session.flush()
+                else:
+                    draft.expires_at = now + timedelta(days=7)
             return draft
 
     async def draft(self, user_id, profile_id):
@@ -137,6 +139,26 @@ class ProfileRepository:
                 return None
             if draft.expires_at <= await self._now(session):
                 return None
+            return draft
+
+    async def touch_draft(self, user_id, profile_id):
+        """Refresh a live draft when its owner returns to the profile."""
+
+        async with self._session_factory() as session:
+            async with session.begin():
+                profile = await self._owned_profile(session, user_id, profile_id, lock=True)
+                draft = await session.scalar(
+                    select(SearchProfileDraft)
+                    .where(
+                        SearchProfileDraft.user_id == user_id,
+                        SearchProfileDraft.profile_id == profile.id,
+                    )
+                    .with_for_update()
+                )
+                now = await self._now(session)
+                if draft is None or draft.expires_at <= now:
+                    return None
+                draft.expires_at = now + timedelta(days=7)
             return draft
 
     async def save_draft(
@@ -286,6 +308,23 @@ class ProfileRepository:
     async def profile(self, user_id, profile_id):
         async with self._session_factory() as session:
             return await self._owned_profile(session, user_id, profile_id)
+
+    async def profile_details(self, user_id, profile_id):
+        """Read the current version and its tenant-owned resume for the UI."""
+
+        async with self._session_factory() as session:
+            profile = await self._owned_profile(session, user_id, profile_id)
+            version = await self._current_for_profile(session, user_id, profile)
+            resume = await session.scalar(
+                select(Resume).where(
+                    Resume.id == version.resume_id,
+                    Resume.user_id == user_id,
+                    Resume.archived_at.is_(None),
+                )
+            )
+            if resume is None:
+                raise PermissionError("resume is unavailable")
+            return profile, version, resume
 
     async def _owned_profile(self, session, user_id, profile_id, lock=False):
         statement = select(SearchProfile).where(
