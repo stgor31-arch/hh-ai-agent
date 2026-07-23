@@ -239,7 +239,9 @@ The minimum durable entities are:
 - `users`: Telegram identity, access state, invite, consent versions, trial state;
 - `hh_accounts`: encrypted session reference, connection health, HH identity hash;
 - `resumes`: HH resume identity, display metadata, confirmed candidate summary;
-- `search_profiles`: tenant settings, active flag, version, next-run time;
+- `search_profiles`: tenant settings, active flag, current version, next-run time;
+- `search_profile_versions`: immutable confirmed versions used by vacancy records;
+- `search_profile_drafts`: one resumable, unconfirmed edit per user and profile;
 - `vacancies`: HH identity, profile version, extracted data, evaluation, letter,
   delivery and decision state;
 - `submission_attempts`: atomic claim, HH evidence, error class, timestamps;
@@ -275,6 +277,15 @@ submission.
 
 ## 12. Telegram commands
 
+After onboarding, the bot displays a persistent main menu:
+
+- `📊 Статус`;
+- `⚙️ Настройки поиска`;
+- `💳 Подписка`;
+- `❓ Помощь`.
+
+The corresponding slash commands remain available for accessibility and recovery.
+
 User commands:
 
 - `/start` — onboarding or current entry point;
@@ -289,6 +300,80 @@ User commands:
 Administrator commands are restricted to configured Telegram IDs and cover
 invitations, user suspension, operational status, and safe job retry. They do not
 expose stored credentials or full sensitive content.
+
+### 12.1 Status menu
+
+`📊 Статус` and `/status` display only the requesting user's data:
+
+- overall search condition;
+- HH.ru connection condition;
+- number of active profiles out of three;
+- last completed and next planned search times;
+- trial or subscription condition and expiry;
+- counters for today and for all time.
+
+The counters are:
+
+- **found:** unique vacancies discovered and durably recorded;
+- **sent to Telegram:** vacancy cards positively acknowledged as delivered;
+- **approved:** unique owner approval decisions accepted by the service;
+- **responses submitted:** submissions positively confirmed by HH.ru;
+- **skipped:** unique owner rejection decisions;
+- **errors:** terminal user-visible failures, counted once per vacancy operation,
+  not individual retry attempts.
+
+The display must not infer submission from approval. `responses submitted` can be
+lower than `approved`. Counts are derived from durable state and event timestamps,
+not in-process counters, so restarts do not reset them.
+
+System condition is calculated as:
+
+- `🟢 Поиск работает` when at least one profile is active, entitlement permits
+  search, HH.ru is connected, and required search workers are healthy;
+- `🟡 Требуется внимание` when service remains reachable but reauthentication,
+  CAPTCHA, a degraded dependency, or a profile-specific problem blocks some work;
+- `🔴 Поиск остановлен` when all profiles are paused, entitlement is absent or
+  expired, HH.ru is disconnected, or search workers are unavailable.
+
+If the entire bot service is offline it cannot answer `/status`; external
+monitoring must alert the administrator. The menu therefore reports application
+health, not a guarantee that an unreachable bot can report its own outage.
+
+All events are stored in UTC. Each user has an IANA timezone, defaulting to
+`Europe/Moscow`. `Today` means midnight through the current instant in that user
+timezone; `all time` covers the user's retained history. Day-boundary calculations
+must remain correct across timezone changes.
+
+### 12.2 Search settings menu
+
+`⚙️ Настройки поиска` and `/settings` list up to three profiles with their name,
+active/paused state, and last modification time. Selecting a profile shows:
+
+- search queries and target titles;
+- HH.ru region;
+- minimum monthly income in RUB;
+- whether vacancies without stated salary are included;
+- acceptable work formats;
+- selected resume;
+- additional preferences;
+- current immutable version and last modification time.
+
+Each field has a separate edit action. The bot asks one focused question, validates
+the answer, shows the proposed value, and offers `✅ Сохранить` and `Отмена`.
+Confirmed settings remain active while a draft is edited. Saving creates a new
+immutable profile version and applies it starting with the next search. Cancelling
+discards the draft. Drafts survive a process restart but expire after seven days
+of inactivity.
+
+Validation requires a positive RUB salary value, an HH.ru region selected from
+verified search results, unique normalized queries, an existing user-owned resume,
+and no more than three active profiles. A profile may be paused, resumed, copied,
+or deleted. Deletion requires separate confirmation and archives the profile so
+historical vacancy records retain their original version reference.
+
+Changing a profile or resume does not rewrite already prepared cards or letters.
+Stale or repeated callbacks return the current state and must not duplicate a
+version, decision, notification, or search job.
 
 ## 13. Testing and acceptance criteria
 
@@ -307,7 +392,15 @@ The release requires automated tests for:
    success verification;
 9. isolated session encryption, expiry, reconnect, CAPTCHA, and deletion;
 10. worker crash recovery, bounded retries, notification retry, backup and restore;
-11. log redaction and absence of cross-user information in Telegram messages.
+11. log redaction and absence of cross-user information in Telegram messages;
+12. status counters for today and all time, timezone boundaries, durable restart
+    behavior, and strict separation of found, delivered, approved, submitted,
+    skipped, and failed events;
+13. green, yellow, and red status derivation for subscription, HH.ru, profile,
+    CAPTCHA, dependency, and worker-health combinations;
+14. field-by-field profile editing, validation, cancellation, confirmation,
+    seven-day draft expiry, immutable versions, concurrent search safety, profile
+    limits, archival deletion, and stale or repeated callbacks.
 
 Before general availability, run an end-to-end pilot with 5-10 invited users,
 test Telegram Stars and Robokassa in their supported test environments, perform a
