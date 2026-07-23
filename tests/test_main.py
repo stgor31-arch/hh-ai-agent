@@ -2,6 +2,7 @@ import asyncio
 import os
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,14 +18,19 @@ config.TG_USER_ID = os.environ["TG_USER_ID"]
 import main
 
 
-def test_import_with_placeholder_settings_reaches_startup_validation():
+def test_import_with_placeholder_settings_reaches_startup_validation(tmp_path):
     environment = os.environ.copy()
     environment.pop("TG_BOT_TOKEN", None)
     environment.pop("TG_USER_ID", None)
+    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
 
     result = subprocess.run(
-        [sys.executable, "-c", "import main; main.validate_startup()"],
-        cwd=os.getcwd(),
+        [
+            sys.executable,
+            "-c",
+            "import dotenv; dotenv.load_dotenv = lambda: False; import main; main.validate_startup()",
+        ],
+        cwd=tmp_path,
         env=environment,
         capture_output=True,
         text=True,

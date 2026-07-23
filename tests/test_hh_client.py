@@ -529,7 +529,7 @@ async def test_explicit_hh_captcha_is_detected():
 
 
 @pytest.mark.asyncio
-async def test_one_timed_out_vacancy_does_not_stop_search_results(monkeypatch):
+async def test_one_timed_out_vacancy_does_not_stop_search_results(monkeypatch, isolated_db):
     client = HHClient()
     client.page = DiscoveryPage()
     seen = []
