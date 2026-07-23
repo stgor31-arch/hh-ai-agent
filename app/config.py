@@ -4,9 +4,10 @@ import base64
 import binascii
 from functools import lru_cache
 import re
+from typing import Annotated, Tuple
 
-from pydantic import Field, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 _VERSIONED_KEY = re.compile(r"v[1-9][0-9]*:[A-Za-z0-9_-]+$")
@@ -45,6 +46,9 @@ class Settings(BaseSettings):
     max_active_profiles: int = Field(3, validation_alias="MAX_ACTIVE_PROFILES")
     trial_card_limit: int = Field(3, validation_alias="TRIAL_CARD_LIMIT")
     trial_response_limit: int = Field(3, validation_alias="TRIAL_RESPONSE_LIMIT")
+    administrator_telegram_ids: Annotated[Tuple[int, ...], NoDecode] = Field(
+        (), validation_alias="ADMIN_TELEGRAM_IDS"
+    )
 
     def __init__(self, **values):
         """Allow explicit field-name construction without adding env aliases."""
@@ -63,11 +67,46 @@ class Settings(BaseSettings):
             "max_active_profiles": "MAX_ACTIVE_PROFILES",
             "trial_card_limit": "TRIAL_CARD_LIMIT",
             "trial_response_limit": "TRIAL_RESPONSE_LIMIT",
+            "administrator_telegram_ids": "ADMIN_TELEGRAM_IDS",
         }
         for field_name, alias in aliases.items():
             if field_name in values and alias not in values:
                 values[alias] = values.pop(field_name)
         super().__init__(**values)
+
+    @field_validator("administrator_telegram_ids", mode="before")
+    @classmethod
+    def parse_administrator_telegram_ids(cls, value):
+        """Parse the comma-separated configured Telegram administrator IDs."""
+
+        if value is None or value == "":
+            return ()
+        if isinstance(value, str):
+            values = tuple(part.strip() for part in value.split(","))
+        elif isinstance(value, (tuple, list, set)):
+            values = tuple(value)
+        else:
+            raise ValueError("ADMIN_TELEGRAM_IDS must contain numeric IDs")
+
+        if any(
+            isinstance(item, bool)
+            or not (
+                isinstance(item, int)
+                or (isinstance(item, str) and item.isdecimal())
+            )
+            for item in values
+        ):
+            raise ValueError("ADMIN_TELEGRAM_IDS must contain numeric IDs")
+        return values
+
+    @field_validator("administrator_telegram_ids")
+    @classmethod
+    def validate_administrator_telegram_ids(cls, values):
+        if any(value <= 0 for value in values):
+            raise ValueError("ADMIN_TELEGRAM_IDS must contain positive IDs")
+        if len(values) != len(set(values)):
+            raise ValueError("ADMIN_TELEGRAM_IDS must not contain duplicate IDs")
+        return values
 
     @model_validator(mode="after")
     def validate_versioned_session_keys(self):

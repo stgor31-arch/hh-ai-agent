@@ -207,3 +207,25 @@ async def test_only_configured_administrator_can_create_invitation(user_repo):
         await repository.create_invitation(
             non_admin_id, datetime.now(timezone.utc) + timedelta(minutes=5)
         )
+
+
+@pytest.mark.asyncio
+async def test_configured_administrator_can_create_invitation(user_repo):
+    repository, _, admin_user_id = user_repo
+
+    token = await repository.create_invitation(
+        admin_user_id, datetime.now(timezone.utc) + timedelta(minutes=5)
+    )
+
+    assert token
+
+
+@pytest.mark.asyncio
+async def test_empty_administrator_allowlist_fails_closed(user_repo):
+    _, factory, admin_user_id = user_repo
+    repository = UsersRepository(factory)
+
+    with pytest.raises(InvitationUnavailable):
+        await repository.create_invitation(
+            admin_user_id, datetime.now(timezone.utc) + timedelta(minutes=5)
+        )

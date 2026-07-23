@@ -1,0 +1,37 @@
+import os
+from types import SimpleNamespace
+
+import pytest
+
+os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://u:p@db/app")
+os.environ.setdefault("REDIS_URL", "redis://redis:6379/0")
+os.environ.setdefault("TG_BOT_TOKEN", "1:secret")
+os.environ.setdefault("PUBLIC_BASE_URL", "https://example.test")
+os.environ.setdefault(
+    "SESSION_ENCRYPTION_KEYS", "v1:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE"
+)
+os.environ.setdefault("SESSION_ENCRYPTION_ACTIVE_VERSION", "v1")
+
+import app.bot.factory as bot_factory
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_injects_configured_administrator_allowlist(monkeypatch):
+    captured = {}
+
+    class CapturingRepository:
+        def __init__(self, session_factory, *, administrator_telegram_ids):
+            captured["session_factory"] = session_factory
+            captured["administrator_telegram_ids"] = administrator_telegram_ids
+
+    monkeypatch.setattr(
+        bot_factory,
+        "get_settings",
+        lambda: SimpleNamespace(administrator_telegram_ids=(501, 502)),
+    )
+    monkeypatch.setattr(bot_factory, "UsersRepository", CapturingRepository)
+
+    bot_factory.create_dispatcher()
+
+    assert captured["session_factory"] is bot_factory.async_session_factory
+    assert captured["administrator_telegram_ids"] == (501, 502)
