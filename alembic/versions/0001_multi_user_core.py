@@ -141,7 +141,7 @@ def upgrade():
         sa.Column("title", sa.String(length=255), nullable=False),
         sa.Column("hh_url", sa.Text()),
         sa.Column("encrypted_artifact", sa.Text()),
-        sa.Column("candidate_summary", JSONB),
+        sa.Column("candidate_summary_encrypted", sa.Text()),
         sa.Column("summary_confirmed_at", sa.DateTime(timezone=True)),
         sa.Column("archived_at", sa.DateTime(timezone=True)),
         *timestamps(updated=True),
@@ -226,7 +226,8 @@ def upgrade():
         "search_profile_versions",
         ["current_version_id", "user_id"],
         ["id", "user_id"],
-        ondelete="RESTRICT",
+        deferrable=True,
+        initially="DEFERRED",
     )
 
     op.create_table(
@@ -276,9 +277,9 @@ def upgrade():
         sa.Column("title", sa.String(length=255)),
         sa.Column("employer_name", sa.String(length=255)),
         sa.Column("hh_url", sa.Text()),
-        sa.Column("extracted_data", JSONB),
-        sa.Column("evaluation", JSONB),
-        sa.Column("letter_text", sa.Text()),
+        sa.Column("extracted_data_encrypted", sa.Text()),
+        sa.Column("evaluation_encrypted", sa.Text()),
+        sa.Column("letter_text_encrypted", sa.Text()),
         sa.Column(
             "found_at",
             sa.DateTime(timezone=True),
@@ -416,7 +417,7 @@ def upgrade():
         sa.Column("order_id", sa.String(length=255)),
         sa.Column("currency", sa.String(length=8), nullable=False),
         sa.Column("gross_amount", sa.BigInteger(), nullable=False),
-        sa.Column("invoice_payload", sa.String(length=255)),
+        sa.Column("invoice_payload_hash", sa.String(length=64)),
         sa.Column("provider_payload", JSONB),
         sa.Column("entitlement_starts_at", sa.DateTime(timezone=True)),
         sa.Column("entitlement_ends_at", sa.DateTime(timezone=True)),
@@ -438,6 +439,11 @@ def upgrade():
         sa.Column("refunded_at", sa.DateTime(timezone=True)),
         *timestamps(updated=True),
         sa.CheckConstraint("gross_amount >= 0", name="ck_payments_nonnegative_amount"),
+        sa.CheckConstraint(
+            "invoice_payload_hash IS NULL OR "
+            "invoice_payload_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_payments_invoice_payload_sha256",
+        ),
         sa.ForeignKeyConstraint(["user_id"], ["users.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(
             ["subscription_id", "user_id"],
@@ -489,9 +495,8 @@ def upgrade():
         sa.Column("vacancy_id", UUID),
         sa.Column("kind", sa.String(length=64), nullable=False),
         sa.Column("deduplication_key", sa.String(length=255), nullable=False),
-        sa.Column("telegram_chat_id", sa.BigInteger(), nullable=False),
         sa.Column("telegram_message_id", sa.BigInteger()),
-        sa.Column("payload", JSONB, nullable=False),
+        sa.Column("payload_encrypted", sa.Text(), nullable=False),
         sa.Column(
             "status",
             enum_type(

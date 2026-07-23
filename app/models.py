@@ -171,7 +171,7 @@ class Resume(UpdatedAtMixin, Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     hh_url: Mapped[Optional[str]] = mapped_column(Text)
     encrypted_artifact: Mapped[Optional[str]] = mapped_column(Text)
-    candidate_summary: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
+    candidate_summary_encrypted: Mapped[Optional[str]] = mapped_column(Text)
     summary_confirmed_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True)
     )
@@ -187,7 +187,8 @@ class SearchProfile(UpdatedAtMixin, Base):
             ["search_profile_versions.id", "search_profile_versions.user_id"],
             name="fk_search_profiles_current_version_user",
             use_alter=True,
-            ondelete="RESTRICT",
+            deferrable=True,
+            initially="DEFERRED",
         ),
         Index("ix_search_profiles_due", "next_run_at", postgresql_where="is_active"),
     )
@@ -326,9 +327,9 @@ class Vacancy(UpdatedAtMixin, Base):
     title: Mapped[Optional[str]] = mapped_column(String(255))
     employer_name: Mapped[Optional[str]] = mapped_column(String(255))
     hh_url: Mapped[Optional[str]] = mapped_column(Text)
-    extracted_data: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
-    evaluation: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
-    letter_text: Mapped[Optional[str]] = mapped_column(Text)
+    extracted_data_encrypted: Mapped[Optional[str]] = mapped_column(Text)
+    evaluation_encrypted: Mapped[Optional[str]] = mapped_column(Text)
+    letter_text_encrypted: Mapped[Optional[str]] = mapped_column(Text)
     found_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -424,6 +425,11 @@ class Payment(UpdatedAtMixin, Base):
             ondelete="RESTRICT",
         ),
         CheckConstraint("gross_amount >= 0", name="ck_payments_nonnegative_amount"),
+        CheckConstraint(
+            "invoice_payload_hash IS NULL OR "
+            "invoice_payload_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_payments_invoice_payload_sha256",
+        ),
         Index("ix_payments_user_created", "user_id", "created_at"),
     )
 
@@ -441,7 +447,7 @@ class Payment(UpdatedAtMixin, Base):
     order_id: Mapped[Optional[str]] = mapped_column(String(255))
     currency: Mapped[str] = mapped_column(String(8), nullable=False)
     gross_amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    invoice_payload: Mapped[Optional[str]] = mapped_column(String(255))
+    invoice_payload_hash: Mapped[Optional[str]] = mapped_column(String(64))
     provider_payload: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
     entitlement_starts_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True)
@@ -502,9 +508,8 @@ class Notification(UpdatedAtMixin, Base):
     vacancy_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True))
     kind: Mapped[str] = mapped_column(String(64), nullable=False)
     deduplication_key: Mapped[str] = mapped_column(String(255), nullable=False)
-    telegram_chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     telegram_message_id: Mapped[Optional[int]] = mapped_column(BigInteger)
-    payload: Mapped[Dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    payload_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[NotificationState] = mapped_column(
         _enum_type(NotificationState, "notification_state"),
         nullable=False,

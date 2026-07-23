@@ -5,7 +5,11 @@ os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://u:p@db/app")
 os.environ.setdefault("REDIS_URL", "redis://redis:6379/0")
 os.environ.setdefault("TG_BOT_TOKEN", "1:secret")
 os.environ.setdefault("PUBLIC_BASE_URL", "https://example.test")
-os.environ.setdefault("SESSION_ENCRYPTION_KEYS", "v1:ZmFrZS1rZXktZm9yLXRlc3Rz")
+os.environ.setdefault(
+    "SESSION_ENCRYPTION_KEYS",
+    "v1:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE",
+)
+os.environ.setdefault("SESSION_ENCRYPTION_ACTIVE_VERSION", "v1")
 
 from fastapi.testclient import TestClient
 

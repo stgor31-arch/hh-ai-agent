@@ -1,9 +1,15 @@
-"""Versioned authenticated encryption and irreversible token hashing."""
+"""Tenant-bound encryption and irreversible token hashing.
+
+``SESSION_ENCRYPTION_ACTIVE_VERSION`` explicitly selects the key used for new
+envelopes. Every configured key remains available for decrypting older
+envelopes during rotation; list order has no security meaning.
+"""
 
 import base64
 import binascii
 import hashlib
 import os
+import uuid
 from typing import Dict, Tuple
 
 from cryptography.exceptions import InvalidTag
@@ -15,6 +21,10 @@ from app.config import get_settings
 
 _NONCE_BYTES = 12
 _KEY_BYTES = 32
+
+
+class EncryptionConfigurationError(ValueError):
+    """Raised when the configured encryption keyring is unusable."""
 
 
 def _decode_base64url(value: str) -> bytes:
@@ -29,26 +39,46 @@ def _decode_base64url(value: str) -> bytes:
 
 def _load_keys() -> Tuple[str, Dict[str, bytes]]:
     keys = {}
-    active_version = ""
-    for entry in get_settings().session_encryption_keys.split(","):
+    settings = get_settings()
+    for entry in settings.session_encryption_keys.split(","):
         try:
             version, encoded_key = entry.split(":", 1)
             key = _decode_base64url(encoded_key)
         except ValueError as exc:
-            raise ValueError("invalid versioned session encryption key") from exc
+            raise EncryptionConfigurationError(
+                "invalid versioned session encryption key"
+            ) from exc
+        if not version:
+            raise EncryptionConfigurationError(
+                "session encryption key version cannot be empty"
+            )
         if len(key) != _KEY_BYTES:
-            raise ValueError("session encryption keys must decode to exactly 32 bytes")
+            raise EncryptionConfigurationError(
+                "session encryption keys must decode to exactly 32 bytes"
+            )
         if version in keys:
-            raise ValueError("session encryption key versions must be unique")
+            raise EncryptionConfigurationError(
+                "session encryption key versions must be unique"
+            )
         keys[version] = key
-        active_version = version
-    if not active_version:
-        raise ValueError("at least one session encryption key is required")
+    if not keys:
+        raise EncryptionConfigurationError(
+            "at least one session encryption key is required"
+        )
+    active_version = settings.session_encryption_active_version
+    if active_version not in keys:
+        raise EncryptionConfigurationError(
+            "active session encryption key version is not configured"
+        )
     return active_version, keys
 
 
 def _associated_data(user_id) -> bytes:
-    return str(user_id).encode("utf-8")
+    try:
+        normalized = user_id if isinstance(user_id, uuid.UUID) else uuid.UUID(user_id)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError("user_id must be a valid internal UUID") from exc
+    return str(normalized).encode("ascii")
 
 
 def encrypt_bytes(user_id, plaintext: bytes) -> str:
@@ -68,9 +98,10 @@ def encrypt_bytes(user_id, plaintext: bytes) -> str:
 def decrypt_bytes(user_id, envelope: str) -> bytes:
     """Decrypt a versioned tenant-bound envelope or raise ``InvalidToken``."""
 
+    associated_data = _associated_data(user_id)
+    _, keys = _load_keys()
     try:
         version, encoded_payload = envelope.split(".", 1)
-        _, keys = _load_keys()
         key = keys[version]
         payload = _decode_base64url(encoded_payload)
         if len(payload) <= _NONCE_BYTES:
@@ -78,7 +109,7 @@ def decrypt_bytes(user_id, envelope: str) -> bytes:
         return AESGCM(key).decrypt(
             payload[:_NONCE_BYTES],
             payload[_NONCE_BYTES:],
-            _associated_data(user_id),
+            associated_data,
         )
     except (AttributeError, KeyError, TypeError, ValueError, InvalidTag) as exc:
         raise InvalidToken from exc

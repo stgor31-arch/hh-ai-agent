@@ -1,13 +1,26 @@
 """Validated configuration for the multi-user service."""
 
+import base64
+import binascii
 from functools import lru_cache
 import re
 
-from pydantic import Field, field_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 _VERSIONED_KEY = re.compile(r"v[1-9][0-9]*:[A-Za-z0-9_-]+$")
+_KEY_BYTES = 32
+
+
+def _decode_base64url(value: str) -> bytes:
+    padding = "=" * (-len(value) % 4)
+    try:
+        return base64.b64decode(
+            (value + padding).encode("ascii"), altchars=b"-_", validate=True
+        )
+    except (ValueError, UnicodeEncodeError, binascii.Error) as exc:
+        raise ValueError("SESSION_ENCRYPTION_KEYS contains invalid base64url") from exc
 
 
 class Settings(BaseSettings):
@@ -22,6 +35,9 @@ class Settings(BaseSettings):
     telegram_bot_token: str = Field(validation_alias="TG_BOT_TOKEN")
     public_base_url: str = Field(validation_alias="PUBLIC_BASE_URL")
     session_encryption_keys: str = Field(validation_alias="SESSION_ENCRYPTION_KEYS")
+    session_encryption_active_version: str = Field(
+        validation_alias="SESSION_ENCRYPTION_ACTIVE_VERSION"
+    )
     search_interval_seconds: int = Field(
         1800, validation_alias="SEARCH_INTERVAL_SECONDS"
     )
@@ -39,6 +55,9 @@ class Settings(BaseSettings):
             "telegram_bot_token": "TG_BOT_TOKEN",
             "public_base_url": "PUBLIC_BASE_URL",
             "session_encryption_keys": "SESSION_ENCRYPTION_KEYS",
+            "session_encryption_active_version": (
+                "SESSION_ENCRYPTION_ACTIVE_VERSION"
+            ),
             "search_interval_seconds": "SEARCH_INTERVAL_SECONDS",
             "default_timezone": "DEFAULT_TIMEZONE",
             "max_active_profiles": "MAX_ACTIVE_PROFILES",
@@ -50,14 +69,32 @@ class Settings(BaseSettings):
                 values[alias] = values.pop(field_name)
         super().__init__(**values)
 
-    @field_validator("session_encryption_keys")
-    @classmethod
-    def validate_versioned_session_keys(cls, value: str) -> str:
-        if not value or any(
-            _VERSIONED_KEY.fullmatch(key) is None for key in value.split(",")
+    @model_validator(mode="after")
+    def validate_versioned_session_keys(self):
+        """Validate the complete keyring and its explicit encryption key."""
+
+        entries = self.session_encryption_keys.split(",")
+        if not self.session_encryption_keys or any(
+            _VERSIONED_KEY.fullmatch(entry) is None for entry in entries
         ):
             raise ValueError("SESSION_ENCRYPTION_KEYS must contain versioned keys")
-        return value
+
+        versions = set()
+        for entry in entries:
+            version, encoded_key = entry.split(":", 1)
+            if version in versions:
+                raise ValueError("SESSION_ENCRYPTION_KEYS versions must be unique")
+            versions.add(version)
+            if len(_decode_base64url(encoded_key)) != _KEY_BYTES:
+                raise ValueError(
+                    "SESSION_ENCRYPTION_KEYS must decode to exactly 32 bytes"
+                )
+
+        if self.session_encryption_active_version not in versions:
+            raise ValueError(
+                "SESSION_ENCRYPTION_ACTIVE_VERSION must name an active configured key"
+            )
+        return self
 
 
 @lru_cache

@@ -1,23 +1,30 @@
 import asyncio
+import base64
+import json
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import inspect
+from cryptography.fernet import InvalidToken
+from sqlalchemy import delete, inspect, select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+import app.security as security
 from app.models import (
     Base,
     Notification,
     Payment,
     Resume,
     SearchProfile,
+    SearchProfileVersion,
     Subscription,
     User,
     Vacancy,
@@ -53,17 +60,86 @@ def _test_database_url():
             "TEST_DATABASE_URL must target PostgreSQL; SQLite is not supported",
             pytrace=False,
         )
+    if not (make_url(url).database or "").endswith("_test"):
+        pytest.fail(
+            "TEST_DATABASE_URL must name a dedicated database ending in _test",
+            pytrace=False,
+        )
     return url
 
 
-@pytest_asyncio.fixture
-async def migrated_engine():
-    database_url = _test_database_url()
+def _alembic_config(database_url, schema):
     config = Config(str(Path(__file__).parents[2] / "alembic.ini"))
     config.set_main_option("sqlalchemy.url", database_url)
-    await asyncio.to_thread(command.upgrade, config, "head")
+    config.attributes["schema"] = schema
+    return config
 
+
+async def _schema_tables(database_url, schema):
     engine = create_async_engine(database_url)
+    try:
+        async with engine.connect() as connection:
+            return await connection.run_sync(
+                lambda sync_connection: set(
+                    inspect(sync_connection).get_table_names(schema=schema)
+                )
+            )
+    finally:
+        await engine.dispose()
+
+
+async def _create_schema(database_url, schema):
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text('CREATE SCHEMA "%s"' % schema))
+    finally:
+        await engine.dispose()
+
+
+async def _drop_schema(database_url, schema):
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text('DROP SCHEMA "%s" CASCADE' % schema))
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture(scope="module")
+def migrated_schema():
+    database_url = _test_database_url()
+    schema = "task2_%s" % uuid.uuid4().hex
+    config = _alembic_config(database_url, schema)
+    lifecycle = {}
+
+    asyncio.run(_create_schema(database_url, schema))
+    try:
+        command.upgrade(config, "head")
+        lifecycle["first_upgrade"] = asyncio.run(
+            _schema_tables(database_url, schema)
+        )
+        command.downgrade(config, "base")
+        lifecycle["downgrade"] = asyncio.run(_schema_tables(database_url, schema))
+        command.upgrade(config, "head")
+        lifecycle["second_upgrade"] = asyncio.run(
+            _schema_tables(database_url, schema)
+        )
+        command.check(config)
+        yield database_url, schema, lifecycle
+    finally:
+        if asyncio.run(_schema_tables(database_url, schema)):
+            command.downgrade(config, "base")
+        asyncio.run(_drop_schema(database_url, schema))
+
+
+@pytest_asyncio.fixture
+async def migrated_engine(migrated_schema):
+    database_url, schema, _ = migrated_schema
+    engine = create_async_engine(
+        database_url,
+        connect_args={"server_settings": {"search_path": schema}},
+    )
     try:
         yield engine
     finally:
@@ -85,15 +161,132 @@ async def db_session(migrated_engine):
         await connection.close()
 
 
+@pytest.fixture
+def encryption_keys(monkeypatch):
+    key = base64.urlsafe_b64encode(b"a" * 32).decode().rstrip("=")
+    settings = SimpleNamespace(
+        session_encryption_keys="v1:%s" % key,
+        session_encryption_active_version="v1",
+    )
+    monkeypatch.setattr(security, "get_settings", lambda: settings)
+
+
+def test_orm_sensitive_columns_are_encrypted_envelope_contracts():
+    assert "candidate_summary_encrypted" in Resume.__table__.columns
+    assert "candidate_summary" not in Resume.__table__.columns
+    assert "extracted_data_encrypted" in Vacancy.__table__.columns
+    assert "evaluation_encrypted" in Vacancy.__table__.columns
+    assert "letter_text_encrypted" in Vacancy.__table__.columns
+    assert "extracted_data" not in Vacancy.__table__.columns
+    assert "evaluation" not in Vacancy.__table__.columns
+    assert "letter_text" not in Vacancy.__table__.columns
+    assert "payload_encrypted" in Notification.__table__.columns
+    assert "payload" not in Notification.__table__.columns
+
+
+def test_orm_notification_target_is_derived_from_user():
+    assert "telegram_chat_id" not in Notification.__table__.columns
+
+
+def test_orm_invoice_payload_is_a_constrained_hash():
+    assert "invoice_payload_hash" in Payment.__table__.columns
+    assert "invoice_payload" not in Payment.__table__.columns
+    assert any(
+        constraint.name == "ck_payments_invoice_payload_sha256"
+        for constraint in Payment.__table__.constraints
+    )
+
+
+def test_orm_current_version_relationship_is_deferred_and_deletion_safe():
+    constraint = next(
+        constraint
+        for constraint in SearchProfile.__table__.foreign_key_constraints
+        if constraint.name == "fk_search_profiles_current_version_user"
+    )
+    assert constraint.deferrable is True
+    assert constraint.initially == "DEFERRED"
+    assert constraint.ondelete is None
+
+
 @pytest.mark.asyncio
-async def test_migration_creates_complete_core_schema(migrated_engine):
+async def test_migration_upgrade_downgrade_reupgrade_and_metadata_parity(
+    migrated_engine, migrated_schema
+):
+    _, schema, lifecycle = migrated_schema
     async with migrated_engine.connect() as connection:
         table_names = await connection.run_sync(
-            lambda sync_connection: set(inspect(sync_connection).get_table_names())
+            lambda sync_connection: set(
+                inspect(sync_connection).get_table_names(schema=schema)
+            )
         )
 
-    assert EXPECTED_TABLES <= table_names
+    assert lifecycle["first_upgrade"] == EXPECTED_TABLES | {"alembic_version"}
+    assert lifecycle["downgrade"] == {"alembic_version"}
+    assert lifecycle["second_upgrade"] == EXPECTED_TABLES | {"alembic_version"}
+    assert table_names == EXPECTED_TABLES | {"alembic_version"}
     assert set(Base.metadata.tables) == EXPECTED_TABLES
+
+
+@pytest.mark.asyncio
+async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
+    migrated_engine, migrated_schema
+):
+    _, schema, _ = migrated_schema
+
+    def inspect_contract(connection):
+        inspector = inspect(connection)
+        columns = {
+            table: {column["name"] for column in inspector.get_columns(table, schema)}
+            for table in ("resumes", "vacancies", "payments", "notifications")
+        }
+        indexes = {
+            index["name"]
+            for index in inspector.get_indexes("notifications", schema=schema)
+        }
+        checks = {
+            check["name"]: check["sqltext"]
+            for check in inspector.get_check_constraints("payments", schema=schema)
+        }
+        foreign_keys = {
+            foreign_key["name"]: foreign_key
+            for table in ("notifications", "payments", "search_profiles")
+            for foreign_key in inspector.get_foreign_keys(table, schema=schema)
+        }
+        return columns, indexes, checks, foreign_keys
+
+    async with migrated_engine.connect() as connection:
+        columns, indexes, checks, foreign_keys = await connection.run_sync(
+            inspect_contract
+        )
+
+    assert "candidate_summary_encrypted" in columns["resumes"]
+    assert "candidate_summary" not in columns["resumes"]
+    assert {
+        "extracted_data_encrypted",
+        "evaluation_encrypted",
+        "letter_text_encrypted",
+    } <= columns["vacancies"]
+    assert {"extracted_data", "evaluation", "letter_text"}.isdisjoint(
+        columns["vacancies"]
+    )
+    assert "invoice_payload_hash" in columns["payments"]
+    assert "invoice_payload" not in columns["payments"]
+    assert "payload_encrypted" in columns["notifications"]
+    assert {"payload", "telegram_chat_id"}.isdisjoint(columns["notifications"])
+    assert "ix_notifications_delivery_queue" in indexes
+    assert "ck_payments_invoice_payload_sha256" in checks
+    assert foreign_keys["fk_notifications_vacancy_user"]["constrained_columns"] == [
+        "vacancy_id",
+        "user_id",
+    ]
+    assert foreign_keys["fk_payments_subscription_user"]["constrained_columns"] == [
+        "subscription_id",
+        "user_id",
+    ]
+    assert foreign_keys["fk_search_profiles_current_version_user"]["options"] == {
+        "initially": "DEFERRED",
+        "deferrable": True,
+    }
 
 
 @pytest.mark.asyncio
@@ -138,6 +331,49 @@ async def test_provider_charge_is_unique(db_session):
 
     with pytest.raises(IntegrityError):
         await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_invoice_payload_accepts_only_sha256_digest(db_session):
+    user = User(telegram_id=110)
+    db_session.add(user)
+    await db_session.flush()
+    db_session.add(
+        Payment(
+            user_id=user.id,
+            provider="telegram_stars",
+            currency="XTR",
+            gross_amount=290,
+            invoice_payload_hash="raw-invoice-token",
+        )
+    )
+
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_invoice_payload_stores_digest_without_raw_token(db_session):
+    raw_token = "single-use-invoice-token"
+    user = User(telegram_id=113)
+    db_session.add(user)
+    await db_session.flush()
+    payment = Payment(
+        user_id=user.id,
+        provider="telegram_stars",
+        currency="XTR",
+        gross_amount=290,
+        invoice_payload_hash=security.hash_token(raw_token),
+    )
+    db_session.add(payment)
+    await db_session.flush()
+
+    stored = await db_session.scalar(
+        select(Payment.invoice_payload_hash).where(Payment.id == payment.id)
+    )
+
+    assert stored == security.hash_token(raw_token)
+    assert raw_token not in stored
 
 
 @pytest.mark.asyncio
@@ -189,13 +425,176 @@ async def test_notification_cannot_reference_another_users_vacancy(db_session):
             vacancy_id=vacancy.id,
             kind="vacancy_card",
             deduplication_key="cross-tenant-notification",
-            telegram_chat_id=104,
-            payload={},
+            payload_encrypted="v1.encrypted",
         )
     )
 
     with pytest.raises(IntegrityError):
         await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_notification_chat_target_is_derived_from_owning_user_in_postgresql(
+    db_session,
+):
+    owner = User(telegram_id=107)
+    other_user = User(telegram_id=108)
+    db_session.add_all([owner, other_user])
+    await db_session.flush()
+    notification = Notification(
+        user_id=owner.id,
+        kind="subscription_reminder",
+        deduplication_key="derived-telegram-target",
+        payload_encrypted="v1.encrypted",
+    )
+    db_session.add(notification)
+    await db_session.flush()
+
+    target = await db_session.scalar(
+        select(User.telegram_id)
+        .join(Notification, Notification.user_id == User.id)
+        .where(Notification.id == notification.id)
+    )
+
+    assert target == owner.telegram_id
+    assert target != other_user.telegram_id
+
+
+@pytest.mark.asyncio
+async def test_sensitive_plaintext_is_absent_and_envelopes_are_tenant_bound(
+    db_session, encryption_keys
+):
+    owner = User(telegram_id=109)
+    other_user = User(telegram_id=111)
+    db_session.add_all([owner, other_user])
+    await db_session.flush()
+    secrets = {
+        "summary": b'{"full_name":"Candidate Secret"}',
+        "extracted": b'{"description":"Private Vacancy Content"}',
+        "evaluation": b'{"reason":"Candidate Match Secret"}',
+        "letter": b"Dear Employer, Candidate Secret Letter",
+        "notification": b'{"text":"Candidate Secret Notification"}',
+    }
+    resume = Resume(
+        user_id=owner.id,
+        hh_resume_id="resume-encrypted",
+        title="Primary",
+        candidate_summary_encrypted=security.encrypt_bytes(
+            owner.id, secrets["summary"]
+        ),
+    )
+    db_session.add(resume)
+    await db_session.flush()
+    vacancy = Vacancy(
+        user_id=owner.id,
+        hh_vacancy_id="vacancy-encrypted",
+        resume_id=resume.id,
+        extracted_data_encrypted=security.encrypt_bytes(
+            owner.id, secrets["extracted"]
+        ),
+        evaluation_encrypted=security.encrypt_bytes(
+            owner.id, secrets["evaluation"]
+        ),
+        letter_text_encrypted=security.encrypt_bytes(owner.id, secrets["letter"]),
+    )
+    db_session.add(vacancy)
+    await db_session.flush()
+    notification = Notification(
+        user_id=owner.id,
+        vacancy_id=vacancy.id,
+        kind="vacancy_card",
+        deduplication_key="encrypted-notification",
+        payload_encrypted=security.encrypt_bytes(owner.id, secrets["notification"]),
+    )
+    db_session.add(notification)
+    await db_session.flush()
+
+    stored = (
+        await db_session.execute(
+            text(
+                """
+                SELECT r.candidate_summary_encrypted,
+                       v.extracted_data_encrypted,
+                       v.evaluation_encrypted,
+                       v.letter_text_encrypted,
+                       n.payload_encrypted
+                FROM resumes AS r
+                JOIN vacancies AS v ON v.resume_id = r.id
+                JOIN notifications AS n ON n.vacancy_id = v.id
+                WHERE r.id = :resume_id
+                """
+            ),
+            {"resume_id": resume.id},
+        )
+    ).one()
+
+    assert all(
+        secret.decode() not in json.dumps(list(stored))
+        for secret in secrets.values()
+    )
+    for envelope, plaintext in zip(stored, secrets.values()):
+        assert security.decrypt_bytes(owner.id, envelope) == plaintext
+        with pytest.raises(InvalidToken):
+            security.decrypt_bytes(other_user.id, envelope)
+
+
+@pytest.mark.asyncio
+async def test_user_and_profile_deletion_resolve_current_version_cycle(db_session):
+    user = User(telegram_id=112)
+    db_session.add(user)
+    await db_session.flush()
+    resume = Resume(user_id=user.id, hh_resume_id="resume-delete", title="Primary")
+    profile = SearchProfile(user_id=user.id, name="Delete me")
+    db_session.add_all([resume, profile])
+    await db_session.flush()
+    version = SearchProfileVersion(
+        user_id=user.id,
+        profile_id=profile.id,
+        version=1,
+        queries=["python"],
+        target_titles=["Developer"],
+        hh_area_id="1",
+        hh_area_name="Moscow",
+        work_formats=["remote"],
+        resume_id=resume.id,
+    )
+    db_session.add(version)
+    await db_session.flush()
+    profile.current_version_id = version.id
+    await db_session.flush()
+
+    await db_session.delete(profile)
+    await db_session.flush()
+    assert await db_session.scalar(
+        select(SearchProfileVersion.id).where(
+            SearchProfileVersion.id == version.id
+        )
+    ) is None
+
+    second_profile = SearchProfile(user_id=user.id, name="Delete through user")
+    db_session.add(second_profile)
+    await db_session.flush()
+    second_version = SearchProfileVersion(
+        user_id=user.id,
+        profile_id=second_profile.id,
+        version=1,
+        queries=["python"],
+        target_titles=["Developer"],
+        hh_area_id="1",
+        hh_area_name="Moscow",
+        work_formats=["remote"],
+        resume_id=resume.id,
+    )
+    db_session.add(second_version)
+    await db_session.flush()
+    second_profile.current_version_id = second_version.id
+    await db_session.flush()
+
+    await db_session.execute(delete(User).where(User.id == user.id))
+    await db_session.flush()
+    assert await db_session.scalar(
+        select(SearchProfile.id).where(SearchProfile.id == second_profile.id)
+    ) is None
 
 
 @pytest.mark.asyncio

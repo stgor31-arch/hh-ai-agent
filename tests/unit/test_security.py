@@ -1,6 +1,7 @@
 import base64
 import hashlib
 from types import SimpleNamespace
+import uuid
 
 import pytest
 from cryptography.fernet import InvalidToken
@@ -12,32 +13,56 @@ import app.security as security
 def encryption_keys(monkeypatch):
     key_v1 = base64.urlsafe_b64encode(b"a" * 32).decode().rstrip("=")
     key_v2 = base64.urlsafe_b64encode(b"b" * 32).decode().rstrip("=")
-    settings = SimpleNamespace(session_encryption_keys="v1:%s,v2:%s" % (key_v1, key_v2))
+    settings = SimpleNamespace(
+        session_encryption_keys="v1:%s,v2:%s" % (key_v1, key_v2),
+        session_encryption_active_version="v1",
+    )
     monkeypatch.setattr(security, "get_settings", lambda: settings)
 
 
 def test_encrypted_envelope_is_bound_to_user():
-    envelope = security.encrypt_bytes("user-a", b"cookie-state")
+    owner_id = uuid.uuid4()
+    other_id = uuid.uuid4()
+    plaintext = b"candidate-secret-cookie-state"
+    envelope = security.encrypt_bytes(owner_id, plaintext)
 
-    assert envelope.startswith("v2.")
-    assert security.decrypt_bytes("user-a", envelope) == b"cookie-state"
+    assert envelope.startswith("v1.")
+    assert plaintext.decode() not in envelope
+    assert security.decrypt_bytes(owner_id, envelope) == plaintext
     with pytest.raises(InvalidToken):
-        security.decrypt_bytes("user-b", envelope)
+        security.decrypt_bytes(other_id, envelope)
 
 
 def test_decrypt_uses_key_version_recorded_in_envelope(monkeypatch):
     key_v1 = base64.urlsafe_b64encode(b"a" * 32).decode().rstrip("=")
-    first_settings = SimpleNamespace(session_encryption_keys="v1:%s" % key_v1)
+    first_settings = SimpleNamespace(
+        session_encryption_keys="v1:%s" % key_v1,
+        session_encryption_active_version="v1",
+    )
     monkeypatch.setattr(security, "get_settings", lambda: first_settings)
-    envelope = security.encrypt_bytes("user-a", b"rotatable")
+    user_id = uuid.uuid4()
+    envelope = security.encrypt_bytes(user_id, b"rotatable")
 
     key_v2 = base64.urlsafe_b64encode(b"b" * 32).decode().rstrip("=")
     rotated_settings = SimpleNamespace(
-        session_encryption_keys="v1:%s,v2:%s" % (key_v1, key_v2)
+        session_encryption_keys="v1:%s,v2:%s" % (key_v1, key_v2),
+        session_encryption_active_version="v2",
     )
     monkeypatch.setattr(security, "get_settings", lambda: rotated_settings)
 
-    assert security.decrypt_bytes("user-a", envelope) == b"rotatable"
+    assert security.decrypt_bytes(user_id, envelope) == b"rotatable"
+
+
+def test_encrypt_uses_explicit_active_version_independent_of_key_order(monkeypatch):
+    key_v1 = base64.urlsafe_b64encode(b"a" * 32).decode().rstrip("=")
+    key_v2 = base64.urlsafe_b64encode(b"b" * 32).decode().rstrip("=")
+    settings = SimpleNamespace(
+        session_encryption_keys="v2:%s,v1:%s" % (key_v2, key_v1),
+        session_encryption_active_version="v2",
+    )
+    monkeypatch.setattr(security, "get_settings", lambda: settings)
+
+    assert security.encrypt_bytes(uuid.uuid4(), b"active").startswith("v2.")
 
 
 @pytest.mark.parametrize(
@@ -50,7 +75,7 @@ def test_decrypt_uses_key_version_recorded_in_envelope(monkeypatch):
 )
 def test_decrypt_rejects_malformed_or_unknown_envelopes(envelope):
     with pytest.raises(InvalidToken):
-        security.decrypt_bytes("user-a", envelope)
+        security.decrypt_bytes(uuid.uuid4(), envelope)
 
 
 def test_hash_token_is_sha256_hex_digest():
@@ -62,8 +87,29 @@ def test_hash_token_is_sha256_hex_digest():
 
 def test_encryption_rejects_non_32_byte_key(monkeypatch):
     short_key = base64.urlsafe_b64encode(b"short").decode().rstrip("=")
-    settings = SimpleNamespace(session_encryption_keys="v1:%s" % short_key)
+    settings = SimpleNamespace(
+        session_encryption_keys="v1:%s" % short_key,
+        session_encryption_active_version="v1",
+    )
     monkeypatch.setattr(security, "get_settings", lambda: settings)
 
-    with pytest.raises(ValueError, match="32 bytes"):
-        security.encrypt_bytes("user-a", b"cookie-state")
+    with pytest.raises(security.EncryptionConfigurationError, match="32 bytes"):
+        security.encrypt_bytes(uuid.uuid4(), b"cookie-state")
+
+
+def test_decrypt_surfaces_configuration_errors_separately(monkeypatch):
+    key = base64.urlsafe_b64encode(b"a" * 32).decode().rstrip("=")
+    settings = SimpleNamespace(
+        session_encryption_keys="v1:%s" % key,
+        session_encryption_active_version="v2",
+    )
+    monkeypatch.setattr(security, "get_settings", lambda: settings)
+
+    with pytest.raises(security.EncryptionConfigurationError, match="active"):
+        security.decrypt_bytes(uuid.uuid4(), "v1.invalid!")
+
+
+@pytest.mark.parametrize("user_id", [None, "", " ", "user-a", 0])
+def test_encryption_requires_internal_uuid_user_identifier(user_id):
+    with pytest.raises(ValueError, match="user_id"):
+        security.encrypt_bytes(user_id, b"cookie-state")
