@@ -337,6 +337,7 @@ class Vacancy(UpdatedAtMixin, Base):
     decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     decision_callback_id: Mapped[Optional[str]] = mapped_column(String(128))
     failure_code: Mapped[Optional[str]] = mapped_column(String(64))
+    terminal_failure_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
 
 class SubmissionAttempt(UpdatedAtMixin, Base):
@@ -377,6 +378,7 @@ class SubmissionAttempt(UpdatedAtMixin, Base):
     hh_evidence: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
     error_class: Mapped[Optional[str]] = mapped_column(String(128))
     error_detail: Mapped[Optional[str]] = mapped_column(Text)
+    terminal_failure_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     attempt_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )

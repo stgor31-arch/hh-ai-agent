@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import func, select, union_all
+from sqlalchemy import String, cast, func, literal, select, union_all
 
 from app.enums import (
     HHAccountState,
@@ -86,9 +86,15 @@ def _state_value(value: Any) -> str:
     return str(getattr(value, "value", value) or "").lower()
 
 
-def _hh_condition(value: Any) -> str:
-    state = _state_value(value)
+def _hh_condition(value: Any, now_utc: Optional[datetime] = None) -> str:
+    state = _state_value(getattr(value, "state", value))
     if state == HHAccountState.CONNECTED.value:
+        if hasattr(value, "state"):
+            expires_at = getattr(value, "session_expires_at", None)
+            if not getattr(value, "encrypted_session", None) or expires_at is None:
+                return "disconnected"
+            if now_utc is not None and expires_at <= now_utc:
+                return "disconnected"
         return "connected"
     if state in (HHAccountState.CAPTCHA.value, "captcha"):
         return "captcha"
@@ -99,15 +105,24 @@ def _hh_condition(value: Any) -> str:
 
 def _as_worker_health(value: Any) -> WorkerHealth:
     if value is None:
-        return WorkerHealth()
+        return WorkerHealth(degraded_dependency=True)
     if isinstance(value, WorkerHealth):
         return value
     if isinstance(value, dict):
+        if value.get("stale", False) or not {
+            "workers_down", "degraded_dependency", "profile_errors"
+        }.intersection(value):
+            return WorkerHealth(degraded_dependency=True)
         return WorkerHealth(
             workers_down=bool(value.get("workers_down", False)),
             degraded_dependency=bool(value.get("degraded_dependency", False)),
             profile_errors=bool(value.get("profile_errors", False)),
         )
+    if getattr(value, "stale", False) or not any(
+        hasattr(value, field)
+        for field in ("workers_down", "degraded_dependency", "profile_errors")
+    ):
+        return WorkerHealth(degraded_dependency=True)
     return WorkerHealth(
         workers_down=bool(getattr(value, "workers_down", False)),
         degraded_dependency=bool(getattr(value, "degraded_dependency", False)),
@@ -196,17 +211,17 @@ class StatusService:
             )
             entitlement = await self._entitlement(session, user, now_utc)
             all_time = await self._counters(session, user_id, None, now_utc)
-            today = await self._counters(session, user_id, today_start, today_end)
+            today = await self._counters(session, user_id, today_start, min(today_end, now_utc))
 
         health = await self._health_for(user_id)
         return UserStatus(
             condition=derive_search_condition(
                 entitlement,
-                _hh_condition(hh_account.state if hh_account is not None else None),
+                _hh_condition(hh_account, now_utc),
                 active,
                 health,
             ),
-            hh_state=_hh_condition(hh_account.state if hh_account is not None else None),
+            hh_state=_hh_condition(hh_account, now_utc),
             active_profiles=len(active),
             profile_limit=self._max_active_profiles,
             last_search_at=self._last_search(active),
@@ -275,15 +290,7 @@ class StatusService:
             start,
             end,
         )
-        errors = await self._count(
-            session,
-            Vacancy.id,
-            Vacancy.user_id == user_id,
-            Vacancy.state == VacancyState.FAILED,
-            func.coalesce(Vacancy.decided_at, Vacancy.updated_at),
-            start,
-            end,
-        )
+        errors = await self._failure_count(session, user_id, start, end)
         return StatusCounters(
             found=found,
             delivered=delivered,
@@ -329,6 +336,28 @@ class StatusService:
         ).subquery()
         value = await session.scalar(
             select(func.count(func.distinct(event_ids.c.vacancy_id)))
+        )
+        return int(value or 0)
+
+    async def _failure_count(self, session, user_id, start, end) -> int:
+        """Count immutable operation identities, including a retried submission failure."""
+
+        event_ids = union_all(
+            select(
+                func.concat(literal("vacancy:"), cast(Vacancy.id, String)).label("operation_id")
+            ).where(
+                Vacancy.user_id == user_id,
+                *self._range_filters(Vacancy.terminal_failure_at, start, end),
+            ),
+            select(
+                func.concat(literal("submission:"), cast(SubmissionAttempt.id, String)).label("operation_id")
+            ).where(
+                SubmissionAttempt.user_id == user_id,
+                *self._range_filters(SubmissionAttempt.terminal_failure_at, start, end),
+            ),
+        ).subquery()
+        value = await session.scalar(
+            select(func.count(func.distinct(event_ids.c.operation_id)))
         )
         return int(value or 0)
 

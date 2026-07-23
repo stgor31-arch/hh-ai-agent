@@ -56,3 +56,20 @@ async def test_dispatcher_wires_a_live_bounded_hh_area_resolver(monkeypatch):
     bot_factory.create_dispatcher()
 
     assert isinstance(captured["area_lookup"], HHAreaResolver)
+
+
+@pytest.mark.asyncio
+async def test_status_handlers_precede_pending_profile_edit_catch_all(monkeypatch):
+    monkeypatch.setattr(
+        bot_factory,
+        "get_settings",
+        lambda: SimpleNamespace(
+            administrator_telegram_ids=(), max_active_profiles=3, trial_card_limit=3
+        ),
+    )
+
+    dispatcher = bot_factory.create_dispatcher()
+    handlers = dispatcher.sub_routers[0].message.handlers
+    names = [handler.callback.__name__ for handler in handlers]
+
+    assert names.index("status") < names.index("draft_value")

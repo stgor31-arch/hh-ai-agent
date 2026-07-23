@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import text
+from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.enums import (
@@ -31,6 +31,7 @@ from app.services.status import (
     NullWorkerHealth,
     StatusService,
     WorkerHealth,
+    _hh_condition,
     derive_search_condition,
 )
 
@@ -118,7 +119,7 @@ async def test_status_separates_delivery_approval_and_submission(status_service)
             )
             failed = await _vacancy(
                 session, user_id, resume.id, "failed", VacancyState.FAILED,
-                found_at=event_time, decided_at=event_time
+                found_at=event_time, decided_at=event_time, terminal_failure_at=event_time
             )
             session.add_all(
                 [
@@ -170,6 +171,23 @@ async def test_today_uses_user_timezone_and_durable_rows_after_restart(status_se
 
 
 @pytest.mark.asyncio
+async def test_today_excludes_future_rows_even_before_the_next_local_midnight(status_service):
+    service, factory, user_id, _ = status_service
+    now = datetime(2026, 7, 23, 9, tzinfo=timezone.utc)
+    async with factory() as session:
+        async with session.begin():
+            resume = await _resume(session, user_id, "future")
+            await _vacancy(
+                session, user_id, resume.id, "future", VacancyState.FOUND,
+                found_at=now + timedelta(hours=1),
+            )
+
+    status = await service.build_user_status(user_id, now)
+
+    assert status.today.found == 0
+
+
+@pytest.mark.asyncio
 async def test_status_queries_are_strictly_tenant_scoped(status_service):
     service, factory, user_id, other_user_id = status_service
     event_time = datetime(2026, 7, 23, 8, tzinfo=timezone.utc)
@@ -210,6 +228,43 @@ def test_condition_precedence_and_schema_enum_mapping():
     assert derive_search_condition(
         SimpleNamespace(blocked=True), HHAccountState.CAPTCHA, profiles, healthy
     ) is SearchCondition.STOPPED
+    assert derive_search_condition(
+        SimpleNamespace(blocked=False), HHAccountState.CONNECTED, profiles, None
+    ) is SearchCondition.ATTENTION
+
+
+@pytest.mark.asyncio
+async def test_status_counts_immutable_failure_operations_after_mutable_retry(status_service):
+    service, factory, user_id, _ = status_service
+    event_time = datetime(2026, 7, 23, 8, tzinfo=timezone.utc)
+    async with factory() as session:
+        async with session.begin():
+            resume = await _resume(session, user_id, "failure")
+            discovery = await _vacancy(
+                session, user_id, resume.id, "discovery-failure", VacancyState.FAILED,
+                found_at=event_time, terminal_failure_at=event_time,
+            )
+            submission = await _vacancy(
+                session, user_id, resume.id, "submission-failure", VacancyState.APPROVED,
+                found_at=event_time, decided_at=event_time,
+            )
+            attempt = SubmissionAttempt(
+                user_id=user_id, vacancy_id=submission.id, state=SubmissionState.FAILED,
+                approved_at=event_time, terminal_failure_at=event_time, attempt_count=3,
+            )
+            session.add(attempt)
+        async with session.begin():
+            await session.execute(
+                update(SubmissionAttempt)
+                .where(SubmissionAttempt.id == attempt.id)
+                .values(state=SubmissionState.CLAIMED, attempt_count=4)
+            )
+
+    status = await service.build_user_status(user_id, event_time + timedelta(hours=1))
+
+    assert discovery.id != submission.id
+    assert status.all_time.errors == 2
+    assert status.today.errors == 2
 
 
 @pytest.mark.asyncio
@@ -217,3 +272,25 @@ async def test_absent_worker_adapter_degrades_status_instead_of_claiming_green_h
     health = await NullWorkerHealth().for_user("tenant-id")
 
     assert health.degraded_dependency is True
+
+
+@pytest.mark.asyncio
+async def test_missing_or_stale_injected_health_never_claims_green():
+    missing = StatusService(None, worker_health=lambda user_id: None)
+    stale = StatusService(None, worker_health=lambda user_id: {"stale": True})
+
+    assert (await missing._health_for("tenant-id")).degraded_dependency is True
+    assert (await stale._health_for("tenant-id")).degraded_dependency is True
+
+
+def test_hh_connected_requires_a_live_encrypted_session():
+    now = datetime(2026, 7, 23, 9, tzinfo=timezone.utc)
+    assert _hh_condition(
+        SimpleNamespace(state=HHAccountState.CONNECTED, encrypted_session=None, session_expires_at=now + timedelta(minutes=1)), now
+    ) == "disconnected"
+    assert _hh_condition(
+        SimpleNamespace(state=HHAccountState.CONNECTED, encrypted_session="sealed", session_expires_at=now), now
+    ) == "disconnected"
+    assert _hh_condition(
+        SimpleNamespace(state=HHAccountState.CONNECTED, encrypted_session="sealed", session_expires_at=now + timedelta(minutes=1)), now
+    ) == "connected"

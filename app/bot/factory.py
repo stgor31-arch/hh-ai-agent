@@ -37,13 +37,6 @@ def create_dispatcher(users_repository=None, status_service=None) -> Dispatcher:
     profiles_repository = ProfileRepository(
         async_session_factory, max_active_profiles=settings.max_active_profiles
     )
-    register_settings_handlers(
-        router,
-        SettingsController(
-            ProfileEditor(profiles_repository, area_lookup=HHAreaResolver()),
-            profiles_repository,
-        ),
-    )
     register_status_handlers(
         router,
         StatusController(
@@ -53,6 +46,13 @@ def create_dispatcher(users_repository=None, status_service=None) -> Dispatcher:
                 max_active_profiles=settings.max_active_profiles,
                 trial_card_limit=getattr(settings, "trial_card_limit", 3),
             )
+        ),
+    )
+    register_settings_handlers(
+        router,
+        SettingsController(
+            ProfileEditor(profiles_repository, area_lookup=HHAreaResolver()),
+            profiles_repository,
         ),
     )
     dispatcher = Dispatcher()

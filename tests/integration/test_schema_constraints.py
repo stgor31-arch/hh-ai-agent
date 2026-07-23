@@ -25,9 +25,11 @@ from app.models import (
     Resume,
     SearchProfile,
     SearchProfileVersion,
+    SubmissionAttempt,
     Subscription,
     User,
     Vacancy,
+    SubmissionAttempt,
 )
 
 
@@ -182,6 +184,8 @@ def test_orm_sensitive_columns_are_encrypted_envelope_contracts():
     assert "letter_text" not in Vacancy.__table__.columns
     assert "payload_encrypted" in Notification.__table__.columns
     assert "payload" not in Notification.__table__.columns
+    assert "terminal_failure_at" in Vacancy.__table__.columns
+    assert "terminal_failure_at" in SubmissionAttempt.__table__.columns
 
 
 def test_orm_notification_target_is_derived_from_user():
@@ -237,7 +241,7 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
         inspector = inspect(connection)
         columns = {
             table: {column["name"] for column in inspector.get_columns(table, schema)}
-            for table in ("resumes", "vacancies", "payments", "notifications")
+            for table in ("resumes", "vacancies", "submission_attempts", "payments", "notifications")
         }
         indexes = {
             index["name"]
@@ -265,7 +269,9 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
         "extracted_data_encrypted",
         "evaluation_encrypted",
         "letter_text_encrypted",
+        "terminal_failure_at",
     } <= columns["vacancies"]
+    assert "terminal_failure_at" in columns["submission_attempts"]
     assert {"extracted_data", "evaluation", "letter_text"}.isdisjoint(
         columns["vacancies"]
     )
@@ -287,6 +293,42 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
         "initially": "DEFERRED",
         "deferrable": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_terminal_failure_timestamp_is_set_once_and_survives_retry(db_session):
+    user = User(telegram_id=991001)
+    db_session.add(user)
+    await db_session.flush()
+    resume = Resume(user_id=user.id, hh_resume_id="failure-resume", title="Failure")
+    db_session.add(resume)
+    await db_session.flush()
+    vacancy = Vacancy(
+        user_id=user.id,
+        hh_vacancy_id="failure-vacancy",
+        resume_id=resume.id,
+        state="failed",
+    )
+    db_session.add(vacancy)
+    await db_session.flush()
+    vacancy_failure_at = vacancy.terminal_failure_at
+    vacancy.state = "found"
+    await db_session.flush()
+    assert vacancy.terminal_failure_at == vacancy_failure_at
+
+    attempt = SubmissionAttempt(
+        user_id=user.id,
+        vacancy_id=vacancy.id,
+        state="failed",
+        approved_at=datetime.now(timezone.utc),
+    )
+    db_session.add(attempt)
+    await db_session.flush()
+    attempt_failure_at = attempt.terminal_failure_at
+    attempt.state = "claimed"
+    attempt.attempt_count = 2
+    await db_session.flush()
+    assert attempt.terminal_failure_at == attempt_failure_at
 
 
 @pytest.mark.asyncio
