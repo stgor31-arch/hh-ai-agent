@@ -1,0 +1,549 @@
+import base64
+import asyncio
+import json
+import os
+import uuid
+from types import SimpleNamespace
+
+import httpx
+import pytest
+import pytest_asyncio
+from cryptography.fernet import InvalidToken
+from sqlalchemy import select, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+import app.security as security
+from app.enums import HHAccountState, UserState
+from app.models import AuditEvent, Base, HHAccount, HHLoginToken, SearchProfile, User
+from app.services.hh_sessions import (
+    HHAuthenticationIncomplete,
+    HHCaptchaRequired,
+    HHSessionStateInvalid,
+    HHSessions,
+)
+from app.web.auth_routes import create_auth_router
+from fastapi import FastAPI
+
+
+def _test_database_url():
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.fail(
+            "TEST_DATABASE_URL is required for HH authorization integration tests",
+            pytrace=False,
+        )
+    if not url.startswith("postgresql"):
+        pytest.fail("TEST_DATABASE_URL must target PostgreSQL", pytrace=False)
+    if not (make_url(url).database or "").endswith("_test"):
+        pytest.fail("TEST_DATABASE_URL must name a database ending in _test", pytrace=False)
+    return url
+
+
+@pytest_asyncio.fixture
+async def hh_session_factory(monkeypatch):
+    schema = "task6_%s" % uuid.uuid4().hex
+    database_url = _test_database_url()
+    bootstrap = create_async_engine(database_url)
+    async with bootstrap.begin() as connection:
+        await connection.execute(text('CREATE SCHEMA "%s"' % schema))
+    engine = create_async_engine(
+        database_url,
+        connect_args={"server_settings": {"search_path": schema}},
+    )
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+
+    key = base64.urlsafe_b64encode(b"h" * 32).decode().rstrip("=")
+    monkeypatch.setattr(
+        security,
+        "get_settings",
+        lambda: SimpleNamespace(
+            session_encryption_keys="v1:%s" % key,
+            session_encryption_active_version="v1",
+        ),
+    )
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        yield factory
+    finally:
+        await engine.dispose()
+        async with bootstrap.begin() as connection:
+            await connection.execute(text('DROP SCHEMA "%s" CASCADE' % schema))
+        await bootstrap.dispose()
+
+
+@pytest_asyncio.fixture
+async def hh_sessions(hh_session_factory):
+    async with hh_session_factory() as session:
+        async with session.begin():
+            user = User(telegram_id=61001, state=UserState.HH_PENDING)
+            other = User(telegram_id=61002, state=UserState.READY)
+            session.add_all([user, other])
+        user_id, other_user_id = user.id, other.id
+    yield (
+        HHSessions(
+            hh_session_factory,
+            public_base_url="https://accounts.example.test",
+        ),
+        user_id,
+        other_user_id,
+    )
+
+
+class FakeLocator:
+    def __init__(self, visible=False):
+        self._visible = visible
+        self.first = self
+
+    async def is_visible(self):
+        return self._visible
+
+
+class FakePage:
+    def __init__(self, visible_selectors=()):
+        self.visible_selectors = set(visible_selectors)
+        self.urls = []
+
+    def locator(self, selector):
+        return FakeLocator(selector in self.visible_selectors)
+
+    async def goto(self, url, **_kwargs):
+        self.urls.append(url)
+
+
+class FakeContext:
+    def __init__(self, page, state):
+        self.page = page
+        self.state = state
+        self.closed = False
+
+    async def new_page(self):
+        return self.page
+
+    async def storage_state(self):
+        return self.state
+
+    async def close(self):
+        self.closed = True
+
+
+class FakeBrowser:
+    def __init__(self, pages, states):
+        self.pages = list(pages)
+        self.states = list(states)
+        self.contexts = []
+        self.context_options = []
+
+    async def new_context(self, **options):
+        self.context_options.append(options)
+        context = FakeContext(self.pages.pop(0), self.states.pop(0))
+        self.contexts.append(context)
+        return context
+
+
+VALID_STATE = {
+    "cookies": [
+        {
+            "name": "hhtoken",
+            "value": "private-cookie",
+            "domain": ".hh.ru",
+            "path": "/",
+            "expires": -1,
+            "httpOnly": True,
+            "secure": True,
+            "sameSite": "Lax",
+        }
+    ],
+    "origins": [],
+}
+
+
+@pytest.mark.asyncio
+async def test_storage_state_is_not_saved_without_positive_authenticated_marker(
+    hh_sessions, hh_session_factory
+):
+    service, user_id, _ = hh_sessions
+    ordinary_page_without_description = FakePage()
+
+    with pytest.raises(HHAuthenticationIncomplete):
+        await service.complete_login(
+            user_id, ordinary_page_without_description, VALID_STATE
+        )
+
+    async with hh_session_factory() as session:
+        account = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+    assert account is None or account.encrypted_session is None
+
+
+@pytest.mark.asyncio
+async def test_authenticated_state_is_encrypted_validated_and_bound_to_owner(
+    hh_sessions, hh_session_factory
+):
+    service, user_id, other_user_id = hh_sessions
+    authenticated_page = FakePage(
+        {'[data-qa="mainmenu_applicantProfile"]'}
+    )
+
+    await service.complete_login(user_id, authenticated_page, VALID_STATE)
+
+    loaded = await service.load_storage_state(user_id)
+    assert loaded == VALID_STATE
+    async with hh_session_factory() as session:
+        account = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+        user = await session.get(User, user_id)
+    assert account.state == HHAccountState.CONNECTED
+    assert "private-cookie" not in account.encrypted_session
+    assert user.state == UserState.RESUME_PENDING
+    with pytest.raises(InvalidToken):
+        security.decrypt_bytes(other_user_id, account.encrypted_session)
+
+    oversized = {"cookies": [], "origins": [], "padding": "x" * (1024 * 1024)}
+    with pytest.raises(HHSessionStateInvalid):
+        await service.save_verified_storage_state(user_id, oversized)
+    with pytest.raises(HHSessionStateInvalid):
+        await service.save_verified_storage_state(user_id, '{"cookies":"bad"}')
+    with pytest.raises(HHSessionStateInvalid):
+        await service.save_verified_storage_state(
+            user_id,
+            {"cookies": [{"name": "missing-required-cookie-fields"}], "origins": []},
+        )
+
+
+@pytest.mark.asyncio
+async def test_explicit_captcha_pauses_only_owner_and_never_uses_missing_description(
+    hh_sessions, hh_session_factory
+):
+    service, user_id, other_user_id = hh_sessions
+    async with hh_session_factory() as session:
+        async with session.begin():
+            session.add_all(
+                [
+                    SearchProfile(user_id=user_id, name="Owner", is_active=True),
+                    SearchProfile(user_id=other_user_id, name="Other", is_active=True),
+                ]
+            )
+
+    page = FakePage({'iframe[src*="captcha"]'})
+    with pytest.raises(HHCaptchaRequired):
+        await service.complete_login(user_id, page, VALID_STATE)
+
+    async with hh_session_factory() as session:
+        owner_account = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+        profiles = list(
+            await session.scalars(
+                select(SearchProfile).order_by(SearchProfile.name)
+            )
+        )
+    assert owner_account.state == HHAccountState.CAPTCHA
+    assert {profile.name: profile.is_active for profile in profiles} == {
+        "Other": True,
+        "Owner": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_invalid_saved_session_and_disconnect_are_owner_only_and_atomic(
+    hh_sessions, hh_session_factory
+):
+    service, user_id, other_user_id = hh_sessions
+    await service.complete_login(
+        user_id,
+        FakePage({'[data-qa="mainmenu_applicantProfile"]'}),
+        VALID_STATE,
+    )
+    await service.complete_login(
+        other_user_id,
+        FakePage({'[data-qa="mainmenu_applicantProfile"]'}),
+        {"cookies": [], "origins": []},
+    )
+    async with hh_session_factory() as session:
+        async with session.begin():
+            session.add_all(
+                [
+                    SearchProfile(user_id=user_id, name="Owner", is_active=True),
+                    SearchProfile(user_id=other_user_id, name="Other", is_active=True),
+                ]
+            )
+
+    browser = FakeBrowser([FakePage()], [VALID_STATE])
+    assert await service.validate_saved_session(user_id, browser) is False
+
+    async with hh_session_factory() as session:
+        owner = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+        other = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == other_user_id)
+        )
+        profiles = {
+            row.name: row.is_active
+            for row in await session.scalars(select(SearchProfile))
+        }
+    assert owner.state.value == "reauth_required"
+    assert other.state == HHAccountState.CONNECTED
+    assert profiles == {"Owner": False, "Other": True}
+
+    await service.disconnect(user_id)
+    async with hh_session_factory() as session:
+        owner = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+        other = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == other_user_id)
+        )
+        audits = list(
+            await session.scalars(
+                select(AuditEvent).where(AuditEvent.user_id == user_id)
+            )
+        )
+    assert owner.state == HHAccountState.DELETED
+    assert owner.encrypted_session is None
+    assert other.encrypted_session is not None
+    assert all("private-cookie" not in json.dumps(row.details or {}) for row in audits)
+
+
+@pytest.mark.asyncio
+async def test_corrupt_encrypted_state_becomes_reauth_required_for_owner_only(
+    hh_sessions, hh_session_factory
+):
+    service, user_id, other_user_id = hh_sessions
+    await service.complete_login(
+        user_id,
+        FakePage({'[data-qa="mainmenu_applicantProfile"]'}),
+        VALID_STATE,
+    )
+    async with hh_session_factory() as session:
+        async with session.begin():
+            account = await session.scalar(
+                select(HHAccount).where(HHAccount.user_id == user_id)
+            )
+            account.encrypted_session = "v1.corrupt"
+            session.add_all(
+                [
+                    SearchProfile(user_id=user_id, name="Owner corrupt", is_active=True),
+                    SearchProfile(user_id=other_user_id, name="Other safe", is_active=True),
+                ]
+            )
+
+    browser = FakeBrowser([], [])
+    assert await service.validate_saved_session(user_id, browser) is False
+
+    async with hh_session_factory() as session:
+        account = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+        profiles = {
+            row.name: row.is_active
+            for row in await session.scalars(select(SearchProfile))
+        }
+    assert account.state.value == "reauth_required"
+    assert profiles == {"Owner corrupt": False, "Other safe": True}
+    assert browser.contexts == []
+
+
+@pytest.mark.asyncio
+async def test_each_browser_operation_uses_and_closes_a_fresh_context(hh_sessions):
+    service, user_id, other_user_id = hh_sessions
+    browser = FakeBrowser(
+        [
+            FakePage({'[data-qa="mainmenu_applicantProfile"]'}),
+            FakePage({'[data-qa="mainmenu_applicantProfile"]'}),
+        ],
+        [VALID_STATE, {"cookies": [], "origins": []}],
+    )
+
+    first = await service.authorize_in_fresh_context(user_id, browser)
+    second = await service.authorize_in_fresh_context(other_user_id, browser)
+
+    assert first is True and second is True
+    assert len(browser.contexts) == 2
+    assert browser.contexts[0] is not browser.contexts[1]
+    assert browser.context_options == [{}, {}]
+    assert all(context.closed for context in browser.contexts)
+
+
+@pytest.mark.asyncio
+async def test_web_login_session_cannot_cross_tenants_and_closes_context(
+    hh_session_factory,
+):
+    async with hh_session_factory() as session:
+        async with session.begin():
+            owner = User(telegram_id=61801, state=UserState.HH_PENDING)
+            other = User(telegram_id=61802, state=UserState.HH_PENDING)
+            session.add_all([owner, other])
+        owner_id, other_id = owner.id, other.id
+    browser = FakeBrowser(
+        [FakePage({'[data-qa="mainmenu_applicantProfile"]'})],
+        [VALID_STATE],
+    )
+    service = HHSessions(
+        hh_session_factory,
+        public_base_url="https://accounts.example.test",
+        browser=browser,
+    )
+
+    await service.begin_web_login(owner_id, "s" * 32)
+    with pytest.raises(HHAuthenticationIncomplete):
+        await service.complete_web_login(other_id, "s" * 32)
+    assert browser.contexts[0].closed is False
+
+    await service.disconnect(owner_id)
+    assert browser.contexts[0].closed is True
+    with pytest.raises(HHAuthenticationIncomplete):
+        await service.complete_web_login(owner_id, "s" * 32)
+
+    second_browser = FakeBrowser(
+        [FakePage({'[data-qa="mainmenu_applicantProfile"]'})],
+        [VALID_STATE],
+    )
+    service._browser = second_browser
+    await service.begin_web_login(owner_id, "z" * 32)
+    await service.complete_web_login(owner_id, "z" * 32)
+
+    assert second_browser.contexts[0].closed is True
+    assert await service.load_storage_state(owner_id) == VALID_STATE
+    with pytest.raises(HHAuthenticationIncomplete):
+        await service.complete_web_login(owner_id, "s" * 32)
+
+
+@pytest.mark.asyncio
+async def test_unfinished_web_login_context_expires_and_closes(
+    hh_session_factory,
+):
+    async with hh_session_factory() as session:
+        async with session.begin():
+            owner = User(telegram_id=61803, state=UserState.HH_PENDING)
+            session.add(owner)
+        owner_id = owner.id
+    browser = FakeBrowser([FakePage()], [{"cookies": [], "origins": []}])
+    service = HHSessions(
+        hh_session_factory,
+        public_base_url="https://accounts.example.test",
+        browser=browser,
+        interactive_session_ttl_seconds=0.01,
+    )
+
+    await service.begin_web_login(owner_id, "e" * 32)
+    await asyncio.sleep(0.03)
+
+    assert browser.contexts[0].closed is True
+    with pytest.raises(HHAuthenticationIncomplete):
+        await service.complete_web_login(owner_id, "e" * 32)
+
+
+class RouteSessions:
+    def __init__(self, user_id):
+        self.user_id = user_id
+        self.consumed = []
+        self.begun = []
+        self.completed = []
+
+    async def consume_login_token(self, token):
+        if token in self.consumed:
+            from app.services.hh_sessions import LoginTokenUnavailable
+
+            raise LoginTokenUnavailable
+        self.consumed.append(token)
+        return self.user_id
+
+    async def begin_web_login(self, user_id, session_id):
+        self.begun.append((user_id, session_id))
+
+    async def complete_web_login(self, user_id, session_id):
+        self.completed.append((user_id, session_id))
+
+
+@pytest.mark.asyncio
+async def test_protected_web_exchange_blocks_replay_idor_and_csrf_and_disables_cache(
+    hh_session_factory, caplog
+):
+    async with hh_session_factory() as session:
+        async with session.begin():
+            user = User(telegram_id=61999, state=UserState.HH_PENDING)
+            session.add(user)
+        user_id = user.id
+    sessions = RouteSessions(user_id)
+    app = FastAPI()
+    app.include_router(
+        create_auth_router(
+            sessions,
+            public_base_url="https://accounts.example.test",
+        )
+    )
+    transport = httpx.ASGITransport(app=app)
+    raw_login_token = "one-time-login-token-with-enough-entropy"
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="https://accounts.example.test",
+    ) as client:
+        landing = await client.get("/hh/auth")
+        assert landing.status_code == 200
+        assert landing.headers["cache-control"] == "no-store"
+        assert landing.headers["referrer-policy"] == "no-referrer"
+        assert "frame-ancestors 'none'" in landing.headers["content-security-policy"]
+
+        wrong_origin = await client.post(
+            "/hh/auth/exchange",
+            json={"token": raw_login_token},
+            headers={"Origin": "https://evil.example"},
+        )
+        assert wrong_origin.status_code == 403
+        assert raw_login_token not in wrong_origin.text
+
+        exchange = await client.post(
+            "/hh/auth/exchange",
+            json={"token": raw_login_token},
+            headers={"Origin": "https://accounts.example.test"},
+        )
+        assert exchange.status_code == 200
+        assert exchange.headers["cache-control"] == "no-store"
+        csrf = exchange.json()["csrf_token"]
+        assert exchange.cookies.get("__Host-hh_auth")
+        assert sessions.begun[-1][0] == user_id
+
+        replay = await client.post(
+            "/hh/auth/exchange",
+            json={"token": raw_login_token},
+            headers={"Origin": "https://accounts.example.test"},
+        )
+        assert replay.status_code == 410
+        assert replay.headers["cache-control"] == "no-store"
+        assert raw_login_token not in replay.text
+
+        missing_csrf = await client.post("/hh/auth/complete")
+        assert missing_csrf.status_code == 403
+        credential_body = await client.post(
+            "/hh/auth/complete",
+            headers={"X-CSRF-Token": csrf},
+            json={"password": "must-never-be-proxied"},
+        )
+        assert credential_body.status_code == 400
+        assert sessions.completed == []
+        supplied_idor = await client.post(
+            "/hh/auth/complete?user_id=%s" % uuid.uuid4(),
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert supplied_idor.status_code == 200
+        assert sessions.completed[-1][0] == user_id
+
+        reused_session = await client.post(
+            "/hh/auth/complete",
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert reused_session.status_code == 401
+
+    openapi = app.openapi()
+    assert "requestBody" not in openapi["paths"]["/hh/auth/complete"]["post"]
+    exchange_schema = json.dumps(
+        openapi["paths"]["/hh/auth/exchange"]["post"].get("requestBody", {})
+    ).lower()
+    assert all(field not in exchange_schema for field in ("password", "username", "otp"))
+    assert raw_login_token not in caplog.text
+    assert "must-never-be-proxied" not in caplog.text

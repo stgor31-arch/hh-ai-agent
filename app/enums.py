@@ -22,7 +22,9 @@ class HHAccountState(StringEnum):
     CONNECTED = "connected"
     EXPIRED = "expired"
     CAPTCHA = "captcha"
-    RECONNECT_REQUIRED = "reconnect_required"
+    REAUTH_REQUIRED = "reauth_required"
+    # Compatibility name for status code written before the durable HH auth task.
+    RECONNECT_REQUIRED = "reauth_required"
     DELETED = "deleted"
 
 

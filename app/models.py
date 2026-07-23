@@ -121,6 +121,28 @@ class Invitation(CreatedAtMixin, Base):
     )
 
 
+class HHLoginToken(CreatedAtMixin, Base):
+    __tablename__ = "hh_login_tokens"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_hh_login_tokens_token_hash"),
+        CheckConstraint(
+            "token_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_hh_login_tokens_token_hash_sha256",
+        ),
+        Index("ix_hh_login_tokens_user_expires", "user_id", "expires_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
 class HHAccount(UpdatedAtMixin, Base):
     __tablename__ = "hh_accounts"
     __table_args__ = (

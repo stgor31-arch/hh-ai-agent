@@ -22,6 +22,7 @@ from app.models import (
     Base,
     Notification,
     Payment,
+    HHLoginToken,
     Resume,
     SearchProfile,
     SearchProfileVersion,
@@ -47,6 +48,7 @@ EXPECTED_TABLES = {
     "payments",
     "audit_events",
     "notifications",
+    "hh_login_tokens",
 }
 
 
@@ -186,6 +188,14 @@ def test_orm_sensitive_columns_are_encrypted_envelope_contracts():
     assert "payload" not in Notification.__table__.columns
     assert "terminal_failure_at" in Vacancy.__table__.columns
     assert "terminal_failure_at" in SubmissionAttempt.__table__.columns
+    assert set(HHLoginToken.__table__.columns.keys()) == {
+        "id",
+        "user_id",
+        "token_hash",
+        "expires_at",
+        "consumed_at",
+        "created_at",
+    }
 
 
 def test_orm_notification_target_is_derived_from_user():
