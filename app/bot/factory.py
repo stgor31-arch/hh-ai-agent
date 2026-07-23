@@ -10,6 +10,8 @@ from app.db import async_session_factory
 from app.repositories.profiles import ProfileRepository
 from app.repositories.users import UsersRepository
 from app.services.profile_editor import HHAreaResolver, ProfileEditor
+from app.services.status import StatusService
+from app.bot.status_handlers import StatusController, register_status_handlers
 
 
 def create_bot() -> Bot:
@@ -18,7 +20,7 @@ def create_bot() -> Bot:
     return Bot(token=get_settings().telegram_bot_token)
 
 
-def create_dispatcher(users_repository=None) -> Dispatcher:
+def create_dispatcher(users_repository=None, status_service=None) -> Dispatcher:
     """Build a dispatcher for the additive multi-user flow, not legacy routes."""
 
     repository = users_repository
@@ -40,6 +42,17 @@ def create_dispatcher(users_repository=None) -> Dispatcher:
         SettingsController(
             ProfileEditor(profiles_repository, area_lookup=HHAreaResolver()),
             profiles_repository,
+        ),
+    )
+    register_status_handlers(
+        router,
+        StatusController(
+            status_service
+            or StatusService(
+                async_session_factory,
+                max_active_profiles=settings.max_active_profiles,
+                trial_card_limit=getattr(settings, "trial_card_limit", 3),
+            )
         ),
     )
     dispatcher = Dispatcher()
