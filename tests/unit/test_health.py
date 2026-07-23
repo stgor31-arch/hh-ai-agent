@@ -42,3 +42,20 @@ def test_health_reports_database_and_redis_status(monkeypatch):
     assert response.json() == {"ok": True, "database": "ok", "redis": "ok"}
     engine.connection.execute.assert_awaited_once()
     redis.ping.assert_awaited_once()
+    redis.aclose.assert_awaited_once()
+
+
+def test_health_closes_redis_when_ping_fails(monkeypatch):
+    engine = _Engine()
+    redis = AsyncMock()
+    redis.ping.side_effect = RuntimeError("Redis unavailable")
+    monkeypatch.setattr(web_app, "engine", engine)
+    monkeypatch.setattr(web_app.Redis, "from_url", lambda url: redis)
+
+    response = TestClient(web_app.create_app(), raise_server_exceptions=False).get(
+        "/health"
+    )
+
+    assert response.status_code == 500
+    redis.ping.assert_awaited_once()
+    redis.aclose.assert_awaited_once()

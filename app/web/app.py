@@ -18,8 +18,10 @@ def create_app() -> FastAPI:
         async with engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
         redis = Redis.from_url(get_settings().redis_url)
-        await redis.ping()
-        await redis.aclose()
+        try:
+            await redis.ping()
+        finally:
+            await redis.aclose()
         return {"ok": True, "database": "ok", "redis": "ok"}
 
     return app
