@@ -1,0 +1,521 @@
+"""PostgreSQL ORM entities for tenant-owned service state."""
+
+import uuid
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Enum as SAEnum,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from app.enums import (
+    EntitlementKind,
+    HHAccountState,
+    NotificationState,
+    PaymentProvider,
+    PaymentState,
+    SubmissionState,
+    SubscriptionState,
+    UserState,
+    VacancyState,
+)
+
+
+def _enum_type(enum_class, name: str) -> SAEnum:
+    return SAEnum(
+        enum_class,
+        name=name,
+        native_enum=False,
+        create_constraint=True,
+        values_callable=lambda members: [member.value for member in members],
+    )
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class CreatedAtMixin:
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class UpdatedAtMixin(CreatedAtMixin):
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class User(UpdatedAtMixin, Base):
+    __tablename__ = "users"
+    __table_args__ = (
+        UniqueConstraint("telegram_id", name="uq_users_telegram_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    state: Mapped[UserState] = mapped_column(
+        _enum_type(UserState, "user_state"),
+        nullable=False,
+        default=UserState.TERMS_PENDING,
+        server_default=UserState.TERMS_PENDING.value,
+    )
+    timezone: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="Europe/Moscow", server_default="Europe/Moscow"
+    )
+    offer_version: Mapped[Optional[str]] = mapped_column(String(64))
+    privacy_version: Mapped[Optional[str]] = mapped_column(String(64))
+    consent_version: Mapped[Optional[str]] = mapped_column(String(64))
+    consented_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    trial_cards_delivered: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    trial_responses_submitted: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    launch_eligible: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    suspended_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+class Invitation(CreatedAtMixin, Base):
+    __tablename__ = "invitations"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_invitations_token_hash"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    issued_by_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    redeemed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    redeemed_by_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT")
+    )
+
+
+class HHAccount(UpdatedAtMixin, Base):
+    __tablename__ = "hh_accounts"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_hh_accounts_user"),
+        UniqueConstraint("hh_identity_hash", name="uq_hh_accounts_identity_hash"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    state: Mapped[HHAccountState] = mapped_column(
+        _enum_type(HHAccountState, "hh_account_state"),
+        nullable=False,
+        default=HHAccountState.PENDING,
+        server_default=HHAccountState.PENDING.value,
+    )
+    hh_identity_hash: Mapped[Optional[str]] = mapped_column(String(64))
+    encrypted_session: Mapped[Optional[str]] = mapped_column(Text)
+    session_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    last_connected_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    last_error_code: Mapped[Optional[str]] = mapped_column(String(64))
+    captcha_detected_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+
+
+class Resume(UpdatedAtMixin, Base):
+    __tablename__ = "resumes"
+    __table_args__ = (
+        UniqueConstraint("user_id", "hh_resume_id", name="uq_resumes_user_hh_id"),
+        UniqueConstraint("id", "user_id", name="uq_resumes_id_user"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    hh_resume_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    hh_url: Mapped[Optional[str]] = mapped_column(Text)
+    encrypted_artifact: Mapped[Optional[str]] = mapped_column(Text)
+    candidate_summary: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
+    summary_confirmed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+class SearchProfile(UpdatedAtMixin, Base):
+    __tablename__ = "search_profiles"
+    __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uq_search_profiles_id_user"),
+        ForeignKeyConstraint(
+            ["current_version_id", "user_id"],
+            ["search_profile_versions.id", "search_profile_versions.user_id"],
+            name="fk_search_profiles_current_version_user",
+            use_alter=True,
+            ondelete="RESTRICT",
+        ),
+        Index("ix_search_profiles_due", "next_run_at", postgresql_where="is_active"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    current_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True))
+    next_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+class SearchProfileVersion(CreatedAtMixin, Base):
+    __tablename__ = "search_profile_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "profile_id", "version", name="uq_search_profile_versions_number"
+        ),
+        UniqueConstraint(
+            "id", "user_id", name="uq_search_profile_versions_id_user"
+        ),
+        ForeignKeyConstraint(
+            ["profile_id", "user_id"],
+            ["search_profiles.id", "search_profiles.user_id"],
+            name="fk_search_profile_versions_profile_user",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["resume_id", "user_id"],
+            ["resumes.id", "resumes.user_id"],
+            name="fk_search_profile_versions_resume_user",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("version > 0", name="ck_search_profile_versions_positive"),
+        CheckConstraint(
+            "minimum_salary_rub IS NULL OR minimum_salary_rub > 0",
+            name="ck_search_profile_versions_salary_positive",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    queries: Mapped[List[str]] = mapped_column(JSONB, nullable=False)
+    target_titles: Mapped[List[str]] = mapped_column(JSONB, nullable=False)
+    hh_area_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    hh_area_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    minimum_salary_rub: Mapped[Optional[int]] = mapped_column(Integer)
+    include_without_salary: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    work_formats: Mapped[List[str]] = mapped_column(JSONB, nullable=False)
+    resume_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    additional_preferences: Mapped[Optional[str]] = mapped_column(Text)
+
+
+class SearchProfileDraft(UpdatedAtMixin, Base):
+    __tablename__ = "search_profile_drafts"
+    __table_args__ = (
+        UniqueConstraint("profile_id", name="uq_search_profile_drafts_profile"),
+        ForeignKeyConstraint(
+            ["profile_id", "user_id"],
+            ["search_profiles.id", "search_profiles.user_id"],
+            name="fk_search_profile_drafts_profile_user",
+            ondelete="CASCADE",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    draft_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    values: Mapped[Dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class Vacancy(UpdatedAtMixin, Base):
+    __tablename__ = "vacancies"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "hh_vacancy_id",
+            "resume_id",
+            name="uq_user_vacancy_resume",
+        ),
+        UniqueConstraint("id", "user_id", name="uq_vacancies_id_user"),
+        ForeignKeyConstraint(
+            ["resume_id", "user_id"],
+            ["resumes.id", "resumes.user_id"],
+            name="fk_vacancies_resume_user",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["profile_version_id", "user_id"],
+            ["search_profile_versions.id", "search_profile_versions.user_id"],
+            name="fk_vacancies_profile_version_user",
+            ondelete="RESTRICT",
+        ),
+        Index("ix_vacancies_user_state", "user_id", "state"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    hh_vacancy_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    resume_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    profile_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True))
+    state: Mapped[VacancyState] = mapped_column(
+        _enum_type(VacancyState, "vacancy_state"),
+        nullable=False,
+        default=VacancyState.FOUND,
+        server_default=VacancyState.FOUND.value,
+    )
+    title: Mapped[Optional[str]] = mapped_column(String(255))
+    employer_name: Mapped[Optional[str]] = mapped_column(String(255))
+    hh_url: Mapped[Optional[str]] = mapped_column(Text)
+    extracted_data: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
+    evaluation: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
+    letter_text: Mapped[Optional[str]] = mapped_column(Text)
+    found_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    decision_callback_id: Mapped[Optional[str]] = mapped_column(String(128))
+    failure_code: Mapped[Optional[str]] = mapped_column(String(64))
+
+
+class SubmissionAttempt(UpdatedAtMixin, Base):
+    __tablename__ = "submission_attempts"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "vacancy_id", name="uq_submission_attempts_user_vacancy"
+        ),
+        ForeignKeyConstraint(
+            ["vacancy_id", "user_id"],
+            ["vacancies.id", "vacancies.user_id"],
+            name="fk_submission_attempts_vacancy_user",
+            ondelete="CASCADE",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    vacancy_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    state: Mapped[SubmissionState] = mapped_column(
+        _enum_type(SubmissionState, "submission_state"),
+        nullable=False,
+        default=SubmissionState.CLAIMED,
+        server_default=SubmissionState.CLAIMED.value,
+    )
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    claimed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    claim_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    submitted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    hh_evidence: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
+    error_class: Mapped[Optional[str]] = mapped_column(String(128))
+    error_detail: Mapped[Optional[str]] = mapped_column(Text)
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+
+
+class Subscription(CreatedAtMixin, Base):
+    __tablename__ = "subscriptions"
+    __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uq_subscriptions_id_user"),
+        CheckConstraint("ends_at > starts_at", name="ck_subscriptions_positive_period"),
+        Index("ix_subscriptions_user_ends", "user_id", "ends_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[EntitlementKind] = mapped_column(
+        _enum_type(EntitlementKind, "entitlement_kind"), nullable=False
+    )
+    state: Mapped[SubscriptionState] = mapped_column(
+        _enum_type(SubscriptionState, "subscription_state"),
+        nullable=False,
+        default=SubscriptionState.ACTIVE,
+        server_default=SubscriptionState.ACTIVE.value,
+    )
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    promotional_price: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    cancelled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+class Payment(UpdatedAtMixin, Base):
+    __tablename__ = "payments"
+    __table_args__ = (
+        UniqueConstraint("provider", "provider_charge_id", name="uq_payment_charge"),
+        UniqueConstraint("provider", "order_id", name="uq_payment_order"),
+        ForeignKeyConstraint(
+            ["subscription_id", "user_id"],
+            ["subscriptions.id", "subscriptions.user_id"],
+            name="fk_payments_subscription_user",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("gross_amount >= 0", name="ck_payments_nonnegative_amount"),
+        Index("ix_payments_user_created", "user_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    subscription_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True))
+    provider: Mapped[PaymentProvider] = mapped_column(
+        _enum_type(PaymentProvider, "payment_provider"), nullable=False
+    )
+    provider_charge_id: Mapped[Optional[str]] = mapped_column(String(255))
+    order_id: Mapped[Optional[str]] = mapped_column(String(255))
+    currency: Mapped[str] = mapped_column(String(8), nullable=False)
+    gross_amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    invoice_payload: Mapped[Optional[str]] = mapped_column(String(255))
+    provider_payload: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
+    entitlement_starts_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    entitlement_ends_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    receipt_reference: Mapped[Optional[str]] = mapped_column(String(255))
+    status: Mapped[PaymentState] = mapped_column(
+        _enum_type(PaymentState, "payment_state"),
+        nullable=False,
+        default=PaymentState.PENDING,
+        server_default=PaymentState.PENDING.value,
+    )
+    paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    refunded_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+class AuditEvent(CreatedAtMixin, Base):
+    __tablename__ = "audit_events"
+    __table_args__ = (Index("ix_audit_events_user_created", "user_id", "created_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    actor_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    event_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    entity_type: Mapped[Optional[str]] = mapped_column(String(64))
+    entity_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True))
+    correlation_id: Mapped[Optional[str]] = mapped_column(String(128))
+    details: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
+
+
+class Notification(UpdatedAtMixin, Base):
+    __tablename__ = "notifications"
+    __table_args__ = (
+        UniqueConstraint("deduplication_key", name="uq_notifications_deduplication_key"),
+        ForeignKeyConstraint(
+            ["vacancy_id", "user_id"],
+            ["vacancies.id", "vacancies.user_id"],
+            name="fk_notifications_vacancy_user",
+            ondelete="CASCADE",
+        ),
+        Index("ix_notifications_delivery_queue", "status", "next_attempt_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    vacancy_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True))
+    kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    deduplication_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    telegram_chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    telegram_message_id: Mapped[Optional[int]] = mapped_column(BigInteger)
+    payload: Mapped[Dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    status: Mapped[NotificationState] = mapped_column(
+        _enum_type(NotificationState, "notification_state"),
+        nullable=False,
+        default=NotificationState.PENDING,
+        server_default=NotificationState.PENDING.value,
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_error_code: Mapped[Optional[str]] = mapped_column(String(64))

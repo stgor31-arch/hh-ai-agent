@@ -1,0 +1,90 @@
+"""Versioned authenticated encryption and irreversible token hashing."""
+
+import base64
+import binascii
+import hashlib
+import os
+from typing import Dict, Tuple
+
+from cryptography.exceptions import InvalidTag
+from cryptography.fernet import InvalidToken
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from app.config import get_settings
+
+
+_NONCE_BYTES = 12
+_KEY_BYTES = 32
+
+
+def _decode_base64url(value: str) -> bytes:
+    padding = "=" * (-len(value) % 4)
+    try:
+        return base64.b64decode(
+            (value + padding).encode("ascii"), altchars=b"-_", validate=True
+        )
+    except (ValueError, UnicodeEncodeError, binascii.Error) as exc:
+        raise ValueError("invalid base64url value") from exc
+
+
+def _load_keys() -> Tuple[str, Dict[str, bytes]]:
+    keys = {}
+    active_version = ""
+    for entry in get_settings().session_encryption_keys.split(","):
+        try:
+            version, encoded_key = entry.split(":", 1)
+            key = _decode_base64url(encoded_key)
+        except ValueError as exc:
+            raise ValueError("invalid versioned session encryption key") from exc
+        if len(key) != _KEY_BYTES:
+            raise ValueError("session encryption keys must decode to exactly 32 bytes")
+        if version in keys:
+            raise ValueError("session encryption key versions must be unique")
+        keys[version] = key
+        active_version = version
+    if not active_version:
+        raise ValueError("at least one session encryption key is required")
+    return active_version, keys
+
+
+def _associated_data(user_id) -> bytes:
+    return str(user_id).encode("utf-8")
+
+
+def encrypt_bytes(user_id, plaintext: bytes) -> str:
+    """Encrypt bytes with the active key and bind the envelope to one tenant."""
+
+    if not isinstance(plaintext, bytes):
+        raise TypeError("plaintext must be bytes")
+    active_version, keys = _load_keys()
+    nonce = os.urandom(_NONCE_BYTES)
+    ciphertext = AESGCM(keys[active_version]).encrypt(
+        nonce, plaintext, _associated_data(user_id)
+    )
+    payload = base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii").rstrip("=")
+    return "%s.%s" % (active_version, payload)
+
+
+def decrypt_bytes(user_id, envelope: str) -> bytes:
+    """Decrypt a versioned tenant-bound envelope or raise ``InvalidToken``."""
+
+    try:
+        version, encoded_payload = envelope.split(".", 1)
+        _, keys = _load_keys()
+        key = keys[version]
+        payload = _decode_base64url(encoded_payload)
+        if len(payload) <= _NONCE_BYTES:
+            raise ValueError("encrypted payload is too short")
+        return AESGCM(key).decrypt(
+            payload[:_NONCE_BYTES],
+            payload[_NONCE_BYTES:],
+            _associated_data(user_id),
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, InvalidTag) as exc:
+        raise InvalidToken from exc
+
+
+def hash_token(token: str) -> str:
+    """Return the SHA-256 hex digest used instead of storing a raw token."""
+
+    return hashlib.sha256(token.encode()).hexdigest()
