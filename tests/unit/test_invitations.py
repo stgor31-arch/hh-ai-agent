@@ -229,3 +229,39 @@ async def test_empty_administrator_allowlist_fails_closed(user_repo):
         await repository.create_invitation(
             admin_user_id, datetime.now(timezone.utc) + timedelta(minutes=5)
         )
+
+
+@pytest.mark.asyncio
+async def test_suspended_allowlisted_administrator_cannot_create_invitation(user_repo):
+    repository, factory, admin_user_id = user_repo
+    async with factory() as session:
+        async with session.begin():
+            administrator = await session.get(User, admin_user_id)
+            administrator.state = "suspended"
+
+    with pytest.raises(InvitationUnavailable):
+        await repository.create_invitation(
+            admin_user_id, datetime.now(timezone.utc) + timedelta(minutes=5)
+        )
+
+    async with factory() as session:
+        invitations = await session.scalars(select(Invitation))
+    assert list(invitations) == []
+
+
+@pytest.mark.asyncio
+async def test_deleted_allowlisted_administrator_cannot_create_invitation(user_repo):
+    repository, factory, admin_user_id = user_repo
+    async with factory() as session:
+        async with session.begin():
+            administrator = await session.get(User, admin_user_id)
+            administrator.state = "deleted"
+
+    with pytest.raises(InvitationUnavailable):
+        await repository.create_invitation(
+            admin_user_id, datetime.now(timezone.utc) + timedelta(minutes=5)
+        )
+
+    async with factory() as session:
+        invitations = await session.scalars(select(Invitation))
+    assert list(invitations) == []

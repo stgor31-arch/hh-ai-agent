@@ -43,7 +43,10 @@ class UsersRepository:
                     )
                     .with_for_update()
                 )
-                if administrator is None:
+                if administrator is None or administrator.state in (
+                    UserState.SUSPENDED,
+                    UserState.DELETED,
+                ):
                     raise InvitationUnavailable("invitation issuer is unavailable")
                 invitation = Invitation(
                     token_hash=hash_token(raw_token),
