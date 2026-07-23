@@ -1,0 +1,44 @@
+import os
+from unittest.mock import AsyncMock
+
+os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://u:p@db/app")
+os.environ.setdefault("REDIS_URL", "redis://redis:6379/0")
+os.environ.setdefault("TG_BOT_TOKEN", "1:secret")
+os.environ.setdefault("PUBLIC_BASE_URL", "https://example.test")
+os.environ.setdefault("SESSION_ENCRYPTION_KEYS", "v1:ZmFrZS1rZXktZm9yLXRlc3Rz")
+
+from fastapi.testclient import TestClient
+
+from app.web import app as web_app
+
+
+class _Connection:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        return False
+
+    execute = AsyncMock()
+
+
+class _Engine:
+    def __init__(self):
+        self.connection = _Connection()
+
+    def connect(self):
+        return self.connection
+
+
+def test_health_reports_database_and_redis_status(monkeypatch):
+    engine = _Engine()
+    redis = AsyncMock()
+    monkeypatch.setattr(web_app, "engine", engine)
+    monkeypatch.setattr(web_app.Redis, "from_url", lambda url: redis)
+
+    response = TestClient(web_app.create_app()).get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "database": "ok", "redis": "ok"}
+    engine.connection.execute.assert_awaited_once()
+    redis.ping.assert_awaited_once()
