@@ -12,9 +12,9 @@ import pytest_asyncio
 from alembic import command
 from alembic.config import Config
 from cryptography.fernet import InvalidToken
-from sqlalchemy import delete, inspect, select, text
+from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.security as security
@@ -54,6 +54,7 @@ EXPECTED_TABLES = {
     "hh_authorization_sessions",
     "resume_summary_proposals",
     "resume_summary_versions",
+    "pdf_decode_leases",
 }
 
 
@@ -225,8 +226,17 @@ def test_orm_sensitive_columns_are_encrypted_envelope_contracts():
     } <= set(HHAccount.__table__.columns.keys())
     proposal = getattr(models, "ResumeSummaryProposal", None)
     version = getattr(models, "ResumeSummaryVersion", None)
+    pdf_lease = getattr(models, "PDFDecodeLease", None)
     assert proposal is not None
     assert version is not None
+    assert pdf_lease is not None
+    assert set(pdf_lease.__table__.columns.keys()) == {
+        "id",
+        "user_id",
+        "lease_token_hash",
+        "expires_at",
+        "created_at",
+    }
     assert {
         "id",
         "user_id",
@@ -338,6 +348,7 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
                 "resumes",
                 "resume_summary_proposals",
                 "resume_summary_versions",
+                "pdf_decode_leases",
                 "vacancies",
                 "submission_attempts",
                 "payments",
@@ -400,6 +411,12 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
         "confirmation_idempotency_hash",
         "confirmed_at",
     } <= columns["resume_summary_versions"]
+    assert {
+        "user_id",
+        "lease_token_hash",
+        "expires_at",
+        "created_at",
+    } <= columns["pdf_decode_leases"]
     assert {
         "extracted_data_encrypted",
         "evaluation_encrypted",
@@ -592,6 +609,35 @@ async def test_resume_summary_history_is_tenant_bound_versioned_and_immutable(
         async with db_session.begin_nested():
             db_session.add(wrong_confirmer)
             await db_session.flush()
+
+    with pytest.raises(DBAPIError, match="immutable"):
+        async with db_session.begin_nested():
+            await db_session.execute(
+                text(
+                    "UPDATE resume_summary_versions "
+                    "SET summary_encrypted = 'tampered' WHERE id = :id"
+                ),
+                {"id": version.id},
+            )
+
+    await db_session.delete(owner)
+    await db_session.flush()
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(version_type)
+            .where(version_type.resume_id == resume.id)
+        )
+        == 0
+    )
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(Vacancy)
+            .where(Vacancy.id == vacancy.id)
+        )
+        == 0
+    )
 
 
 @pytest.mark.asyncio

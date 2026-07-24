@@ -23,25 +23,32 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Protocol, Tuple
 from urllib.parse import urlsplit
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, text, update
 
 from app.enums import ResumeProposalState
-from app.models import Resume, ResumeSummaryProposal, ResumeSummaryVersion
+from app.models import (
+    PDFDecodeLease,
+    Resume,
+    ResumeSummaryProposal,
+    ResumeSummaryVersion,
+)
 from app.security import decrypt_bytes, encrypt_bytes, hash_token
 
 
 MAX_PDF_BYTES = 10 * 1024 * 1024
 MAX_PDF_PAGES = 30
 MAX_EXTRACTED_TEXT_CHARS = 250_000
-MAX_DECODED_STREAM_BYTES = 1024 * 1024
 MAX_HH_RESUMES = 100
-MAX_RESUME_TITLE_CHARS = 255
 MAX_HH_RESUME_TEXT_CHARS = MAX_EXTRACTED_TEXT_CHARS
 MAX_ARTIFACT_PLAINTEXT_BYTES = 600_000
 MAX_PDF_WORKER_OUTPUT_BYTES = 1024 * 1024
 MAX_PDF_WORKER_STDERR_BYTES = 4 * 1024
 PDF_WORKER_WALL_SECONDS = 4.0
 PDF_WORKER_PATH = str(Path(__file__).with_name("pdf_worker.py"))
+PDF_DECODE_GLOBAL_LIMIT = 2
+PDF_DECODE_PER_USER_LIMIT = 1
+PDF_DECODE_LEASE_SECONDS = 15
+PDF_DECODE_ADVISORY_LOCK = 5_264_710_500_416
 RESUME_ARTIFACT_PURPOSE = "resume-artifact-v1"
 CONFIRMED_SUMMARY_PURPOSE = "resume-confirmed-summary-v1"
 PROPOSED_SUMMARY_PURPOSE = "resume-summary-proposal-v1"
@@ -70,10 +77,21 @@ class PDFTooLarge(PDFInvalid):
     """The PDF exceeds the byte or extracted-content budget."""
 
 
+class PDFDecodeBusy(PDFInvalid):
+    """The bounded global or per-user decoder capacity is occupied."""
+
+
 @dataclass(frozen=True)
 class PDFPage:
     page: int
     text: str
+
+
+@dataclass(frozen=True)
+class PDFLease:
+    id: uuid.UUID
+    user_id: uuid.UUID
+    token_hash: str
 
 
 class SummaryNotConfirmed(ValueError):
@@ -648,6 +666,66 @@ class ResumeService:
                 )
                 resume.artifact_digest = hashlib.sha256(artifact_bytes).hexdigest()
 
+    async def _acquire_pdf_lease(self, user_id):
+        user_id = internal_user_id(user_id)
+        lease_id = uuid.uuid4()
+        token_hash = hash_token(str(uuid.uuid4()))
+        async with self._session_factory() as session:
+            async with session.begin():
+                acquired = await session.scalar(
+                    select(
+                        func.pg_try_advisory_xact_lock(
+                            PDF_DECODE_ADVISORY_LOCK
+                        )
+                    )
+                )
+                if acquired is not True:
+                    raise PDFDecodeBusy("PDF decoder capacity is busy")
+                await session.execute(
+                    delete(PDFDecodeLease).where(
+                        PDFDecodeLease.expires_at <= func.clock_timestamp()
+                    )
+                )
+                global_count = await session.scalar(
+                    select(func.count()).select_from(PDFDecodeLease)
+                )
+                user_count = await session.scalar(
+                    select(func.count())
+                    .select_from(PDFDecodeLease)
+                    .where(PDFDecodeLease.user_id == user_id)
+                )
+                if (
+                    global_count >= PDF_DECODE_GLOBAL_LIMIT
+                    or user_count >= PDF_DECODE_PER_USER_LIMIT
+                ):
+                    raise PDFDecodeBusy("PDF decoder capacity is busy")
+                session.add(
+                    PDFDecodeLease(
+                        id=lease_id,
+                        user_id=user_id,
+                        lease_token_hash=token_hash,
+                        expires_at=func.clock_timestamp()
+                        + text(
+                            "INTERVAL '%d seconds'"
+                            % PDF_DECODE_LEASE_SECONDS
+                        ),
+                    )
+                )
+        return PDFLease(lease_id, user_id, token_hash)
+
+    async def _release_pdf_lease(self, lease):
+        if not isinstance(lease, PDFLease):
+            return
+        async with self._session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(PDFDecodeLease).where(
+                        PDFDecodeLease.id == lease.id,
+                        PDFDecodeLease.user_id == lease.user_id,
+                        PDFDecodeLease.lease_token_hash == lease.token_hash,
+                    )
+                )
+
     async def attach_pdf(
         self, user_id, resume_id, file_bytes, content_type="application/pdf"
     ):
@@ -655,7 +733,11 @@ class ResumeService:
             raise PDFInvalid("PDF content type must be application/pdf")
         _validate_pdf_payload(file_bytes)
         await self.select_resume(user_id, resume_id)
-        pages = await asyncio.to_thread(parse_pdf_pages, file_bytes)
+        lease = await self._acquire_pdf_lease(user_id)
+        try:
+            pages = await asyncio.to_thread(parse_pdf_pages, file_bytes)
+        finally:
+            await self._release_pdf_lease(lease)
         await self._replace_source(
             user_id,
             resume_id,
@@ -733,201 +815,6 @@ class ResumeService:
             artifact, ensure_ascii=False, allow_nan=False, separators=(",", ":")
         )
 
-    async def _legacy_store_proposal(self, user_id, resume_id, summary):
-        user_id = internal_user_id(user_id)
-        resume_id = _internal_resume_id(resume_id)
-        summary_payload = summary_to_payload(summary)
-        proposal_id = uuid.uuid4()
-        async with self._session_factory() as session:
-            async with session.begin():
-                resume = await session.scalar(
-                    select(Resume)
-                    .where(
-                        Resume.id == resume_id,
-                        Resume.user_id == user_id,
-                        Resume.archived_at.is_(None),
-                    )
-                    .with_for_update()
-                )
-                if resume is None:
-                    raise ResumeNotOwned("resume is unavailable for this user")
-                if resume.summary_confirmed_at is not None:
-                    raise SummaryNotConfirmed("confirmed summary is immutable")
-                artifact = _empty_artifact()
-                if resume.encrypted_artifact:
-                    artifact = _validate_artifact(
-                        json.loads(
-                            decrypt_bytes(
-                                user_id,
-                                resume.encrypted_artifact,
-                                purpose=RESUME_ARTIFACT_PURPOSE,
-                            )
-                        )
-                    )
-                artifact["model_proposal"] = {
-                    "id": str(proposal_id),
-                    "summary": summary_payload,
-                }
-                artifact["proposal_job"] = {"state": "succeeded"}
-                resume.encrypted_artifact = encrypt_bytes(
-                    user_id,
-                    _json_bytes(artifact),
-                    purpose=RESUME_ARTIFACT_PURPOSE,
-                )
-        return proposal_id
-
-    async def _legacy_mark_proposal_failed(self, user_id, resume_id, failure_code):
-        user_id = internal_user_id(user_id)
-        resume_id = _internal_resume_id(resume_id)
-        if failure_code not in ("ai_invalid", "ai_timeout", "ai_unavailable"):
-            failure_code = "ai_invalid"
-        async with self._session_factory() as session:
-            async with session.begin():
-                resume = await session.scalar(
-                    select(Resume)
-                    .where(Resume.id == resume_id, Resume.user_id == user_id)
-                    .with_for_update()
-                )
-                if resume is None:
-                    raise ResumeNotOwned("resume is unavailable for this user")
-                artifact = _empty_artifact()
-                if resume.encrypted_artifact:
-                    artifact = _validate_artifact(
-                        json.loads(
-                            decrypt_bytes(
-                                user_id,
-                                resume.encrypted_artifact,
-                                purpose=RESUME_ARTIFACT_PURPOSE,
-                            )
-                        )
-                    )
-                artifact.pop("model_proposal", None)
-                artifact["proposal_job"] = {
-                    "state": "failed",
-                    "failure_code": failure_code,
-                }
-                resume.encrypted_artifact = encrypt_bytes(
-                    user_id,
-                    _json_bytes(artifact),
-                    purpose=RESUME_ARTIFACT_PURPOSE,
-                )
-
-    async def _legacy_confirm_summary(self, user_id, resume_id, proposal_id):
-        user_id = internal_user_id(user_id)
-        resume_id = _internal_resume_id(resume_id)
-        try:
-            proposal_id = (
-                proposal_id
-                if isinstance(proposal_id, uuid.UUID)
-                else uuid.UUID(proposal_id)
-            )
-        except (AttributeError, TypeError, ValueError) as exc:
-            raise ValueError("proposal_id must be a UUID") from exc
-        async with self._session_factory() as session:
-            async with session.begin():
-                resume = await session.scalar(
-                    select(Resume)
-                    .where(
-                        Resume.id == resume_id,
-                        Resume.user_id == user_id,
-                        Resume.archived_at.is_(None),
-                    )
-                    .with_for_update()
-                )
-                if resume is None:
-                    raise ResumeNotOwned("resume is unavailable for this user")
-                if (
-                    resume.summary_confirmed_at is not None
-                    or resume.candidate_summary_encrypted is not None
-                ):
-                    raise SummaryNotConfirmed("confirmed summary is immutable")
-                if not resume.encrypted_artifact:
-                    raise SummaryNotConfirmed("model proposal is unavailable")
-                artifact = _validate_artifact(
-                    json.loads(
-                        decrypt_bytes(
-                            user_id,
-                            resume.encrypted_artifact,
-                            purpose=RESUME_ARTIFACT_PURPOSE,
-                        )
-                    )
-                )
-                proposal = artifact.get("model_proposal")
-                if (
-                    not isinstance(proposal, dict)
-                    or proposal.get("id") != str(proposal_id)
-                ):
-                    raise SummaryNotConfirmed("model proposal is unavailable")
-                summary = summary_from_payload(proposal.get("summary"))
-                confirmed_at = await session.scalar(select(func.clock_timestamp()))
-                wrapper = {
-                    "version": 1,
-                    "proposal_id": str(proposal_id),
-                    "summary": summary_to_payload(summary),
-                }
-                resume.candidate_summary_encrypted = encrypt_bytes(
-                    user_id,
-                    _json_bytes(wrapper),
-                    purpose=CONFIRMED_SUMMARY_PURPOSE,
-                )
-                resume.summary_confirmed_at = confirmed_at
-        return ConfirmedCandidateSummary(
-            user_id=user_id,
-            resume_id=resume_id,
-            version=1,
-            confirmed_at=confirmed_at,
-            summary=summary,
-        )
-
-    async def _legacy_load_confirmed_summary(self, user_id, resume_id):
-        user_id = internal_user_id(user_id)
-        resume_id = _internal_resume_id(resume_id)
-        async with self._session_factory() as session:
-            resume = await session.scalar(
-                select(Resume).where(
-                    Resume.id == resume_id,
-                    Resume.user_id == user_id,
-                    Resume.archived_at.is_(None),
-                )
-            )
-        if resume is None:
-            raise ResumeNotOwned("resume is unavailable for this user")
-        if (
-            resume.summary_confirmed_at is None
-            or not resume.candidate_summary_encrypted
-        ):
-            raise SummaryNotConfirmed("candidate summary is not confirmed")
-        try:
-            wrapper = json.loads(
-                decrypt_bytes(
-                    user_id,
-                    resume.candidate_summary_encrypted,
-                    purpose=CONFIRMED_SUMMARY_PURPOSE,
-                )
-            )
-            if not isinstance(wrapper, dict) or set(wrapper) != {
-                "version",
-                "proposal_id",
-                "summary",
-            }:
-                raise ValueError("invalid confirmed summary envelope")
-            if wrapper["version"] != 1:
-                raise ValueError("unsupported confirmed summary version")
-            uuid.UUID(wrapper["proposal_id"])
-            summary = summary_from_payload(wrapper["summary"])
-        except Exception as exc:
-            raise SummaryNotConfirmed(
-                "confirmed summary cannot be decrypted"
-            ) from exc
-        return ConfirmedCandidateSummary(
-            id=resume.current_summary_version_id or uuid.uuid4(),
-            user_id=user_id,
-            resume_id=resume_id,
-            version=wrapper["version"],
-            confirmed_at=resume.summary_confirmed_at,
-            summary=summary,
-        )
-
     async def begin_proposal(
         self,
         user_id,
@@ -947,10 +834,10 @@ class ResumeService:
         idempotency_hash = hash_token(idempotency_key)
         provider = _bounded_string(model_provider, "model provider", 64)
         model = _bounded_string(model_name, "model name", 200)
-        now = datetime.now(timezone.utc)
         claim_id = uuid.uuid4()
         async with self._session_factory() as session:
             async with session.begin():
+                now = await session.scalar(select(func.clock_timestamp()))
                 resume = await session.scalar(
                     select(Resume)
                     .where(
@@ -1035,33 +922,38 @@ class ResumeService:
         )
         async with self._session_factory() as session:
             async with session.begin():
-                proposal = await session.scalar(
-                    select(ResumeSummaryProposal)
+                resume_matches = (
+                    select(Resume.id)
+                    .where(
+                        Resume.id == resume_id,
+                        Resume.user_id == user_id,
+                        Resume.artifact_digest == claim.source_digest,
+                    )
+                    .exists()
+                )
+                result = await session.execute(
+                    update(ResumeSummaryProposal)
                     .where(
                         ResumeSummaryProposal.id == claim.proposal_id,
                         ResumeSummaryProposal.user_id == user_id,
                         ResumeSummaryProposal.resume_id == resume_id,
+                        ResumeSummaryProposal.state == ResumeProposalState.PENDING,
+                        ResumeSummaryProposal.claim_id == claim.claim_id,
+                        ResumeSummaryProposal.source_digest == claim.source_digest,
+                        ResumeSummaryProposal.claim_expires_at
+                        > func.clock_timestamp(),
+                        resume_matches,
                     )
-                    .with_for_update()
+                    .values(
+                        state=ResumeProposalState.SUCCEEDED,
+                        summary_encrypted=encrypted,
+                        claim_id=None,
+                        claim_expires_at=None,
+                    )
+                    .execution_options(synchronize_session=False)
                 )
-                resume = await session.scalar(
-                    select(Resume)
-                    .where(Resume.id == resume_id, Resume.user_id == user_id)
-                    .with_for_update()
-                )
-                if (
-                    proposal is None
-                    or resume is None
-                    or proposal.state != ResumeProposalState.PENDING
-                    or proposal.claim_id != claim.claim_id
-                    or proposal.source_digest != claim.source_digest
-                    or resume.artifact_digest != claim.source_digest
-                ):
+                if result.rowcount != 1:
                     raise ProposalClaimLost("proposal claim is stale")
-                proposal.state = ResumeProposalState.SUCCEEDED
-                proposal.summary_encrypted = encrypted
-                proposal.claim_id = None
-                proposal.claim_expires_at = None
         return claim.proposal_id
 
     async def fail_proposal(self, user_id, resume_id, claim, failure_code):
@@ -1073,33 +965,38 @@ class ResumeService:
             failure_code = "ai_invalid"
         async with self._session_factory() as session:
             async with session.begin():
-                proposal = await session.scalar(
-                    select(ResumeSummaryProposal)
+                resume_matches = (
+                    select(Resume.id)
+                    .where(
+                        Resume.id == resume_id,
+                        Resume.user_id == user_id,
+                        Resume.artifact_digest == claim.source_digest,
+                    )
+                    .exists()
+                )
+                result = await session.execute(
+                    update(ResumeSummaryProposal)
                     .where(
                         ResumeSummaryProposal.id == claim.proposal_id,
                         ResumeSummaryProposal.user_id == user_id,
                         ResumeSummaryProposal.resume_id == resume_id,
+                        ResumeSummaryProposal.state == ResumeProposalState.PENDING,
+                        ResumeSummaryProposal.claim_id == claim.claim_id,
+                        ResumeSummaryProposal.source_digest == claim.source_digest,
+                        ResumeSummaryProposal.claim_expires_at
+                        > func.clock_timestamp(),
+                        resume_matches,
                     )
-                    .with_for_update()
+                    .values(
+                        state=ResumeProposalState.FAILED,
+                        failure_code=failure_code,
+                        claim_id=None,
+                        claim_expires_at=None,
+                    )
+                    .execution_options(synchronize_session=False)
                 )
-                resume = await session.scalar(
-                    select(Resume)
-                    .where(Resume.id == resume_id, Resume.user_id == user_id)
-                    .with_for_update()
-                )
-                if (
-                    proposal is None
-                    or resume is None
-                    or proposal.state != ResumeProposalState.PENDING
-                    or proposal.claim_id != claim.claim_id
-                    or proposal.source_digest != claim.source_digest
-                    or resume.artifact_digest != claim.source_digest
-                ):
+                if result.rowcount != 1:
                     raise ProposalClaimLost("proposal claim is stale")
-                proposal.state = ResumeProposalState.FAILED
-                proposal.failure_code = failure_code
-                proposal.claim_id = None
-                proposal.claim_expires_at = None
 
     async def load_proposal_summary(self, user_id, resume_id, proposal_id):
         user_id = internal_user_id(user_id)
@@ -1129,45 +1026,6 @@ class ResumeService:
             return summary_from_payload(wrapper["summary"])
         except Exception as exc:
             raise SummaryNotConfirmed("model proposal is invalid") from exc
-
-    async def store_proposal(self, user_id, resume_id, summary):
-        """Create a succeeded proposal without invoking a model (test/import use)."""
-
-        user_id = internal_user_id(user_id)
-        resume_id = _internal_resume_id(resume_id)
-        proposal_id = uuid.uuid4()
-        async with self._session_factory() as session:
-            async with session.begin():
-                resume = await session.scalar(
-                    select(Resume)
-                    .where(Resume.id == resume_id, Resume.user_id == user_id)
-                    .with_for_update()
-                )
-                if resume is None:
-                    raise ResumeNotOwned("resume is unavailable for this user")
-                session.add(
-                    ResumeSummaryProposal(
-                        id=proposal_id,
-                        user_id=user_id,
-                        resume_id=resume_id,
-                        source_digest=resume.artifact_digest
-                        or hashlib.sha256(b"").hexdigest(),
-                        state=ResumeProposalState.SUCCEEDED,
-                        summary_encrypted=encrypt_bytes(
-                            user_id,
-                            _json_bytes({"summary": summary_to_payload(summary)}),
-                            purpose=PROPOSED_SUMMARY_PURPOSE,
-                        ),
-                        model_provider="trusted",
-                        model_name="trusted",
-                        requested_by_user_id=user_id,
-                        idempotency_key_hash=hash_token(str(proposal_id)),
-                    )
-                )
-        return proposal_id
-
-    async def mark_proposal_failed(self, user_id, resume_id, failure_code):
-        raise RuntimeError("claim-bound fail_proposal must be used")
 
     async def confirm_summary(
         self, user_id, resume_id, proposal_id, idempotency_key=None

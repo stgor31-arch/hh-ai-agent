@@ -12,8 +12,6 @@ import resource
 import sys
 import unicodedata
 
-from pypdf import PdfReader
-
 
 MAX_PDF_BYTES = 10 * 1024 * 1024
 MAX_PDF_PAGES = 30
@@ -23,18 +21,42 @@ MAX_OUTPUT_BYTES = 1024 * 1024
 
 
 def _limit_resources():
-    limits = (
+    # Darwin reports the interpreter's shared-library mappings as hundreds of
+    # GiB of virtual/data address space; production Linux receives the tight
+    # limits below.  Both platforms must successfully install every boundary.
+    address_limit = (
+        512 * 1024 * 1024 * 1024
+        if sys.platform == "darwin"
+        else 1024 * 1024 * 1024
+    )
+    data_limit = (
+        512 * 1024 * 1024 * 1024
+        if sys.platform == "darwin"
+        else 512 * 1024 * 1024
+    )
+    mandatory = (
         (resource.RLIMIT_CPU, 2, 3),
-        (resource.RLIMIT_AS, 256 * 1024 * 1024, 256 * 1024 * 1024),
-        (resource.RLIMIT_DATA, 256 * 1024 * 1024, 256 * 1024 * 1024),
+        (resource.RLIMIT_AS, address_limit, address_limit),
+        (resource.RLIMIT_DATA, data_limit, data_limit),
+    )
+    for kind, soft, hard in mandatory:
+        try:
+            current_soft, current_hard = resource.getrlimit(kind)
+            if current_soft == resource.RLIM_INFINITY or current_soft > hard:
+                resource.setrlimit(kind, (soft, current_hard))
+            resource.setrlimit(kind, (soft, hard))
+        except (OSError, ValueError):
+            return False
+    optional = (
         (resource.RLIMIT_FSIZE, MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES),
         (resource.RLIMIT_NOFILE, 32, 32),
     )
-    for kind, soft, hard in limits:
+    for kind, soft, hard in optional:
         try:
             resource.setrlimit(kind, (soft, hard))
         except (OSError, ValueError):
             pass
+    return True
 
 
 def _read_input():
@@ -63,10 +85,10 @@ def _normalize(value):
     return "\n".join(" ".join(line.split()) for line in normalized.splitlines()).strip()
 
 
-def _extract(payload):
+def _extract(payload, pdf_reader_class):
     if not payload.startswith(b"%PDF-"):
         raise ValueError("signature")
-    reader = PdfReader(io.BytesIO(payload), strict=True)
+    reader = pdf_reader_class(io.BytesIO(payload), strict=True)
     if reader.is_encrypted:
         raise ValueError("encrypted")
     if not 1 <= len(reader.pages) <= MAX_PDF_PAGES:
@@ -100,10 +122,14 @@ def _extract(payload):
 
 
 def main():
-    _limit_resources()
+    if not _limit_resources():
+        return 78
+    # Import only after the mandatory containment boundary is installed.
+    from pypdf import PdfReader
+
     try:
         output = json.dumps(
-            _extract(_read_input()),
+            _extract(_read_input(), PdfReader),
             ensure_ascii=False,
             allow_nan=False,
             separators=(",", ":"),
@@ -119,7 +145,8 @@ def main():
     except BaseException:
         output = b'{"error":"invalid"}'
     os.write(sys.stdout.fileno(), output)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

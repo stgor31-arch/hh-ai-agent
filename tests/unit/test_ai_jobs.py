@@ -31,7 +31,8 @@ from app.workers.ai_jobs import (
     RelevanceResult,
     UngroundedLetter,
     _validate_summary_against_source,
-    escape_letter_for_telegram_html,
+    TelegramHTMLLetter,
+    render_letter_for_telegram_html,
 )
 
 
@@ -114,8 +115,16 @@ def _confirmed(user_id, resume_id, summary=None):
 
 async def _persist_confirmed(factory, user_id, resume_id, summary=None):
     service = ResumeService(factory)
-    proposal_id = await service.store_proposal(
-        user_id, resume_id, summary or _summary()
+    await service.store_hh_text(user_id, resume_id, "Synthetic fixture source")
+    claim = await service.begin_proposal(
+        user_id,
+        resume_id,
+        idempotency_key="fixture-proposal:%s" % uuid.uuid4(),
+        model_provider="fixture",
+        model_name="fixture",
+    )
+    proposal_id = await service.complete_proposal(
+        user_id, resume_id, claim, summary or _summary()
     )
     confirmed = await service.confirm_summary(user_id, resume_id, proposal_id)
     async with factory() as session:
@@ -613,15 +622,16 @@ def test_evidence_provenance_cannot_be_forged_with_page_marker_text():
 
 
 def test_telegram_html_contract_escapes_vacancy_and_employer_text():
-    escaped = escape_letter_for_telegram_html(
+    rendered = render_letter_for_telegram_html(
         'Вакансия <b>CEO</b> в "A&B" > команда'
     )
 
-    assert escaped == (
+    assert isinstance(rendered, TelegramHTMLLetter)
+    assert rendered.html == (
         "Вакансия &lt;b&gt;CEO&lt;/b&gt; в &quot;A&amp;B&quot; "
         "&gt; команда"
     )
-    assert "<b>" not in escaped
+    assert "<b>" not in rendered.html
 
 
 @pytest.mark.parametrize(
@@ -632,11 +642,41 @@ def test_telegram_html_contract_escapes_vacancy_and_employer_text():
         "http://localhost/other",
         "http://localhost/api/generate?next=http://evil.test",
         "ftp://localhost/api/generate",
+        "http://169.254.169.254/api/generate",
+        "http://0.0.0.0/api/generate",
+        "http://10.10.0.8/api/generate",
     ],
 )
 def test_ollama_endpoint_rejects_ssrf_shapes(url):
     with pytest.raises(ValueError):
         OllamaAdapter(url=url, model="safe-model")
+
+
+def test_ollama_forbidden_addresses_ignore_exact_or_cidr_allowlist():
+    with pytest.raises(ValueError, match="forbidden"):
+        OllamaAdapter(
+            url="http://169.254.169.254/api/generate",
+            model="safe-model",
+            allowed_hosts={"169.254.169.254"},
+            allowed_cidrs={"169.254.0.0/16"},
+        )
+    with pytest.raises(ValueError, match="forbidden"):
+        OllamaAdapter(
+            url="http://0.0.0.0/api/generate",
+            model="safe-model",
+            allowed_hosts={"0.0.0.0"},
+            allowed_cidrs={"0.0.0.0/32"},
+        )
+    assert OllamaAdapter(
+        url="http://10.10.0.8/api/generate",
+        model="safe-model",
+        allowed_hosts={"10.10.0.8"},
+    )
+    assert OllamaAdapter(
+        url="http://10.20.0.8/api/generate",
+        model="safe-model",
+        allowed_cidrs={"10.20.0.0/24"},
+    )
 
 
 @pytest.mark.asyncio
@@ -661,6 +701,55 @@ async def test_ollama_dns_rebinding_to_public_address_fails_before_request(
     )
 
     with pytest.raises(AIModelUnavailable, match="DNS target"):
+        await adapter.generate("bounded prompt")
+
+
+@pytest.mark.asyncio
+async def test_ollama_explicit_private_cidr_is_pinned_and_permitted(monkeypatch):
+    def private_dns(*_args, **_kwargs):
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                ("10.20.30.40", 11434),
+            )
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", private_dns)
+    adapter = OllamaAdapter(
+        url="http://ollama.internal:11434/api/generate",
+        model="safe-model",
+        allowed_hosts={"ollama.internal"},
+        allowed_cidrs={"10.20.30.0/24"},
+    )
+
+    connector = await adapter._pinned_connector()
+    await connector.close()
+
+
+@pytest.mark.asyncio
+async def test_ollama_allowlisted_hostname_rejects_metadata_resolution(monkeypatch):
+    def metadata_dns(*_args, **_kwargs):
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                ("169.254.169.254", 11434),
+            )
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", metadata_dns)
+    adapter = OllamaAdapter(
+        url="http://ollama.internal:11434/api/generate",
+        model="safe-model",
+        allowed_hosts={"ollama.internal"},
+        allowed_cidrs={"169.254.0.0/16"},
+    )
+    with pytest.raises(AIModelUnavailable, match="forbidden"):
         await adapter.generate("bounded prompt")
 
 
@@ -742,6 +831,45 @@ async def test_delayed_vacancy_worker_cannot_overwrite_newer_claim(vacancy_recor
     assert vacancy.evaluation_encrypted is None
     assert vacancy.state == VacancyState.FOUND
     assert model.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_expired_vacancy_claim_cannot_complete_or_fail_before_replacement(
+    vacancy_record,
+):
+    factory, owner_id, _, resume_id, vacancy_id = vacancy_record
+    confirmed = await _persist_confirmed(factory, owner_id, resume_id)
+    service = AIJobService(factory, StubModel([]))
+    claim = await service._claim_vacancy(
+        owner_id, vacancy_id, "relevance", confirmed
+    )
+    async with factory() as session:
+        async with session.begin():
+            await session.execute(
+                update(Vacancy)
+                .where(Vacancy.id == vacancy_id)
+                .values(
+                    ai_claim_expires_at=text(
+                        "clock_timestamp() - INTERVAL '1 second'"
+                    )
+                )
+            )
+
+    with pytest.raises(AIJobClaimLost):
+        await service._complete_vacancy(
+            owner_id,
+            claim,
+            state=VacancyState.FOUND,
+            evaluation="must-not-persist",
+        )
+    with pytest.raises(AIJobClaimLost):
+        await service._fail_vacancy(owner_id, claim, "ai_timeout")
+
+    async with factory() as session:
+        vacancy = await session.scalar(select(Vacancy).where(Vacancy.id == vacancy_id))
+    assert vacancy.state == VacancyState.FOUND
+    assert vacancy.evaluation_encrypted is None
+    assert vacancy.failure_code is None
 
 
 @pytest.mark.asyncio

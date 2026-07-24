@@ -15,15 +15,17 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.security as security
+import app.services.pdf_worker as pdf_worker_module
 import app.services.resumes as resumes_module
 from app.enums import HHAccountState
-from app.models import Base, HHAccount, Resume, User
+from app.models import Base, HHAccount, PDFDecodeLease, Resume, User
 from app.services.hh_sessions import HHSessions, HHSessionStateInvalid
 from app.services.resumes import (
     CandidateClaim,
     CandidateSummary,
     EvidenceFragment,
     PDFInvalid,
+    PDFDecodeBusy,
     PDFTooLarge,
     ProposalAlreadyClaimed,
     ProposalClaimLost,
@@ -151,6 +153,19 @@ def _summary():
         languages=(),
         preferences=(),
         evidence_fragments=evidence,
+    )
+
+
+async def _complete_claimed_proposal(service, user_id, resume_id, summary):
+    claim = await service.begin_proposal(
+        user_id,
+        resume_id,
+        idempotency_key="fixture:%s" % uuid.uuid4(),
+        model_provider="fixture",
+        model_name="fixture",
+    )
+    return await service.complete_proposal(
+        user_id, resume_id, claim, summary
     )
 
 
@@ -415,6 +430,52 @@ def test_pdf_worker_timeout_and_crash_fail_closed(tmp_path, monkeypatch):
     with pytest.raises(PDFInvalid, match="timed out"):
         resumes_module.parse_pdf_pages(_synthetic_pdf())
 
+
+@pytest.mark.parametrize(
+    "failed_limit",
+    [
+        pdf_worker_module.resource.RLIMIT_CPU,
+        pdf_worker_module.resource.RLIMIT_AS,
+        pdf_worker_module.resource.RLIMIT_DATA,
+    ],
+    ids=["cpu", "address-space", "data"],
+)
+def test_pdf_worker_each_mandatory_limit_failure_is_fatal(
+    monkeypatch, failed_limit
+):
+    calls = []
+
+    def fail_selected(kind, limits):
+        calls.append((kind, limits))
+        if kind == failed_limit:
+            raise OSError("rlimit unavailable")
+
+    monkeypatch.setattr(
+        pdf_worker_module.resource,
+        "getrlimit",
+        lambda _kind: (0, pdf_worker_module.resource.RLIM_INFINITY),
+    )
+    monkeypatch.setattr(pdf_worker_module.resource, "setrlimit", fail_selected)
+    assert pdf_worker_module._limit_resources() is False
+    assert failed_limit in [item[0] for item in calls]
+
+
+def test_pdf_worker_limit_failure_precedes_decoder_import(monkeypatch):
+
+    imported = []
+    real_import = __import__("builtins").__import__
+
+    def recording_import(name, *args, **kwargs):
+        imported.append(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(pdf_worker_module, "_limit_resources", lambda: False)
+    monkeypatch.setattr(__import__("builtins"), "__import__", recording_import)
+    assert pdf_worker_module.main() == 78
+    assert "pypdf" not in imported
+
+
+def test_pdf_worker_crash_fails_closed(tmp_path, monkeypatch):
     crash_worker = _write_worker(
         tmp_path,
         "import os\nos._exit(17)\n",
@@ -476,6 +537,75 @@ async def test_pdf_ownership_is_checked_before_worker_and_event_loop_stays_live(
     assert task.done() is False
     with pytest.raises(PDFInvalid):
         await task
+
+
+@pytest.mark.asyncio
+async def test_pdf_decode_slots_are_global_per_user_durable_and_expiry_cleaned(
+    resume_database, monkeypatch, tmp_path
+):
+    factory = resume_database
+    users = [uuid.uuid4() for _ in range(3)]
+    resume_ids = []
+    async with factory() as session:
+        async with session.begin():
+            session.add_all(
+                User(id=user_id, telegram_id=7250 + index)
+                for index, user_id in enumerate(users)
+            )
+        async with session.begin():
+            for index, user_id in enumerate(users):
+                resume = Resume(
+                    user_id=user_id,
+                    hh_resume_id="slot-%d" % index,
+                    title="Slot",
+                )
+                session.add(resume)
+                await session.flush()
+                resume_ids.append(resume.id)
+        async with session.begin():
+            session.add(
+                PDFDecodeLease(
+                    user_id=users[2],
+                    lease_token_hash="a" * 64,
+                    created_at=datetime.now(timezone.utc) - timedelta(seconds=30),
+                    expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+                )
+            )
+    slow_worker = _write_worker(
+        tmp_path,
+        "import sys,time\nsys.stdin.buffer.read()\ntime.sleep(.35)\n"
+        "sys.stdout.write('{\"error\":\"invalid\"}')\n",
+    )
+    monkeypatch.setattr(resumes_module, "PDF_WORKER_PATH", slow_worker)
+    services = [ResumeService(factory) for _ in range(4)]
+    first = __import__("asyncio").create_task(
+        services[0].attach_pdf(users[0], resume_ids[0], _synthetic_pdf())
+    )
+    await __import__("asyncio").sleep(0.05)
+    with pytest.raises(PDFDecodeBusy):
+        await services[1].attach_pdf(
+            users[0], resume_ids[0], _synthetic_pdf()
+        )
+    second = __import__("asyncio").create_task(
+        services[2].attach_pdf(users[1], resume_ids[1], _synthetic_pdf())
+    )
+    await __import__("asyncio").sleep(0.05)
+    with pytest.raises(PDFDecodeBusy):
+        await services[3].attach_pdf(
+            users[2], resume_ids[2], _synthetic_pdf()
+        )
+    results = await __import__("asyncio").gather(
+        first, second, return_exceptions=True
+    )
+    assert all(isinstance(item, PDFInvalid) for item in results)
+    async with factory() as session:
+        leases = list((await session.scalars(select(PDFDecodeLease))).all())
+    assert leases == []
+
+    with pytest.raises(PDFInvalid):
+        await services[3].attach_pdf(
+            users[2], resume_ids[2], _synthetic_pdf()
+        )
 
 
 @pytest.mark.asyncio
@@ -551,7 +681,10 @@ async def test_only_immutable_user_confirmed_summary_can_be_loaded(
             session.add(resume)
         resume_id = resume.id
     service = ResumeService(factory)
-    proposal_id = await service.store_proposal(owner_id, resume_id, _summary())
+    await service.store_hh_text(owner_id, resume_id, "Fixture source")
+    proposal_id = await _complete_claimed_proposal(
+        service, owner_id, resume_id, _summary()
+    )
 
     with pytest.raises(SummaryNotConfirmed):
         await service.load_confirmed_summary(owner_id, resume_id)
@@ -585,13 +718,17 @@ async def test_summary_reproposal_preserves_history_and_confirmation_idempotency
         resume_id = resume.id
     service = ResumeService(factory)
     await service.store_hh_text(owner_id, resume_id, "Первый источник")
-    first_proposal = await service.store_proposal(owner_id, resume_id, _summary())
+    first_proposal = await _complete_claimed_proposal(
+        service, owner_id, resume_id, _summary()
+    )
     first = await service.confirm_summary(
         owner_id, resume_id, first_proposal, "confirm-first"
     )
 
     await service.store_hh_text(owner_id, resume_id, "Второй источник")
-    second_proposal = await service.store_proposal(owner_id, resume_id, _summary())
+    second_proposal = await _complete_claimed_proposal(
+        service, owner_id, resume_id, _summary()
+    )
     second = await service.confirm_summary(
         owner_id, resume_id, second_proposal, "confirm-second"
     )
@@ -655,6 +792,12 @@ async def test_expired_proposal_claim_recovers_and_stale_worker_loses(
                 .with_for_update()
             )
             row.claim_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    with pytest.raises(ProposalClaimLost):
+        await service.complete_proposal(owner_id, resume_id, first, _summary())
+    with pytest.raises(ProposalClaimLost):
+        await service.fail_proposal(
+            owner_id, resume_id, first, "ai_timeout"
+        )
     recovered = await service.begin_proposal(
         owner_id,
         resume_id,

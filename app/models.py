@@ -282,6 +282,33 @@ class Resume(UpdatedAtMixin, Base):
     archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
 
+class PDFDecodeLease(CreatedAtMixin, Base):
+    __tablename__ = "pdf_decode_leases"
+    __table_args__ = (
+        CheckConstraint(
+            "lease_token_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_pdf_decode_leases_token_sha256",
+        ),
+        CheckConstraint(
+            "expires_at > created_at",
+            name="ck_pdf_decode_leases_positive_ttl",
+        ),
+        Index("ix_pdf_decode_leases_expires", "expires_at"),
+        Index("ix_pdf_decode_leases_user_expires", "user_id", "expires_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    lease_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+
+
 class ResumeSummaryProposal(UpdatedAtMixin, Base):
     __tablename__ = "resume_summary_proposals"
     __table_args__ = (
@@ -572,7 +599,7 @@ class Vacancy(UpdatedAtMixin, Base):
                 "resume_summary_versions.resume_id",
             ],
             name="fk_vacancies_confirmed_summary_user_resume",
-            ondelete="RESTRICT",
+            ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
             ["ai_claim_summary_version_id", "user_id", "resume_id"],
@@ -582,7 +609,7 @@ class Vacancy(UpdatedAtMixin, Base):
                 "resume_summary_versions.resume_id",
             ],
             name="fk_vacancies_ai_claim_summary_user_resume",
-            ondelete="RESTRICT",
+            ondelete="CASCADE",
         ),
         UniqueConstraint("ai_claim_id", name="uq_vacancies_ai_claim"),
         CheckConstraint(

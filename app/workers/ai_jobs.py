@@ -9,12 +9,12 @@ import socket
 import unicodedata
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from typing import Any, Dict, Protocol
 from urllib.parse import urlsplit
 
 import aiohttp
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from app.enums import ResumeProposalState, VacancyState
 from app.models import Vacancy
@@ -104,12 +104,19 @@ class _VacancyClaim:
     vacancy: Vacancy
 
 
-def escape_letter_for_telegram_html(letter):
-    """Render model-adjacent plain text safely in Telegram HTML mode."""
+@dataclass(frozen=True)
+class TelegramHTMLLetter:
+    """The only representation permitted at a Telegram HTML delivery edge."""
+
+    html: str
+
+
+def render_letter_for_telegram_html(letter):
+    """Convert persisted plain text to the typed Telegram delivery contract."""
 
     if not isinstance(letter, str):
         raise TypeError("letter must be text")
-    return html.escape(letter, quote=True)
+    return TelegramHTMLLetter(html=html.escape(letter, quote=True))
 
 
 class OllamaAdapter:
@@ -123,6 +130,7 @@ class OllamaAdapter:
         timeout_seconds: float = 30,
         session_factory=aiohttp.ClientSession,
         allowed_hosts=(),
+        allowed_cidrs=(),
     ):
         if not isinstance(url, str):
             raise ValueError("Ollama URL must be HTTP(S)")
@@ -141,21 +149,44 @@ class OllamaAdapter:
             port = parts.port or (443 if parts.scheme == "https" else 80)
         except ValueError as exc:
             raise ValueError("Ollama URL port is invalid") from exc
+        if isinstance(allowed_hosts, (str, bytes)):
+            raise ValueError("allowed_hosts must contain exact host entries")
         allowed = frozenset(str(item).casefold() for item in allowed_hosts)
+        try:
+            networks = tuple(
+                ipaddress.ip_network(str(item), strict=True)
+                for item in allowed_cidrs
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Ollama allowed CIDR is invalid") from exc
         hostname = parts.hostname.casefold()
         explicit = hostname in allowed
         try:
             literal = ipaddress.ip_address(hostname)
         except ValueError:
             literal = None
-        if (
-            not explicit
-            and hostname not in ("localhost",)
-            and not (
-                literal is not None
-                and (literal.is_loopback or literal.is_private)
+        if literal is not None:
+            forbidden = (
+                not literal.is_loopback
+                and (
+                    literal.is_link_local
+                    or literal.is_unspecified
+                    or literal.is_multicast
+                    or literal.is_reserved
+                )
             )
-        ):
+            if forbidden:
+                raise ValueError("Ollama IP target is forbidden")
+            literal_allowed = literal.is_loopback or explicit or any(
+                literal in network for network in networks
+            )
+        else:
+            literal_allowed = False
+        if (
+            literal is None
+            and hostname != "localhost"
+            and not explicit
+        ) or (literal is not None and not literal_allowed):
             raise ValueError("Ollama host is not allowlisted")
         if not isinstance(model, str) or not model.strip() or len(model) > 200:
             raise ValueError("Ollama model name is invalid")
@@ -169,6 +200,8 @@ class OllamaAdapter:
         self._hostname = hostname
         self._port = port
         self._explicit_host = explicit
+        self._literal = literal
+        self._allowed_networks = networks
         self._model = model.strip()
         self._timeout_seconds = float(timeout_seconds)
         self._session_factory = session_factory
@@ -183,7 +216,29 @@ class OllamaAdapter:
         ips = []
         for family, _socktype, _proto, _canonname, sockaddr in addresses:
             ip = ipaddress.ip_address(sockaddr[0])
-            if not self._explicit_host and not (ip.is_loopback or ip.is_private):
+            forbidden = (
+                not ip.is_loopback
+                and (
+                    ip.is_link_local
+                    or ip.is_unspecified
+                    or ip.is_multicast
+                    or ip.is_reserved
+                )
+            )
+            if forbidden:
+                raise AIModelUnavailable("Ollama DNS target is forbidden")
+            if self._hostname == "localhost" and not ip.is_loopback:
+                raise AIModelUnavailable("Ollama localhost DNS target is poisoned")
+            allowed = ip.is_loopback or any(
+                ip in network for network in self._allowed_networks
+            )
+            if (
+                self._literal is not None
+                and self._explicit_host
+                and ip == self._literal
+            ):
+                allowed = True
+            if not allowed:
                 raise AIModelUnavailable("Ollama DNS target is not allowed")
             value = str(ip)
             if (family, value) not in ips:
@@ -441,21 +496,12 @@ class AIJobService:
         except Exception as exc:
             raise AIModelInvalid("model adapter failed") from exc
 
-    @staticmethod
-    def _clear_claim(vacancy):
-        vacancy.ai_claim_id = None
-        vacancy.ai_claim_kind = None
-        vacancy.ai_claim_source_state = None
-        vacancy.ai_claim_expires_at = None
-        vacancy.ai_claim_summary_version_id = None
-        vacancy.ai_claim_profile_version_id = None
-
     async def _claim_vacancy(self, user_id, vacancy_id, kind, summary):
         vacancy_id = _internal_uuid(vacancy_id, "vacancy_id")
         claim_id = uuid.uuid4()
-        now = datetime.now(timezone.utc)
         async with self._session_factory() as session:
             async with session.begin():
+                now = await session.scalar(select(func.clock_timestamp()))
                 vacancy = await session.scalar(
                     select(Vacancy)
                     .where(Vacancy.id == vacancy_id, Vacancy.user_id == user_id)
@@ -495,61 +541,75 @@ class AIJobService:
                 )
 
     @staticmethod
-    def _claim_matches(vacancy, claim):
+    def _claim_where(user_id, claim):
         return (
-            vacancy.ai_claim_id == claim.claim_id
-            and vacancy.ai_claim_kind == claim.kind
-            and vacancy.ai_claim_source_state == claim.source_state.value
-            and vacancy.ai_claim_summary_version_id == claim.summary_version_id
-            and vacancy.ai_claim_profile_version_id == claim.profile_version_id
-            and vacancy.confirmed_summary_version_id == claim.summary_version_id
-            and vacancy.profile_version_id == claim.profile_version_id
-            and vacancy.state == claim.source_state
+            Vacancy.id == claim.vacancy_id,
+            Vacancy.user_id == user_id,
+            Vacancy.ai_claim_id == claim.claim_id,
+            Vacancy.ai_claim_kind == claim.kind,
+            Vacancy.ai_claim_source_state == claim.source_state.value,
+            Vacancy.ai_claim_summary_version_id == claim.summary_version_id,
+            Vacancy.ai_claim_profile_version_id.is_not_distinct_from(
+                claim.profile_version_id
+            ),
+            Vacancy.confirmed_summary_version_id == claim.summary_version_id,
+            Vacancy.profile_version_id.is_not_distinct_from(
+                claim.profile_version_id
+            ),
+            Vacancy.state == claim.source_state,
+            Vacancy.ai_claim_expires_at > func.clock_timestamp(),
         )
 
     async def _complete_vacancy(
         self, user_id, claim, *, state, evaluation=None, letter=None
     ):
+        values = {
+            "ai_claim_id": None,
+            "ai_claim_kind": None,
+            "ai_claim_source_state": None,
+            "ai_claim_expires_at": None,
+            "ai_claim_summary_version_id": None,
+            "ai_claim_profile_version_id": None,
+            "state": state,
+            "failure_code": None,
+            "terminal_failure_at": None,
+        }
+        if evaluation is not None:
+            values["evaluation_encrypted"] = evaluation
+        if letter is not None:
+            values["letter_text_encrypted"] = letter
         async with self._session_factory() as session:
             async with session.begin():
-                vacancy = await session.scalar(
-                    select(Vacancy)
-                    .where(
-                        Vacancy.id == claim.vacancy_id,
-                        Vacancy.user_id == user_id,
-                    )
-                    .with_for_update()
+                result = await session.execute(
+                    update(Vacancy)
+                    .where(*self._claim_where(user_id, claim))
+                    .values(**values)
+                    .execution_options(synchronize_session=False)
                 )
-                if vacancy is None or not self._claim_matches(vacancy, claim):
+                if result.rowcount != 1:
                     raise AIJobClaimLost("vacancy AI claim is stale")
-                if evaluation is not None:
-                    vacancy.evaluation_encrypted = evaluation
-                if letter is not None:
-                    vacancy.letter_text_encrypted = letter
-                self._clear_claim(vacancy)
-                vacancy.state = state
-                vacancy.failure_code = None
-                vacancy.terminal_failure_at = None
 
     async def _fail_vacancy(self, user_id, claim, failure_code):
         async with self._session_factory() as session:
             async with session.begin():
-                vacancy = await session.scalar(
-                    select(Vacancy)
-                    .where(
-                        Vacancy.id == claim.vacancy_id,
-                        Vacancy.user_id == user_id,
+                result = await session.execute(
+                    update(Vacancy)
+                    .where(*self._claim_where(user_id, claim))
+                    .values(
+                        ai_claim_id=None,
+                        ai_claim_kind=None,
+                        ai_claim_source_state=None,
+                        ai_claim_expires_at=None,
+                        ai_claim_summary_version_id=None,
+                        ai_claim_profile_version_id=None,
+                        state=VacancyState.FAILED,
+                        failure_code=failure_code,
+                        terminal_failure_at=func.clock_timestamp(),
                     )
-                    .with_for_update()
+                    .execution_options(synchronize_session=False)
                 )
-                if vacancy is None or not self._claim_matches(vacancy, claim):
+                if result.rowcount != 1:
                     raise AIJobClaimLost("vacancy AI claim is stale")
-                self._clear_claim(vacancy)
-                vacancy.state = VacancyState.FAILED
-                vacancy.failure_code = failure_code
-                vacancy.terminal_failure_at = await session.scalar(
-                    select(func.clock_timestamp())
-                )
 
     async def propose_summary(
         self, user_id, resume_id, *, idempotency_key=None
@@ -671,40 +731,6 @@ class AIJobService:
                 "provided summary is not the immutable confirmed version"
             )
         return durable
-
-    async def _owned_vacancy(self, user_id, vacancy_id, *, lock=False):
-        vacancy_id = _internal_uuid(vacancy_id, "vacancy_id")
-        statement = select(Vacancy).where(
-            Vacancy.id == vacancy_id, Vacancy.user_id == user_id
-        )
-        if lock:
-            statement = statement.with_for_update()
-        async with self._session_factory() as session:
-            vacancy = await session.scalar(statement)
-        if vacancy is None:
-            raise CrossTenantAIJob("vacancy is unavailable for this user")
-        return vacancy
-
-    async def _mark_vacancy_failed(self, user_id, vacancy_id, failure_code):
-        async with self._session_factory() as session:
-            async with session.begin():
-                vacancy = await session.scalar(
-                    select(Vacancy)
-                    .where(
-                        Vacancy.id == vacancy_id,
-                        Vacancy.user_id == user_id,
-                    )
-                    .with_for_update()
-                )
-                if vacancy is None:
-                    raise CrossTenantAIJob("vacancy is unavailable for this user")
-                vacancy.state = VacancyState.FAILED
-                vacancy.failure_code = failure_code
-                vacancy.terminal_failure_at = await session.scalar(
-                    select(func.clock_timestamp())
-                )
-                vacancy.letter_text_encrypted = None
-                vacancy.evaluation_encrypted = None
 
     async def generate_letter(self, summary, vacancy) -> str:
         summary = await self._durable_confirmed(summary)
