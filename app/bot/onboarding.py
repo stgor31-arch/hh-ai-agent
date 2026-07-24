@@ -10,6 +10,7 @@ from aiogram.types import CallbackQuery, Message
 from app.bot.keyboards import consent_keyboard, main_menu
 from app.enums import UserState
 from app.repositories.users import ConsentUnavailable, InvitationUnavailable
+from app.services.hh_sessions import LoginTokenUnavailable
 
 
 OFFER_VERSION = "2026-07-23"
@@ -26,8 +27,9 @@ class OnboardingReply:
 class OnboardingService:
     """Map stored user state to the first incomplete onboarding step."""
 
-    def __init__(self, users_repository):
+    def __init__(self, users_repository, hh_sessions=None):
         self._users_repository = users_repository
+        self._hh_sessions = hh_sessions
 
     async def start(
         self, telegram_id: int, invitation_token: Optional[str] = None
@@ -47,7 +49,7 @@ class OnboardingService:
                 return OnboardingReply(
                     "Приглашение недействительно, истекло или уже использовано.", None
                 )
-        return self._resume_reply(user)
+        return await self._resume_reply(user)
 
     async def accept_consent(self, user_id) -> OnboardingReply:
         try:
@@ -59,9 +61,9 @@ class OnboardingService:
             )
         except ConsentUnavailable:
             return OnboardingReply("Согласие сейчас недоступно.", None)
-        return self._resume_reply(user)
+        return await self._resume_reply(user)
 
-    def _resume_reply(self, user) -> OnboardingReply:
+    async def _resume_reply(self, user) -> OnboardingReply:
         messages = {
             UserState.TERMS_PENDING: (
                 "Примите условия оферты, политику конфиденциальности и согласие "
@@ -73,9 +75,14 @@ class OnboardingService:
             UserState.PROFILE_PENDING: "Создайте и подтвердите хотя бы один профиль поиска.",
             UserState.READY: "Сервис готов. Используйте меню, чтобы посмотреть статус.",
         }
-        return OnboardingReply(
-            messages.get(user.state, "Онбординг временно недоступен."), user.state
-        )
+        text = messages.get(user.state, "Онбординг временно недоступен.")
+        if user.state == UserState.HH_PENDING and self._hh_sessions is not None:
+            try:
+                login_link = await self._hh_sessions.issue_login_link(user.id)
+                text = "%s\n\n%s" % (text, login_link)
+            except LoginTokenUnavailable:
+                text = "Защищённая ссылка HH.ru сейчас недоступна. Попробуйте позже."
+        return OnboardingReply(text, user.state)
 
 
 def register_onboarding_handlers(router: Router, service: OnboardingService) -> None:

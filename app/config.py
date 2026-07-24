@@ -5,6 +5,7 @@ import binascii
 from functools import lru_cache
 import re
 from typing import Annotated, Tuple
+from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -49,6 +50,31 @@ class Settings(BaseSettings):
     administrator_telegram_ids: Annotated[Tuple[int, ...], NoDecode] = Field(
         (), validation_alias="ADMIN_TELEGRAM_IDS"
     )
+    hh_auth_enabled: bool = Field(False, validation_alias="HH_AUTH_ENABLED")
+    hh_display_orchestrator_url: str = Field(
+        "", validation_alias="HH_DISPLAY_ORCHESTRATOR_URL"
+    )
+    hh_display_public_base_url: str = Field(
+        "", validation_alias="HH_DISPLAY_PUBLIC_BASE_URL"
+    )
+    hh_display_orchestrator_token: str = Field(
+        "", validation_alias="HH_DISPLAY_ORCHESTRATOR_TOKEN"
+    )
+    hh_auth_max_global_sessions: int = Field(
+        4, ge=1, le=32, validation_alias="HH_AUTH_MAX_GLOBAL_SESSIONS"
+    )
+    hh_auth_max_sessions_per_user: int = Field(
+        1, ge=1, le=2, validation_alias="HH_AUTH_MAX_SESSIONS_PER_USER"
+    )
+    hh_login_token_retention_seconds: int = Field(
+        86400,
+        ge=900,
+        le=604800,
+        validation_alias="HH_LOGIN_TOKEN_RETENTION_SECONDS",
+    )
+    hh_auth_cleanup_interval_seconds: int = Field(
+        60, ge=10, le=600, validation_alias="HH_AUTH_CLEANUP_INTERVAL_SECONDS"
+    )
 
     def __init__(self, **values):
         """Allow explicit field-name construction without adding env aliases."""
@@ -68,6 +94,14 @@ class Settings(BaseSettings):
             "trial_card_limit": "TRIAL_CARD_LIMIT",
             "trial_response_limit": "TRIAL_RESPONSE_LIMIT",
             "administrator_telegram_ids": "ADMIN_TELEGRAM_IDS",
+            "hh_auth_enabled": "HH_AUTH_ENABLED",
+            "hh_display_orchestrator_url": "HH_DISPLAY_ORCHESTRATOR_URL",
+            "hh_display_public_base_url": "HH_DISPLAY_PUBLIC_BASE_URL",
+            "hh_display_orchestrator_token": "HH_DISPLAY_ORCHESTRATOR_TOKEN",
+            "hh_auth_max_global_sessions": "HH_AUTH_MAX_GLOBAL_SESSIONS",
+            "hh_auth_max_sessions_per_user": "HH_AUTH_MAX_SESSIONS_PER_USER",
+            "hh_login_token_retention_seconds": "HH_LOGIN_TOKEN_RETENTION_SECONDS",
+            "hh_auth_cleanup_interval_seconds": "HH_AUTH_CLEANUP_INTERVAL_SECONDS",
         }
         for field_name, alias in aliases.items():
             if field_name in values and alias not in values:
@@ -133,6 +167,32 @@ class Settings(BaseSettings):
             raise ValueError(
                 "SESSION_ENCRYPTION_ACTIVE_VERSION must name an active configured key"
             )
+        if self.hh_auth_enabled:
+            try:
+                orchestrator = urlsplit(self.hh_display_orchestrator_url)
+                loopback = orchestrator.hostname in ("127.0.0.1", "::1", "localhost")
+                orchestrator_valid = (
+                    orchestrator.username is None
+                    and orchestrator.password is None
+                    and not orchestrator.query
+                    and not orchestrator.fragment
+                    and orchestrator.path in ("", "/")
+                    and (
+                        orchestrator.scheme == "https"
+                        or (orchestrator.scheme == "http" and loopback)
+                    )
+                )
+                from app.security import canonical_https_origin
+
+                canonical_https_origin(self.hh_display_public_base_url)
+            except (AttributeError, TypeError, ValueError):
+                orchestrator_valid = False
+            if not orchestrator_valid:
+                raise ValueError("HH display origins are not secure")
+            if len(self.hh_display_orchestrator_token) < 32:
+                raise ValueError("HH display orchestrator token is too short")
+        if self.hh_auth_max_sessions_per_user > self.hh_auth_max_global_sessions:
+            raise ValueError("HH per-user session cap cannot exceed global cap")
         return self
 
 

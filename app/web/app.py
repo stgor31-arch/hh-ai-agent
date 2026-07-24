@@ -1,17 +1,81 @@
 """FastAPI application composition and infrastructure health checks."""
 
+import asyncio
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from redis.asyncio import Redis
 from sqlalchemy import text
 
 from app.config import get_settings
-from app.db import engine
+from app.db import async_session_factory, engine
+from app.services.hh_display import HTTPDisplayOrchestrator
+from app.services.hh_sessions import HHSessions
+from app.web.auth_routes import create_auth_router
 
 
-def create_app() -> FastAPI:
+def create_app(hh_sessions=None, display_orchestrator=None) -> FastAPI:
     """Create the web application without altering legacy entrypoints."""
 
-    app = FastAPI(title="HH Approval Service")
+    settings = get_settings()
+    orchestrator = display_orchestrator
+    sessions = hh_sessions
+    if sessions is None and settings.hh_auth_enabled:
+        orchestrator = orchestrator or HTTPDisplayOrchestrator(
+            settings.hh_display_orchestrator_url,
+            settings.hh_display_orchestrator_token,
+            settings.hh_display_public_base_url,
+        )
+        sessions = HHSessions(
+            async_session_factory,
+            public_base_url=settings.public_base_url,
+            display_orchestrator=orchestrator,
+            max_global_sessions=settings.hh_auth_max_global_sessions,
+            max_sessions_per_user=settings.hh_auth_max_sessions_per_user,
+            token_retention_seconds=settings.hh_login_token_retention_seconds,
+        )
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        cleanup_task = None
+        if sessions is not None and hasattr(sessions, "cleanup_expired"):
+            async def cleanup_loop():
+                while True:
+                    await asyncio.sleep(settings.hh_auth_cleanup_interval_seconds)
+                    try:
+                        await sessions.cleanup_expired()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        # Health/metrics capture is configured by the deployment.
+                        continue
+
+            cleanup_task = asyncio.create_task(cleanup_loop())
+        try:
+            yield
+        finally:
+            if cleanup_task is not None:
+                cleanup_task.cancel()
+                try:
+                    await cleanup_task
+                except asyncio.CancelledError:
+                    pass
+            if sessions is not None and hasattr(sessions, "shutdown"):
+                await sessions.shutdown()
+
+    app = FastAPI(title="HH Approval Service", lifespan=lifespan)
+    if sessions is not None:
+        app.include_router(
+            create_auth_router(
+                sessions,
+                public_base_url=settings.public_base_url,
+                display_public_base_url=(
+                    settings.hh_display_public_base_url
+                    if settings.hh_auth_enabled
+                    else None
+                ),
+            )
+        )
 
     @app.get("/health")
     async def health() -> dict:

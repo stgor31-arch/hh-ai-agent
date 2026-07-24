@@ -10,27 +10,39 @@ from typing import Any, Dict, Protocol
 from urllib.parse import urlsplit
 from urllib.parse import quote
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, or_, select, update
 
-from app.enums import HHAccountState, UserState
+from app.enums import HHAccountState, HHAuthorizationStatus, UserState
 from app.models import (
     AuditEvent,
     HHAccount,
+    HHAuthorizationSession,
     HHLoginToken,
     SearchProfile,
     User,
 )
-from app.security import decrypt_bytes, encrypt_bytes, hash_token
+from app.security import canonical_https_origin, decrypt_bytes, encrypt_bytes, hash_token
+from app.services.hh_display import (
+    DisplayOrchestrator,
+    DisplaySessionHandle,
+    DisplaySessionRequest,
+    DisplaySnapshot,
+)
 
 
 LOGIN_TOKEN_TTL = timedelta(minutes=15)
 MAX_STORAGE_STATE_BYTES = 1024 * 1024
 HH_HOME_URL = "https://hh.ru/"
+HH_STORAGE_PURPOSE = "hh-storage-state-v1"
+_GLOBAL_AUTH_LOCK = 0x484841555448
 
-AUTHENTICATED_SELECTORS = (
+AUTHENTICATED_ACCOUNT_SELECTORS = (
     '[data-qa="mainmenu_applicantProfile"]',
     '[data-qa="applicant-profile"]',
+)
+AUTHENTICATED_RESUME_SELECTORS = (
     'a[data-qa="resumes-link"]',
+    '[data-qa="mainmenu_myResumes"]',
 )
 CAPTCHA_SELECTORS = (
     '[data-qa*="captcha"]',
@@ -107,7 +119,7 @@ def _internal_user_id(user_id) -> uuid.UUID:
         raise ValueError("user_id must be a valid internal UUID") from exc
 
 
-def _serialize_storage_state(state_json: Any) -> bytes:
+def _serialize_storage_state(state_json: Any, *, require_resumable=False) -> bytes:
     if isinstance(state_json, str):
         if len(state_json.encode("utf-8")) > MAX_STORAGE_STATE_BYTES:
             raise HHSessionStateInvalid("storage state exceeds the size limit")
@@ -150,6 +162,8 @@ def _serialize_storage_state(state_json: Any) -> bytes:
             raise HHSessionStateInvalid("storage state cookie domain is not HH.ru")
         if cookie["sameSite"] not in ("Strict", "Lax", "None"):
             raise HHSessionStateInvalid("storage state cookie sameSite is invalid")
+        if require_resumable and not cookie["value"]:
+            raise HHSessionStateInvalid("storage state cookie is empty")
     for origin in origins:
         if set(origin) != {"origin", "localStorage"}:
             raise HHSessionStateInvalid("storage state origin is malformed")
@@ -173,6 +187,8 @@ def _serialize_storage_state(state_json: Any) -> bytes:
         ):
             raise HHSessionStateInvalid("storage state origin is malformed")
     normalized = {"cookies": cookies, "origins": origins}
+    if require_resumable and not cookies:
+        raise HHSessionStateInvalid("storage state has no HH session cookie")
     try:
         encoded = json.dumps(
             normalized,
@@ -202,6 +218,30 @@ async def _has_any_visible(page, selectors) -> bool:
     return False
 
 
+def _is_canonical_hh_url(value: str) -> bool:
+    try:
+        parts = urlsplit(value)
+        return (
+            canonical_https_origin(
+                "%s://%s" % (parts.scheme, parts.netloc),
+                approved_ports=(443,),
+            )
+            == "https://hh.ru"
+            and parts.username is None
+            and parts.password is None
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+async def _has_authenticated_applicant_evidence(page) -> bool:
+    return (
+        _is_canonical_hh_url(getattr(page, "url", ""))
+        and await _has_any_visible(page, AUTHENTICATED_ACCOUNT_SELECTORS)
+        and await _has_any_visible(page, AUTHENTICATED_RESUME_SELECTORS)
+    )
+
+
 class HHSessions:
     """Keep login tokens, browser state, and recovery transitions tenant-bound."""
 
@@ -211,22 +251,15 @@ class HHSessions:
         *,
         public_base_url: str,
         browser: BrowserProtocol = None,
+        display_orchestrator: DisplayOrchestrator = None,
         interactive_session_ttl_seconds: float = 15 * 60,
+        max_global_sessions: int = 4,
+        max_sessions_per_user: int = 1,
+        token_retention_seconds: int = 86400,
     ):
         try:
-            public_parts = urlsplit(public_base_url)
-            valid_public_origin = (
-                public_parts.scheme == "https"
-                and public_parts.hostname is not None
-                and public_parts.username is None
-                and public_parts.password is None
-                and public_parts.path in ("", "/")
-                and not public_parts.query
-                and not public_parts.fragment
-            )
+            canonical_public_base_url = canonical_https_origin(public_base_url)
         except (AttributeError, TypeError, ValueError):
-            valid_public_origin = False
-        if not valid_public_origin:
             raise ValueError("public_base_url must be an absolute HTTPS origin")
         if not isinstance(interactive_session_ttl_seconds, (int, float)) or not (
             0 < interactive_session_ttl_seconds <= 15 * 60
@@ -234,10 +267,28 @@ class HHSessions:
             raise ValueError(
                 "interactive_session_ttl_seconds must be within 15 minutes"
             )
+        if not isinstance(max_global_sessions, int) or not (
+            1 <= max_global_sessions <= 32
+        ):
+            raise ValueError("max_global_sessions must be between 1 and 32")
+        if not isinstance(max_sessions_per_user, int) or not (
+            1 <= max_sessions_per_user <= 2
+        ):
+            raise ValueError("max_sessions_per_user must be between 1 and 2")
+        if max_sessions_per_user > max_global_sessions:
+            raise ValueError("per-user session cap cannot exceed global cap")
+        if not isinstance(token_retention_seconds, int) or not (
+            900 <= token_retention_seconds <= 7 * 24 * 60 * 60
+        ):
+            raise ValueError("token_retention_seconds is outside the safe range")
         self._session_factory = session_factory
-        self._public_base_url = public_base_url.rstrip("/")
+        self._public_base_url = canonical_public_base_url
         self._browser = browser
+        self._display_orchestrator = display_orchestrator
         self._interactive_session_ttl_seconds = interactive_session_ttl_seconds
+        self._max_global_sessions = max_global_sessions
+        self._max_sessions_per_user = max_sessions_per_user
+        self._token_retention_seconds = token_retention_seconds
         self._interactive_logins = {}
         self._interactive_lock = asyncio.Lock()
 
@@ -324,8 +375,11 @@ class HHSessions:
         """Encrypt validated Playwright state after the caller verified login."""
 
         user_id = _internal_user_id(user_id)
-        serialized = _serialize_storage_state(state_json)
-        encrypted = encrypt_bytes(user_id, serialized)
+        serialized = _serialize_storage_state(state_json, require_resumable=True)
+        encrypted = encrypt_bytes(
+            user_id, serialized, purpose=HH_STORAGE_PURPOSE
+        )
+        ciphertext_hash = hash_token(encrypted)
         async with self._session_factory() as session:
             async with session.begin():
                 user = await session.scalar(
@@ -340,14 +394,21 @@ class HHSessions:
                 )
                 now = await session.scalar(select(func.clock_timestamp()))
                 if account is None:
-                    account = HHAccount(user_id=user_id)
+                    account = HHAccount(
+                        user_id=user_id,
+                        auth_generation=0,
+                        session_generation=0,
+                    )
                     session.add(account)
+                account.auth_generation += 1
                 account.encrypted_session = encrypted
                 account.state = HHAccountState.CONNECTED
                 account.session_expires_at = now + timedelta(days=30)
                 account.last_connected_at = now
                 account.last_error_code = None
                 account.captcha_detected_at = None
+                account.session_generation = account.auth_generation
+                account.session_ciphertext_hash = ciphertext_hash
                 if user.state == UserState.HH_PENDING:
                     user.state = UserState.RESUME_PENDING
                 await session.flush()
@@ -366,16 +427,29 @@ class HHSessions:
 
         user_id = _internal_user_id(user_id)
         async with self._session_factory() as session:
-            envelope = await session.scalar(
-                select(HHAccount.encrypted_session).where(
-                    HHAccount.user_id == user_id
-                )
+            account = await session.scalar(
+                select(HHAccount).where(HHAccount.user_id == user_id)
             )
-        if not envelope:
+            now = await session.scalar(select(func.clock_timestamp()))
+        if (
+            account is None
+            or account.state != HHAccountState.CONNECTED
+            or not account.encrypted_session
+            or not account.session_expires_at
+            or account.session_expires_at <= now
+            or account.session_generation <= 0
+            or account.session_ciphertext_hash != hash_token(account.encrypted_session)
+        ):
             raise HHSessionStateInvalid("HH session is unavailable")
         try:
-            plaintext = decrypt_bytes(user_id, envelope)
-            encoded = _serialize_storage_state(plaintext.decode("utf-8"))
+            plaintext = decrypt_bytes(
+                user_id,
+                account.encrypted_session,
+                purpose=HH_STORAGE_PURPOSE,
+            )
+            encoded = _serialize_storage_state(
+                plaintext.decode("utf-8"), require_resumable=True
+            )
             return json.loads(encoded.decode("utf-8"))
         except HHSessionStateInvalid:
             raise
@@ -394,9 +468,9 @@ class HHSessions:
                 captcha=True,
             )
             raise HHCaptchaRequired("HH requires user-completed CAPTCHA")
-        if not await _has_any_visible(page, AUTHENTICATED_SELECTORS):
+        if not await _has_authenticated_applicant_evidence(page):
             raise HHAuthenticationIncomplete(
-                "HH authenticated applicant marker is absent"
+                "HH authenticated applicant evidence is incomplete"
             )
         await self.save_verified_storage_state(user_id, state_json)
 
@@ -414,10 +488,12 @@ class HHSessions:
         finally:
             await context.close()
 
-    async def begin_web_login(self, user_id, session_id: str) -> None:
+    async def begin_web_login(self, user_id, session_id: str):
         """Open one owner-bound context without accepting credential payloads."""
 
         user_id = _internal_user_id(user_id)
+        if self._display_orchestrator is not None:
+            return await self._begin_orchestrated_login(user_id, session_id)
         if (
             self._browser is None
             or not isinstance(session_id, str)
@@ -455,11 +531,25 @@ class HHSessions:
         except Exception:
             await context.close()
             raise
+        return None
 
-    async def complete_web_login(self, user_id, session_id: str) -> None:
+    async def complete_web_login(
+        self, user_id, session_id: str, authorization_session_id=None
+    ) -> None:
         """Finalize exactly the context owned by the protected web session."""
 
         user_id = _internal_user_id(user_id)
+        if self._display_orchestrator is not None:
+            if authorization_session_id is None:
+                raise HHAuthenticationIncomplete(
+                    "interactive HH login is unavailable"
+                )
+            await self._complete_orchestrated_login(
+                user_id,
+                session_id,
+                _internal_user_id(authorization_session_id),
+            )
+            return
         async with self._interactive_lock:
             login = self._interactive_logins.get(session_id)
             if login is None or login.user_id != user_id:
@@ -474,10 +564,342 @@ class HHSessions:
         finally:
             await login.context.close()
 
+    async def _begin_orchestrated_login(self, user_id, nonce):
+        if not isinstance(nonce, str) or not (20 <= len(nonce) <= 128):
+            raise HHBrowserUnavailable("interactive HH browser is unavailable")
+        authorization_id = uuid.uuid4()
+        async with self._session_factory() as session:
+            async with session.begin():
+                await session.execute(select(func.pg_advisory_xact_lock(_GLOBAL_AUTH_LOCK)))
+                user = await session.scalar(
+                    select(User).where(User.id == user_id).with_for_update()
+                )
+                if user is None or user.state not in HH_AUTH_ALLOWED_USER_STATES:
+                    raise HHBrowserUnavailable("interactive HH browser is unavailable")
+                now = await session.scalar(select(func.clock_timestamp()))
+                active_filter = (
+                    HHAuthorizationSession.status.in_(
+                        (
+                            HHAuthorizationStatus.PENDING,
+                            HHAuthorizationStatus.ACTIVE,
+                        )
+                    ),
+                    HHAuthorizationSession.expires_at > now,
+                )
+                global_count = await session.scalar(
+                    select(func.count(HHAuthorizationSession.id)).where(*active_filter)
+                )
+                owner_count = await session.scalar(
+                    select(func.count(HHAuthorizationSession.id)).where(
+                        HHAuthorizationSession.user_id == user_id,
+                        *active_filter,
+                    )
+                )
+                if (
+                    global_count >= self._max_global_sessions
+                    or owner_count >= self._max_sessions_per_user
+                ):
+                    raise HHBrowserUnavailable("interactive HH browser capacity unavailable")
+                account = await session.scalar(
+                    select(HHAccount)
+                    .where(HHAccount.user_id == user_id)
+                    .with_for_update()
+                )
+                if account is None:
+                    account = HHAccount(user_id=user_id)
+                    session.add(account)
+                    await session.flush()
+                account.auth_generation += 1
+                generation = account.auth_generation
+                expires_at = now + LOGIN_TOKEN_TTL
+                authorization = HHAuthorizationSession(
+                    id=authorization_id,
+                    user_id=user_id,
+                    generation=generation,
+                    nonce_hash=hash_token(nonce),
+                    status=HHAuthorizationStatus.PENDING,
+                    expires_at=expires_at,
+                )
+                session.add(authorization)
+                session.add(
+                    AuditEvent(
+                        user_id=user_id,
+                        actor_user_id=user_id,
+                        event_type="hh_display_reserved",
+                        entity_type="hh_authorization_session",
+                        entity_id=authorization_id,
+                        details={"generation": generation},
+                    )
+                )
+
+        try:
+            handle = await self._display_orchestrator.create(
+                DisplaySessionRequest(
+                    authorization_session_id=authorization_id,
+                    user_id=user_id,
+                    generation=generation,
+                    expires_at=expires_at,
+                )
+            )
+        except Exception as exc:
+            await self._fail_authorization_start(
+                authorization_id, user_id, generation
+            )
+            raise HHBrowserUnavailable("interactive HH browser is unavailable") from exc
+
+        accepted = False
+        async with self._session_factory() as session:
+            async with session.begin():
+                authorization = await session.scalar(
+                    select(HHAuthorizationSession)
+                    .where(HHAuthorizationSession.id == authorization_id)
+                    .with_for_update()
+                )
+                account = await session.scalar(
+                    select(HHAccount)
+                    .where(HHAccount.user_id == user_id)
+                    .with_for_update()
+                )
+                now = await session.scalar(select(func.clock_timestamp()))
+                if (
+                    authorization is not None
+                    and authorization.status == HHAuthorizationStatus.PENDING
+                    and authorization.generation == generation
+                    and authorization.expires_at > now
+                    and account is not None
+                    and account.auth_generation == generation
+                ):
+                    authorization.runtime_id = handle.runtime_id
+                    authorization.status = HHAuthorizationStatus.ACTIVE
+                    accepted = True
+        if not accepted:
+            await self._display_orchestrator.destroy(handle.runtime_id)
+            raise HHBrowserUnavailable("interactive HH browser is unavailable")
+        return DisplaySessionHandle(
+            runtime_id=handle.runtime_id,
+            display_url=handle.display_url,
+            authorization_session_id=authorization_id,
+        )
+
+    async def _fail_authorization_start(self, authorization_id, user_id, generation):
+        async with self._session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(HHAuthorizationSession)
+                    .where(
+                        HHAuthorizationSession.id == authorization_id,
+                        HHAuthorizationSession.user_id == user_id,
+                        HHAuthorizationSession.generation == generation,
+                        HHAuthorizationSession.status == HHAuthorizationStatus.PENDING,
+                    )
+                    .values(status=HHAuthorizationStatus.FAILED)
+                )
+
+    async def _complete_orchestrated_login(
+        self, user_id, nonce, authorization_id
+    ):
+        runtime_id = None
+        generation = None
+        async with self._session_factory() as session:
+            async with session.begin():
+                authorization = await session.scalar(
+                    select(HHAuthorizationSession)
+                    .where(
+                        HHAuthorizationSession.id == authorization_id,
+                        HHAuthorizationSession.user_id == user_id,
+                    )
+                    .with_for_update()
+                )
+                account = await session.scalar(
+                    select(HHAccount)
+                    .where(HHAccount.user_id == user_id)
+                    .with_for_update()
+                )
+                now = await session.scalar(select(func.clock_timestamp()))
+                if (
+                    authorization is None
+                    or authorization.status != HHAuthorizationStatus.ACTIVE
+                    or authorization.nonce_hash != hash_token(nonce)
+                    or authorization.expires_at <= now
+                    or account is None
+                    or account.auth_generation != authorization.generation
+                    or not authorization.runtime_id
+                ):
+                    raise HHAuthenticationIncomplete(
+                        "interactive HH login is unavailable"
+                    )
+                runtime_id = authorization.runtime_id
+                generation = authorization.generation
+        try:
+            snapshot = await self._display_orchestrator.snapshot(runtime_id)
+            serialized = self._verified_snapshot(snapshot)
+            encrypted = encrypt_bytes(
+                user_id, serialized, purpose=HH_STORAGE_PURPOSE
+            )
+            ciphertext_hash = hash_token(encrypted)
+            saved = False
+            async with self._session_factory() as session:
+                async with session.begin():
+                    authorization = await session.scalar(
+                        select(HHAuthorizationSession)
+                        .where(HHAuthorizationSession.id == authorization_id)
+                        .with_for_update()
+                    )
+                    account = await session.scalar(
+                        select(HHAccount)
+                        .where(HHAccount.user_id == user_id)
+                        .with_for_update()
+                    )
+                    user = await session.scalar(
+                        select(User).where(User.id == user_id).with_for_update()
+                    )
+                    now = await session.scalar(select(func.clock_timestamp()))
+                    if (
+                        authorization is not None
+                        and authorization.status == HHAuthorizationStatus.ACTIVE
+                        and authorization.generation == generation
+                        and authorization.nonce_hash == hash_token(nonce)
+                        and authorization.expires_at > now
+                        and account is not None
+                        and account.auth_generation == generation
+                        and user is not None
+                        and user.state in HH_AUTH_ALLOWED_USER_STATES
+                    ):
+                        account.encrypted_session = encrypted
+                        account.session_generation = generation
+                        account.session_ciphertext_hash = ciphertext_hash
+                        account.state = HHAccountState.CONNECTED
+                        account.session_expires_at = now + timedelta(days=30)
+                        account.last_connected_at = now
+                        account.last_error_code = None
+                        account.captcha_detected_at = None
+                        authorization.status = HHAuthorizationStatus.COMPLETED
+                        authorization.completed_at = now
+                        if user.state == UserState.HH_PENDING:
+                            user.state = UserState.RESUME_PENDING
+                        session.add(
+                            AuditEvent(
+                                user_id=user_id,
+                                actor_user_id=user_id,
+                                event_type="hh_session_connected",
+                                entity_type="hh_authorization_session",
+                                entity_id=authorization_id,
+                                details={"generation": generation},
+                            )
+                        )
+                        saved = True
+            if not saved:
+                raise HHAuthenticationIncomplete(
+                    "interactive HH login was revoked"
+                )
+        except HHCaptchaRequired:
+            await self._terminate_authorization(
+                authorization_id,
+                user_id,
+                generation,
+                HHAuthorizationStatus.FAILED,
+                account_state=HHAccountState.CAPTCHA,
+                error_code="captcha",
+            )
+            raise
+        except HHAuthenticationIncomplete:
+            await self._terminate_authorization(
+                authorization_id,
+                user_id,
+                generation,
+                HHAuthorizationStatus.FAILED,
+            )
+            raise
+        finally:
+            if runtime_id:
+                await self._display_orchestrator.destroy(runtime_id)
+
+    async def _terminate_authorization(
+        self,
+        authorization_id,
+        user_id,
+        generation,
+        status,
+        *,
+        account_state=None,
+        error_code=None,
+    ):
+        async with self._session_factory() as session:
+            async with session.begin():
+                authorization = await session.scalar(
+                    select(HHAuthorizationSession)
+                    .where(
+                        HHAuthorizationSession.id == authorization_id,
+                        HHAuthorizationSession.user_id == user_id,
+                        HHAuthorizationSession.generation == generation,
+                    )
+                    .with_for_update()
+                )
+                account = await session.scalar(
+                    select(HHAccount)
+                    .where(HHAccount.user_id == user_id)
+                    .with_for_update()
+                )
+                if (
+                    authorization is None
+                    or authorization.status
+                    not in (
+                        HHAuthorizationStatus.PENDING,
+                        HHAuthorizationStatus.ACTIVE,
+                    )
+                ):
+                    return False
+                authorization.status = status
+                if (
+                    account_state is not None
+                    and account is not None
+                    and account.auth_generation == generation
+                ):
+                    now = await session.scalar(select(func.clock_timestamp()))
+                    account.state = account_state
+                    account.last_error_code = error_code
+                    account.captcha_detected_at = (
+                        now if account_state == HHAccountState.CAPTCHA else None
+                    )
+                    await session.execute(
+                        update(SearchProfile)
+                        .where(SearchProfile.user_id == user_id)
+                        .values(is_active=False, next_run_at=None)
+                    )
+                return True
+
+    def _verified_snapshot(self, snapshot: DisplaySnapshot) -> bytes:
+        parts = urlsplit(snapshot.current_url)
+        if "captcha" in snapshot.visible_markers:
+            raise HHCaptchaRequired("HH requires user-completed CAPTCHA")
+        if (
+            not _is_canonical_hh_url(snapshot.current_url)
+            or not {
+                "applicant-account",
+                "applicant-resumes",
+            }.issubset(snapshot.visible_markers)
+        ):
+            raise HHAuthenticationIncomplete(
+                "HH authenticated applicant evidence is incomplete"
+            )
+        return _serialize_storage_state(
+            snapshot.storage_state, require_resumable=True
+        )
+
     async def validate_saved_session(self, user_id, browser) -> bool:
         """Validate saved state in a fresh context and isolate all failure effects."""
 
         user_id = _internal_user_id(user_id)
+        async with self._session_factory() as session:
+            snapshot = await session.execute(
+                select(
+                    HHAccount.session_generation,
+                    HHAccount.session_ciphertext_hash,
+                ).where(HHAccount.user_id == user_id)
+            )
+            snapshot = snapshot.one_or_none()
+        expected_generation = snapshot[0] if snapshot else None
+        expected_ciphertext_hash = snapshot[1] if snapshot else None
         try:
             state = await self.load_storage_state(user_id)
         except HHSessionStateInvalid:
@@ -485,6 +907,8 @@ class HHSessions:
                 user_id,
                 HHAccountState.REAUTH_REQUIRED,
                 error_code="reauth_required",
+                expected_generation=expected_generation,
+                expected_ciphertext_hash=expected_ciphertext_hash,
             )
             return False
         context = await browser.new_context(storage_state=state)
@@ -497,16 +921,30 @@ class HHSessions:
                     HHAccountState.CAPTCHA,
                     error_code="captcha",
                     captcha=True,
+                    expected_generation=expected_generation,
+                    expected_ciphertext_hash=expected_ciphertext_hash,
                 )
                 return False
-            if not await _has_any_visible(page, AUTHENTICATED_SELECTORS):
+            if not await _has_authenticated_applicant_evidence(page):
                 await self._pause_for_state(
                     user_id,
                     HHAccountState.REAUTH_REQUIRED,
                     error_code="reauth_required",
+                    expected_generation=expected_generation,
+                    expected_ciphertext_hash=expected_ciphertext_hash,
                 )
                 return False
-            return True
+            async with self._session_factory() as session:
+                current = await session.scalar(
+                    select(HHAccount.id).where(
+                        HHAccount.user_id == user_id,
+                        HHAccount.state == HHAccountState.CONNECTED,
+                        HHAccount.session_generation == expected_generation,
+                        HHAccount.session_ciphertext_hash
+                        == expected_ciphertext_hash,
+                    )
+                )
+            return current is not None
         finally:
             await context.close()
 
@@ -515,6 +953,7 @@ class HHSessions:
 
         user_id = _internal_user_id(user_id)
         await self._close_interactive_logins(user_id)
+        runtime_ids = []
         async with self._session_factory() as session:
             async with session.begin():
                 user = await session.scalar(
@@ -528,10 +967,17 @@ class HHSessions:
                 if user is None:
                     raise HHAuthenticationIncomplete("user is unavailable")
                 if account is None:
-                    account = HHAccount(user_id=user_id)
+                    account = HHAccount(
+                        user_id=user_id,
+                        auth_generation=0,
+                        session_generation=0,
+                    )
                     session.add(account)
+                account.auth_generation += 1
                 account.encrypted_session = None
                 account.session_expires_at = None
+                account.session_generation = 0
+                account.session_ciphertext_hash = None
                 account.state = HHAccountState.DELETED
                 account.last_error_code = "disconnected"
                 account.captcha_detected_at = None
@@ -542,6 +988,27 @@ class HHSessions:
                     .where(SearchProfile.user_id == user_id)
                     .values(is_active=False, next_run_at=None)
                 )
+                active_authorizations = list(
+                    await session.scalars(
+                        select(HHAuthorizationSession)
+                        .where(
+                            HHAuthorizationSession.user_id == user_id,
+                            HHAuthorizationSession.status.in_(
+                                (
+                                    HHAuthorizationStatus.PENDING,
+                                    HHAuthorizationStatus.ACTIVE,
+                                )
+                            ),
+                        )
+                        .with_for_update()
+                    )
+                )
+                now = await session.scalar(select(func.clock_timestamp()))
+                for authorization in active_authorizations:
+                    authorization.status = HHAuthorizationStatus.REVOKED
+                    authorization.revoked_at = now
+                    if authorization.runtime_id:
+                        runtime_ids.append(authorization.runtime_id)
                 await session.flush()
                 session.add(
                     AuditEvent(
@@ -552,6 +1019,156 @@ class HHSessions:
                         entity_id=account.id,
                     )
                 )
+        if self._display_orchestrator is not None:
+            for runtime_id in runtime_ids:
+                await self._display_orchestrator.destroy(runtime_id)
+
+    async def suspend(self, user_id) -> None:
+        """Suspend an owner and revoke every login generation atomically."""
+
+        user_id = _internal_user_id(user_id)
+        runtime_ids = []
+        async with self._session_factory() as session:
+            async with session.begin():
+                user = await session.scalar(
+                    select(User).where(User.id == user_id).with_for_update()
+                )
+                if user is None:
+                    raise HHAuthenticationIncomplete("user is unavailable")
+                user.state = UserState.SUSPENDED
+                user.suspended_at = await session.scalar(select(func.clock_timestamp()))
+                account = await session.scalar(
+                    select(HHAccount)
+                    .where(HHAccount.user_id == user_id)
+                    .with_for_update()
+                )
+                if account is not None:
+                    account.auth_generation += 1
+                    account.encrypted_session = None
+                    account.session_expires_at = None
+                    account.session_generation = 0
+                    account.session_ciphertext_hash = None
+                authorizations = list(
+                    await session.scalars(
+                        select(HHAuthorizationSession)
+                        .where(
+                            HHAuthorizationSession.user_id == user_id,
+                            HHAuthorizationSession.status.in_(
+                                (
+                                    HHAuthorizationStatus.PENDING,
+                                    HHAuthorizationStatus.ACTIVE,
+                                )
+                            ),
+                        )
+                        .with_for_update()
+                    )
+                )
+                now = await session.scalar(select(func.clock_timestamp()))
+                for authorization in authorizations:
+                    authorization.status = HHAuthorizationStatus.REVOKED
+                    authorization.revoked_at = now
+                    if authorization.runtime_id:
+                        runtime_ids.append(authorization.runtime_id)
+                await session.execute(
+                    update(SearchProfile)
+                    .where(SearchProfile.user_id == user_id)
+                    .values(is_active=False, next_run_at=None)
+                )
+        await self._close_interactive_logins(user_id)
+        if self._display_orchestrator is not None:
+            for runtime_id in runtime_ids:
+                await self._display_orchestrator.destroy(runtime_id)
+
+    async def cleanup_expired(self, *, limit=100) -> int:
+        """Bound token retention and destroy expired display runtimes."""
+
+        if not isinstance(limit, int) or not (1 <= limit <= 1000):
+            raise ValueError("cleanup limit must be between 1 and 1000")
+        runtime_ids = []
+        cleaned = 0
+        async with self._session_factory() as session:
+            async with session.begin():
+                now = await session.scalar(select(func.clock_timestamp()))
+                expired = list(
+                    await session.scalars(
+                        select(HHAuthorizationSession)
+                        .where(
+                            HHAuthorizationSession.status.in_(
+                                (
+                                    HHAuthorizationStatus.PENDING,
+                                    HHAuthorizationStatus.ACTIVE,
+                                )
+                            ),
+                            HHAuthorizationSession.expires_at <= now,
+                        )
+                        .order_by(HHAuthorizationSession.expires_at)
+                        .limit(limit)
+                        .with_for_update(skip_locked=True)
+                    )
+                )
+                for authorization in expired:
+                    authorization.status = HHAuthorizationStatus.EXPIRED
+                    authorization.revoked_at = now
+                    if authorization.runtime_id:
+                        runtime_ids.append(authorization.runtime_id)
+                cleaned += len(expired)
+                remaining = limit - cleaned
+                if remaining:
+                    cutoff = now - timedelta(seconds=self._token_retention_seconds)
+                    token_ids = list(
+                        await session.scalars(
+                            select(HHLoginToken.id)
+                            .where(
+                                or_(
+                                    HHLoginToken.expires_at < cutoff,
+                                    HHLoginToken.consumed_at < cutoff,
+                                )
+                            )
+                            .order_by(HHLoginToken.expires_at)
+                            .limit(remaining)
+                            .with_for_update(skip_locked=True)
+                        )
+                    )
+                    if token_ids:
+                        await session.execute(
+                            delete(HHLoginToken).where(HHLoginToken.id.in_(token_ids))
+                        )
+                    cleaned += len(token_ids)
+        if self._display_orchestrator is not None:
+            for runtime_id in runtime_ids:
+                await self._display_orchestrator.destroy(runtime_id)
+        return cleaned
+
+    async def shutdown(self) -> None:
+        """Revoke and destroy every runtime owned by this service deployment."""
+
+        runtime_ids = []
+        async with self._session_factory() as session:
+            async with session.begin():
+                now = await session.scalar(select(func.clock_timestamp()))
+                active = list(
+                    await session.scalars(
+                        select(HHAuthorizationSession)
+                        .where(
+                            HHAuthorizationSession.status.in_(
+                                (
+                                    HHAuthorizationStatus.PENDING,
+                                    HHAuthorizationStatus.ACTIVE,
+                                )
+                            )
+                        )
+                        .with_for_update()
+                    )
+                )
+                for authorization in active:
+                    authorization.status = HHAuthorizationStatus.REVOKED
+                    authorization.revoked_at = now
+                    if authorization.runtime_id:
+                        runtime_ids.append(authorization.runtime_id)
+        if self._display_orchestrator is not None:
+            for runtime_id in runtime_ids:
+                await self._display_orchestrator.destroy(runtime_id)
+            await self._display_orchestrator.aclose()
 
     async def _close_interactive_logins(self, user_id) -> None:
         async with self._interactive_lock:
@@ -590,7 +1207,9 @@ class HHSessions:
         *,
         error_code: str,
         captcha: bool = False,
-    ) -> None:
+        expected_generation=None,
+        expected_ciphertext_hash=None,
+    ) -> bool:
         async with self._session_factory() as session:
             async with session.begin():
                 user = await session.scalar(
@@ -605,8 +1224,19 @@ class HHSessions:
                 )
                 now = await session.scalar(select(func.clock_timestamp()))
                 if account is None:
+                    if expected_generation is not None:
+                        return False
                     account = HHAccount(user_id=user_id)
                     session.add(account)
+                elif (
+                    expected_generation is not None
+                    and (
+                        account.session_generation != expected_generation
+                        or account.session_ciphertext_hash
+                        != expected_ciphertext_hash
+                    )
+                ):
+                    return False
                 account.state = state
                 account.last_error_code = error_code
                 account.captcha_detected_at = now if captcha else None
@@ -625,3 +1255,4 @@ class HHSessions:
                         entity_id=account.id,
                     )
                 )
+                return True

@@ -20,13 +20,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import app.security as security
 from app.models import (
     Base,
+    HHAccount,
     Notification,
     Payment,
     HHLoginToken,
+    HHAuthorizationSession,
     Resume,
     SearchProfile,
     SearchProfileVersion,
-    SubmissionAttempt,
     Subscription,
     User,
     Vacancy,
@@ -49,6 +50,7 @@ EXPECTED_TABLES = {
     "audit_events",
     "notifications",
     "hh_login_tokens",
+    "hh_authorization_sessions",
 }
 
 
@@ -196,6 +198,24 @@ def test_orm_sensitive_columns_are_encrypted_envelope_contracts():
         "consumed_at",
         "created_at",
     }
+    assert {
+        "id",
+        "user_id",
+        "generation",
+        "nonce_hash",
+        "runtime_id",
+        "status",
+        "expires_at",
+        "completed_at",
+        "revoked_at",
+        "created_at",
+        "updated_at",
+    } == set(HHAuthorizationSession.__table__.columns.keys())
+    assert {
+        "auth_generation",
+        "session_generation",
+        "session_ciphertext_hash",
+    } <= set(HHAccount.__table__.columns.keys())
 
 
 def test_orm_notification_target_is_derived_from_user():
@@ -251,7 +271,15 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
         inspector = inspect(connection)
         columns = {
             table: {column["name"] for column in inspector.get_columns(table, schema)}
-            for table in ("resumes", "vacancies", "submission_attempts", "payments", "notifications")
+            for table in (
+                "resumes",
+                "vacancies",
+                "submission_attempts",
+                "payments",
+                "notifications",
+                "hh_accounts",
+                "hh_authorization_sessions",
+            )
         }
         indexes = {
             index["name"]
@@ -291,6 +319,18 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
     assert {"payload", "telegram_chat_id"}.isdisjoint(columns["notifications"])
     assert "ix_notifications_delivery_queue" in indexes
     assert "ck_payments_invoice_payload_sha256" in checks
+    assert {
+        "auth_generation",
+        "session_generation",
+        "session_ciphertext_hash",
+    } <= columns["hh_accounts"]
+    assert {
+        "generation",
+        "nonce_hash",
+        "runtime_id",
+        "status",
+        "expires_at",
+    } <= columns["hh_authorization_sessions"]
     assert foreign_keys["fk_notifications_vacancy_user"]["constrained_columns"] == [
         "vacancy_id",
         "user_id",

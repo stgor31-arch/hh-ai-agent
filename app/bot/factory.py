@@ -10,6 +10,7 @@ from app.db import async_session_factory
 from app.repositories.profiles import ProfileRepository
 from app.repositories.users import UsersRepository
 from app.services.profile_editor import HHAreaResolver, ProfileEditor
+from app.services.hh_sessions import HHSessions
 from app.services.status import StatusService
 from app.bot.status_handlers import StatusController, register_status_handlers
 
@@ -20,7 +21,11 @@ def create_bot() -> Bot:
     return Bot(token=get_settings().telegram_bot_token)
 
 
-def create_dispatcher(users_repository=None, status_service=None) -> Dispatcher:
+def create_dispatcher(
+    users_repository=None,
+    status_service=None,
+    hh_sessions=None,
+) -> Dispatcher:
     """Build a dispatcher for the additive multi-user flow, not legacy routes."""
 
     repository = users_repository
@@ -33,7 +38,15 @@ def create_dispatcher(users_repository=None, status_service=None) -> Dispatcher:
     router = Router(name="onboarding")
     router.message.outer_middleware(TenantContextMiddleware(repository))
     router.callback_query.outer_middleware(TenantContextMiddleware(repository))
-    register_onboarding_handlers(router, OnboardingService(repository))
+    authorization_sessions = hh_sessions or HHSessions(
+        async_session_factory,
+        public_base_url=getattr(
+            settings, "public_base_url", "https://example.invalid"
+        ),
+    )
+    register_onboarding_handlers(
+        router, OnboardingService(repository, authorization_sessions)
+    )
     profiles_repository = ProfileRepository(
         async_session_factory, max_active_profiles=settings.max_active_profiles
     )

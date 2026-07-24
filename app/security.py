@@ -11,6 +11,7 @@ import hashlib
 import os
 import uuid
 from typing import Dict, Tuple
+from urllib.parse import urlsplit
 
 from cryptography.exceptions import InvalidTag
 from cryptography.fernet import InvalidToken
@@ -73,15 +74,24 @@ def _load_keys() -> Tuple[str, Dict[str, bytes]]:
     return active_version, keys
 
 
-def _associated_data(user_id) -> bytes:
+def _associated_data(user_id, purpose=None) -> bytes:
     try:
         normalized = user_id if isinstance(user_id, uuid.UUID) else uuid.UUID(user_id)
     except (AttributeError, TypeError, ValueError) as exc:
         raise ValueError("user_id must be a valid internal UUID") from exc
-    return str(normalized).encode("ascii")
+    if purpose is None:
+        return str(normalized).encode("ascii")
+    if (
+        not isinstance(purpose, str)
+        or not purpose
+        or len(purpose) > 64
+        or not all(character.isalnum() or character in "-_" for character in purpose)
+    ):
+        raise ValueError("purpose must be a short stable identifier")
+    return ("hh-approval-service:%s:%s" % (purpose, normalized)).encode("ascii")
 
 
-def encrypt_bytes(user_id, plaintext: bytes) -> str:
+def encrypt_bytes(user_id, plaintext: bytes, *, purpose=None) -> str:
     """Encrypt bytes with the active key and bind the envelope to one tenant."""
 
     if not isinstance(plaintext, bytes):
@@ -89,16 +99,16 @@ def encrypt_bytes(user_id, plaintext: bytes) -> str:
     active_version, keys = _load_keys()
     nonce = os.urandom(_NONCE_BYTES)
     ciphertext = AESGCM(keys[active_version]).encrypt(
-        nonce, plaintext, _associated_data(user_id)
+        nonce, plaintext, _associated_data(user_id, purpose)
     )
     payload = base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii").rstrip("=")
     return "%s.%s" % (active_version, payload)
 
 
-def decrypt_bytes(user_id, envelope: str) -> bytes:
+def decrypt_bytes(user_id, envelope: str, *, purpose=None) -> bytes:
     """Decrypt a versioned tenant-bound envelope or raise ``InvalidToken``."""
 
-    associated_data = _associated_data(user_id)
+    associated_data = _associated_data(user_id, purpose)
     _, keys = _load_keys()
     try:
         version, encoded_payload = envelope.split(".", 1)
@@ -119,3 +129,26 @@ def hash_token(token: str) -> str:
     """Return the SHA-256 hex digest used instead of storing a raw token."""
 
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def canonical_https_origin(value: str, *, approved_ports=(443,)) -> str:
+    """Return a strict HTTPS origin with no credential or URL suffix ambiguity."""
+
+    try:
+        parts = urlsplit(value)
+        port = parts.port or 443
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError("invalid HTTPS origin") from exc
+    if (
+        parts.scheme.lower() != "https"
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+        or port not in tuple(approved_ports)
+    ):
+        raise ValueError("invalid HTTPS origin")
+    host = parts.hostname.lower().encode("idna").decode("ascii")
+    return "https://%s%s" % (host, "" if port == 443 else ":%d" % port)

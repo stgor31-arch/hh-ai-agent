@@ -113,3 +113,49 @@ def test_decrypt_surfaces_configuration_errors_separately(monkeypatch):
 def test_encryption_requires_internal_uuid_user_identifier(user_id):
     with pytest.raises(ValueError, match="user_id"):
         security.encrypt_bytes(user_id, b"cookie-state")
+
+
+def test_encryption_purposes_are_cryptographically_separated():
+    user_id = uuid.uuid4()
+    storage = security.encrypt_bytes(
+        user_id, b"state", purpose="hh-storage-state-v1"
+    )
+    cookie = security.encrypt_bytes(
+        user_id, b"state", purpose="hh-web-cookie-v1"
+    )
+
+    assert security.decrypt_bytes(
+        user_id, storage, purpose="hh-storage-state-v1"
+    ) == b"state"
+    assert security.decrypt_bytes(
+        user_id, cookie, purpose="hh-web-cookie-v1"
+    ) == b"state"
+    with pytest.raises(InvalidToken):
+        security.decrypt_bytes(user_id, storage, purpose="hh-web-cookie-v1")
+    with pytest.raises(InvalidToken):
+        security.decrypt_bytes(user_id, cookie, purpose="hh-storage-state-v1")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://example.test",
+        "https://user:pass@example.test",
+        "https://example.test/path",
+        "https://example.test?query=1",
+        "https://example.test#fragment",
+        "https://example.test:8443",
+    ],
+)
+def test_canonical_https_origin_rejects_unsafe_forms(value):
+    with pytest.raises(ValueError):
+        security.canonical_https_origin(value, approved_ports=(443,))
+
+
+def test_canonical_https_origin_normalizes_host_and_approved_port():
+    assert (
+        security.canonical_https_origin(
+            "https://EXAMPLE.test:8443", approved_ports=(443, 8443)
+        )
+        == "https://example.test:8443"
+    )

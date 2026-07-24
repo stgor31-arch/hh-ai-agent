@@ -127,3 +127,58 @@ def test_settings_rejects_legacy_telegram_bot_token_environment(monkeypatch):
 
     with pytest.raises(ValidationError):
         Settings()
+
+
+def test_hh_auth_configuration_is_fail_closed_and_bounded():
+    settings = Settings(
+        database_url="postgresql+asyncpg://u:p@db/app",
+        redis_url="redis://redis:6379/0",
+        telegram_bot_token="1:secret",
+        public_base_url="https://example.test",
+        session_encryption_keys="v1:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE",
+        session_encryption_active_version="v1",
+        hh_auth_enabled=True,
+        hh_display_orchestrator_url="http://127.0.0.1:8099",
+        hh_display_public_base_url="https://display.example.test",
+        hh_display_orchestrator_token="x" * 32,
+        hh_auth_max_global_sessions=4,
+        hh_auth_max_sessions_per_user=1,
+        hh_login_token_retention_seconds=86400,
+    )
+
+    assert settings.hh_auth_max_global_sessions == 4
+    assert settings.hh_auth_max_sessions_per_user == 1
+    assert settings.hh_login_token_retention_seconds == 86400
+
+
+def test_enabled_hh_auth_rejects_public_or_credentialed_orchestrator_and_unsafe_display():
+    common = dict(
+        database_url="postgresql+asyncpg://u:p@db/app",
+        redis_url="redis://redis:6379/0",
+        telegram_bot_token="1:secret",
+        public_base_url="https://example.test",
+        session_encryption_keys="v1:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE",
+        session_encryption_active_version="v1",
+        hh_auth_enabled=True,
+        hh_display_orchestrator_token="x" * 32,
+    )
+    with pytest.raises(ValidationError):
+        Settings(
+            **common,
+            hh_display_orchestrator_url="http://public.example.test",
+            hh_display_public_base_url="https://display.example.test",
+        )
+    with pytest.raises(ValidationError):
+        Settings(
+            **common,
+            hh_display_orchestrator_url="http://user:pass@127.0.0.1:8099",
+            hh_display_public_base_url="https://display.example.test/path",
+        )
+    with pytest.raises(ValidationError, match="per-user"):
+        Settings(
+            **common,
+            hh_display_orchestrator_url="http://127.0.0.1:8099",
+            hh_display_public_base_url="https://display.example.test",
+            hh_auth_max_global_sessions=1,
+            hh_auth_max_sessions_per_user=2,
+        )

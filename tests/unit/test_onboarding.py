@@ -20,6 +20,26 @@ from app.models import Base, User
 from app.repositories.users import UsersRepository
 
 
+@pytest.mark.asyncio
+async def test_hh_pending_resume_issues_protected_authorization_link():
+    user = SimpleNamespace(id=uuid.uuid4(), state=UserState.HH_PENDING)
+
+    class Repository:
+        async def get_by_telegram_id(self, telegram_id):
+            assert telegram_id == 7001
+            return user
+
+    class Sessions:
+        async def issue_login_link(self, user_id):
+            assert user_id == user.id
+            return "https://accounts.example.test/hh/auth#token=secret"
+
+    reply = await OnboardingService(Repository(), Sessions()).start(7001)
+
+    assert reply.state == UserState.HH_PENDING
+    assert "https://accounts.example.test/hh/auth#token=" in reply.text
+
+
 def _test_database_url():
     url = os.environ.get("TEST_DATABASE_URL")
     if not url:

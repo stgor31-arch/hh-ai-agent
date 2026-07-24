@@ -26,6 +26,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from app.enums import (
     EntitlementKind,
     HHAccountState,
+    HHAuthorizationStatus,
     NotificationState,
     PaymentProvider,
     PaymentState,
@@ -143,6 +144,46 @@ class HHLoginToken(CreatedAtMixin, Base):
     consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
 
+class HHAuthorizationSession(UpdatedAtMixin, Base):
+    __tablename__ = "hh_authorization_sessions"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "generation", name="uq_hh_authorization_user_generation"
+        ),
+        UniqueConstraint("nonce_hash", name="uq_hh_authorization_nonce_hash"),
+        UniqueConstraint("runtime_id", name="uq_hh_authorization_runtime_id"),
+        CheckConstraint("generation > 0", name="ck_hh_authorization_generation"),
+        CheckConstraint(
+            "nonce_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_hh_authorization_nonce_sha256",
+        ),
+        Index(
+            "ix_hh_authorization_status_expires",
+            "status",
+            "expires_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    nonce_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    runtime_id: Mapped[Optional[str]] = mapped_column(String(128))
+    status: Mapped[HHAuthorizationStatus] = mapped_column(
+        _enum_type(HHAuthorizationStatus, "hh_authorization_status"),
+        nullable=False,
+        default=HHAuthorizationStatus.PENDING,
+        server_default=HHAuthorizationStatus.PENDING.value,
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
 class HHAccount(UpdatedAtMixin, Base):
     __tablename__ = "hh_accounts"
     __table_args__ = (
@@ -174,6 +215,13 @@ class HHAccount(UpdatedAtMixin, Base):
     captcha_detected_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True)
     )
+    auth_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    session_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    session_ciphertext_hash: Mapped[Optional[str]] = mapped_column(String(64))
 
 
 class Resume(UpdatedAtMixin, Base):

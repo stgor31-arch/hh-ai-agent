@@ -63,3 +63,10 @@ def test_health_closes_redis_when_ping_fails(monkeypatch):
     assert response.status_code == 500
     redis.ping.assert_awaited_once()
     redis.aclose.assert_awaited_once()
+
+
+def test_create_app_mounts_hh_authorization_routes_when_service_is_injected():
+    app = web_app.create_app(hh_sessions=object())
+
+    paths = {route.path for route in app.routes}
+    assert {"/hh/auth", "/hh/auth/exchange", "/hh/auth/complete"} <= paths

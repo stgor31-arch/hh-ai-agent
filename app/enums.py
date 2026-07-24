@@ -28,6 +28,15 @@ class HHAccountState(StringEnum):
     DELETED = "deleted"
 
 
+class HHAuthorizationStatus(StringEnum):
+    PENDING = "pending"
+    ACTIVE = "active"
+    COMPLETED = "completed"
+    REVOKED = "revoked"
+    EXPIRED = "expired"
+    FAILED = "failed"
+
+
 class VacancyState(StringEnum):
     FOUND = "found"
     FILTERED = "filtered"
