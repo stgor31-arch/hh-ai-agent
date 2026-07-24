@@ -26,6 +26,7 @@ set -a
 set +a
 
 : "${HH_ENGINE_SOCKET:?set dedicated rootless daemon socket}"
+: "${HH_DOCKER_SYSTEMD_UNIT:?set dedicated rootless daemon systemd unit}"
 : "${HH_ORCHESTRATOR_TOKEN:?set orchestrator token}"
 : "${REDIS_IMAGE:?set digest-pinned custom Redis image}"
 : "${HH_REDIS_GATEWAY_PASSWORD_FILE:?set gateway Redis password file}"
@@ -70,6 +71,7 @@ done
 
 docker info --format '{{json .Labels}}' | \
   jq -e 'index("hh.authorization.daemon=dedicated") != null' >/dev/null
+ops/hh-auth-cgroup-gate.sh daemon "$HH_DOCKER_SYSTEMD_UNIT"
 PYTHONPATH=.:app .venv/bin/python -m ops.hh_auth_runtime.readiness >/dev/null
 docker compose --env-file "$runtime_env" --env-file "$release_env" \
   -f "$compose" config --quiet
@@ -135,14 +137,10 @@ runtime_id=$(printf '%s' "$created" | jq -er .runtime_id)
 browser="hh-browser-$runtime_id"
 network="hh-auth-$runtime_id"
 
-# resource limits and raw port isolation for the real launched browser.
-docker inspect "$browser" --format '{{json .HostConfig}}' | jq -e '
-  .ReadonlyRootfs == true and
-  .Memory == 805306368 and
-  .NanoCpus == 1000000000 and
-  .PidsLimit == 128 and
-  (.CapDrop | index("ALL")) != null and
-  (.SecurityOpt | index("no-new-privileges")) != null' >/dev/null
+# HostConfig flags are supplementary evidence; the fail-closed gate also reads
+# the actual effective cgroup v2 files from the real launched browser.
+ops/hh-auth-cgroup-gate.sh browser "$browser" \
+  805306368 128 1000000000 '100000 100000'
 test -z "$(docker port "$browser")"
 test "$(docker network inspect "$network" \
   --format '{{range .Containers}}{{println .Name}}{{end}}' | sort)" = \

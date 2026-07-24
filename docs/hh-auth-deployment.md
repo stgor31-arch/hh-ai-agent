@@ -55,17 +55,24 @@ sudo -iu hh-auth
 set -eu
 install -d -m 0700 "$HOME/.local/share/hh-auth-docker" \
   "$XDG_RUNTIME_DIR/hh-auth-docker"
-systemd-run --user --unit hh-auth-dockerd --property Restart=always \
+systemd-run --user --unit hh-auth-dockerd \
+  --property Restart=always --property Delegate=yes \
   dockerd-rootless.sh \
   --host "unix://$XDG_RUNTIME_DIR/hh-auth-docker/docker.sock" \
   --data-root "$HOME/.local/share/hh-auth-docker/data" \
   --exec-root "$XDG_RUNTIME_DIR/hh-auth-docker/exec" \
+  --exec-opt native.cgroupdriver=systemd \
   --label hh.authorization.daemon=dedicated
 export HH_ENGINE_SOCKET="$XDG_RUNTIME_DIR/hh-auth-docker/docker.sock"
 export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"
 docker info
 test -z "$(docker ps -aq)"
 ```
+
+Set `HH_DOCKER_SYSTEMD_UNIT=hh-auth-dockerd.service` in `runtime.env`. The
+release gate rejects a daemon unless Docker reports rootless security mode,
+cgroup v2, and the systemd cgroup driver, and the named active user unit
+reports `Delegate=yes`.
 
 Redis disables the default user. Gateway and orchestrator use different ACL
 users, different secrets, the `hh:display:*` key prefix, and only the commands
@@ -215,7 +222,10 @@ curl --fail --proto '=https' --tlsv1.2 \
 The release gate checks dedicated-daemon adjacent-service isolation, all four
 healthchecks, Redis ACL separation/default-user denial, DNS policy, static and
 per-runtime network membership, browser resource limits, raw-port isolation,
-and a forced cleanup failure followed by a convergent retry.
+and a forced cleanup failure followed by a convergent retry. Browser
+`HostConfig` remains supplementary evidence: after launching the real browser,
+the gate reads the actual effective cgroup v2 `memory.max`, `pids.max`, and
+`cpu.max` files inside it and rejects missing, unbounded, or mismatched limits.
 
 Only after every command succeeds may a user perform one real HH.ru login.
 Credentials and verification codes are typed only into the isolated top-level

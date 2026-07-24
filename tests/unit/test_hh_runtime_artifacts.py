@@ -135,6 +135,21 @@ def test_dedicated_daemon_release_gate_checks_exact_security_boundaries():
         in release
     )
     assert "hh.authorization.daemon=dedicated" in release
+    cgroup_gate = (ROOT / "ops/hh-auth-cgroup-gate.sh").read_text()
+    assert "hh-auth-cgroup-gate.sh daemon" in release
+    assert "hh-auth-cgroup-gate.sh browser" in release
+    assert "HH_DOCKER_SYSTEMD_UNIT" in release
+    for prerequisite in (
+        "name=rootless",
+        "CgroupVersion",
+        "CgroupDriver",
+        "Delegate",
+    ):
+        assert prerequisite in cgroup_gate
+    for effective_limit in ("memory.max", "pids.max", "cpu.max"):
+        assert effective_limit in cgroup_gate
+    assert "--property Delegate=yes" in deployment
+    assert "effective cgroup" in deployment
     orchestrator_image = (
         ROOT / "ops/hh-auth-orchestrator/Dockerfile"
     ).read_text()
