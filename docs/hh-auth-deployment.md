@@ -20,11 +20,71 @@ give it `/var/run/docker.sock`, another service's daemon, or a general-purpose
 daemon. A compromise of the orchestrator must not grant control over adjacent
 services.
 
+## Dedicated daemon and secrets
+
+Create a dedicated `hh-auth` service account with rootless Docker
+prerequisites. Run the installer from the repository as an administrator; it
+derives a dedicated container secret GID from the account's subordinate-GID
+range. Host secrets are owned by `hh-auth:<mapped-subgid>` with mode `0640`;
+the mode-`0700` directory prevents every other host account from traversing
+them. Runtime and release environments remain `hh-auth:hh-auth` mode `0600`.
+The installer performs the exact `chown` and `chmod` operations; do not replace
+them with world-readable permissions.
+
+```sh
+set -eu
+sudo useradd --create-home --shell /bin/bash hh-auth
+sudo grep '^hh-auth:' /etc/subgid
+HH_SERVICE_USER=hh-auth HH_SERVICE_GROUP=hh-auth \
+  ops/hh-auth-install-config.sh
+sudoedit /etc/hh-auth/runtime.env
+```
+
+The installer is create-only: it refuses to overwrite `runtime.env` or any
+secret and never truncates `release.env`. Intentional rotation requires
+`HH_CONFIG_REPLACE=1`; that path creates a private backup before replacing
+runtime configuration and secrets, while still preserving `release.env`.
+
+Only `hh-auth` can traverse the directory. Containers receive only the
+dedicated mapped secret GID. The rootless daemon and Compose commands run as
+`hh-auth`. Start a separate labeled daemon with distinct data, exec, and socket
+paths:
+
+```sh
+sudo -iu hh-auth
+set -eu
+install -d -m 0700 "$HOME/.local/share/hh-auth-docker" \
+  "$XDG_RUNTIME_DIR/hh-auth-docker"
+systemd-run --user --unit hh-auth-dockerd --property Restart=always \
+  dockerd-rootless.sh \
+  --host "unix://$XDG_RUNTIME_DIR/hh-auth-docker/docker.sock" \
+  --data-root "$HOME/.local/share/hh-auth-docker/data" \
+  --exec-root "$XDG_RUNTIME_DIR/hh-auth-docker/exec" \
+  --label hh.authorization.daemon=dedicated
+export HH_ENGINE_SOCKET="$XDG_RUNTIME_DIR/hh-auth-docker/docker.sock"
+export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"
+docker info
+test -z "$(docker ps -aq)"
+```
+
+Redis disables the default user. Gateway and orchestrator use different ACL
+users, different secrets, the `hh:display:*` key prefix, and only the commands
+required by their own atomic Lua lifecycle operations. Its entrypoint is baked
+into the custom digest-scanned image; production Compose has no executable
+host bind mount.
+
+In the rootless user namespace, the host-owned daemon socket is intentionally
+visible inside the orchestrator as `root:root`. Only the orchestrator receives
+supplementary container group `0`; gateway, Redis, and orchestrator separately
+receive the dedicated secret GID only where their declared secrets require it.
+All long-running service processes remain non-root.
+
 ## Build and supply-chain gate
 
-Production Compose is image-only. Build and push all five local images,
-including the Redis ACL/bootstrap image, write their immutable digests to the
-exact release environment consumed by Compose, then scan every deployed image:
+Run this only after the installer and after editing `runtime.env`. Production
+Compose is image-only. Build and push all five local images, including the
+Redis ACL/bootstrap image, install immutable digests into the existing
+`release.env`, then scan every deployed image:
 
 ```sh
 set -eu
@@ -44,63 +104,15 @@ SBOM_OUTPUT_DIR=artifacts/sbom ops/hh-auth-security-gate.sh
 
 `syft` and `grype` are mandatory. The gate emits SPDX JSON and rejects high or
 critical vulnerabilities. `PYTHON_BASE_IMAGE`, `REDIS_BASE_IMAGE`,
-`REDIS_IMAGE`,
-`HH_BROWSER_IMAGE`, `HH_GATEWAY_IMAGE`, `HH_ORCHESTRATOR_IMAGE`, and
-`HH_EGRESS_IMAGE` must all be digest references; mutable tags fail closed.
-The runtime environment is always sourced first and the generated release
-environment last, so a fresh immutable digest cannot be shadowed by stale
-runtime configuration.
-
-## Dedicated daemon and secrets
-
-Create a dedicated `hh-auth` service account with rootless Docker
-prerequisites. Run the installer from the repository as an administrator; it
-explicitly owns `/etc/hh-auth` and every mode-0600 config/secret file to that
-account:
-
-```sh
-set -eu
-sudo useradd --create-home --shell /bin/bash hh-auth
-HH_SERVICE_USER=hh-auth HH_SERVICE_GROUP=hh-auth \
-  ops/hh-auth-install-config.sh
-sudo chown -R hh-auth:hh-auth /etc/hh-auth
-sudo chmod 0700 /etc/hh-auth
-sudo chmod 0600 /etc/hh-auth/runtime.env /etc/hh-auth/release.env \
-  /etc/hh-auth/redis-gateway-password \
-  /etc/hh-auth/redis-orchestrator-password \
-  /etc/hh-auth/gateway-cookie-key
-sudoedit /etc/hh-auth/runtime.env
-```
-
-Only `hh-auth` may read the directory, runtime/release environments, or
-secrets. The rootless daemon and Compose commands must run as that same
-account. Start a separate daemon with distinct data, exec, and socket paths:
-
-```sh
-sudo -iu hh-auth
-set -eu
-install -d -m 0700 "$HOME/.local/share/hh-auth-docker" \
-  "$XDG_RUNTIME_DIR/hh-auth-docker"
-systemd-run --user --unit hh-auth-dockerd --property Restart=always \
-  dockerd-rootless.sh \
-  --host "unix://$XDG_RUNTIME_DIR/hh-auth-docker/docker.sock" \
-  --data-root "$HOME/.local/share/hh-auth-docker/data" \
-  --exec-root "$XDG_RUNTIME_DIR/hh-auth-docker/exec"
-export HH_ENGINE_SOCKET="$XDG_RUNTIME_DIR/hh-auth-docker/docker.sock"
-export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"
-docker info
-test -z "$(docker ps -aq)"
-```
-
-Redis disables the default user. Gateway and orchestrator use different ACL
-users, different secrets, the `hh:display:*` key prefix, and only the commands
-required by their own atomic Lua lifecycle operations. Its entrypoint is baked
-into the custom digest-scanned image; production Compose has no executable
-host bind mount.
+`REDIS_IMAGE`, `HH_BROWSER_IMAGE`, `HH_GATEWAY_IMAGE`,
+`HH_ORCHESTRATOR_IMAGE`, and `HH_EGRESS_IMAGE` must all be digest references;
+mutable tags fail closed. Runtime is sourced first and generated release
+configuration last, so fresh immutable digests cannot be shadowed.
 
 ## Image-only production deployment
 
-Every Docker and Compose command must target the dedicated socket:
+This is the final step: installer → edit runtime → build/install release →
+deploy. Every Docker and Compose command must target the dedicated socket:
 
 ```sh
 set -eu

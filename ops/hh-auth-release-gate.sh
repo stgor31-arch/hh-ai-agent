@@ -7,8 +7,15 @@ set -eu
 
 runtime_env=${HH_RUNTIME_ENV_FILE:-/etc/hh-auth/runtime.env}
 release_env=${HH_RELEASE_ENV_FILE:-/etc/hh-auth/release.env}
+config_dir=$(dirname "$runtime_env")
+test "$(dirname "$release_env")" = "$config_dir"
+test ! -L "$config_dir"
+test "$(stat -c %a "$config_dir")" = 700
+test "$(stat -c %u "$config_dir")" = "$(id -u)"
 test -r "$runtime_env"
 test -r "$release_env"
+test ! -L "$runtime_env"
+test ! -L "$release_env"
 test "$(stat -c %a "$runtime_env")" = 600
 test "$(stat -c %a "$release_env")" = 600
 test "$(stat -c %u "$runtime_env")" = "$(id -u)"
@@ -23,6 +30,7 @@ set +a
 : "${REDIS_IMAGE:?set digest-pinned custom Redis image}"
 : "${HH_REDIS_GATEWAY_PASSWORD_FILE:?set gateway Redis password file}"
 : "${HH_REDIS_ORCHESTRATOR_PASSWORD_FILE:?set orchestrator Redis password file}"
+: "${HH_GATEWAY_COOKIE_KEY_FILE:?set gateway cookie key file}"
 
 export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"
 compose='ops/hh-auth-runtime.compose.yml'
@@ -40,7 +48,28 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-docker info >/dev/null
+# Rootless subordinate-GID mapping: host files remain private while the three
+# exact containers receive only the mapped in-container secret group.
+subgid_entry=$(awk -F: -v user="$(id -un)" \
+  '$1 == user {print $2 ":" $3; exit}' /etc/subgid)
+test "$HH_SUBGID_START:$HH_SUBGID_COUNT" = "$subgid_entry"
+test "$HH_SECRET_HOST_GID" = \
+  "$((HH_SUBGID_START + HH_SECRET_GID - 1))"
+test "$HH_DOCKER_SOCKET_GID" = 0
+for secret in \
+  "$HH_REDIS_GATEWAY_PASSWORD_FILE" \
+  "$HH_REDIS_ORCHESTRATOR_PASSWORD_FILE" \
+  "$HH_GATEWAY_COOKIE_KEY_FILE"
+do
+  test ! -L "$secret"
+  test "$(stat -c %a "$secret")" = 640
+  test "$(stat -c %u "$secret")" = "$(id -u)"
+  test "$(stat -c %g "$secret")" = "$HH_SECRET_HOST_GID"
+  test "$(wc -c < "$secret")" -ge 32
+done
+
+docker info --format '{{json .Labels}}' | \
+  jq -e 'index("hh.authorization.daemon=dedicated") != null' >/dev/null
 PYTHONPATH=.:app .venv/bin/python -m ops.hh_auth_runtime.readiness >/dev/null
 docker compose --env-file "$runtime_env" --env-file "$release_env" \
   -f "$compose" config --quiet
@@ -52,6 +81,12 @@ expected=$(printf '%s\n' hh-display-gateway hh-egress-proxy hh-gateway-store \
   hh-privileged-orchestrator | sort)
 actual=$(docker ps --format '{{.Names}}' | sort)
 test "$actual" = "$expected"
+docker exec hh-privileged-orchestrator docker version >/dev/null
+test "$(docker exec hh-privileged-orchestrator \
+  stat -c '%u:%g' /run/hh-engine/docker.sock)" = "0:0"
+docker exec hh-privileged-orchestrator docker info \
+  --format '{{json .Labels}}' | \
+  jq -e 'index("hh.authorization.daemon=dedicated") != null' >/dev/null
 
 # Redis ACL: distinct users work only with their own strong secret, while the
 # default user and commands outside the narrow key/command ACL fail.

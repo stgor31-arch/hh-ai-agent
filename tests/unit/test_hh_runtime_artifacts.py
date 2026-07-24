@@ -19,6 +19,7 @@ def test_runtime_artifacts_require_digest_pinned_images_and_security_gate():
     assert "ARG REDIS_BASE_IMAGE" in redis
     assert "FROM ${REDIS_BASE_IMAGE}" in redis
     assert "COPY ops/hh-auth-redis/entrypoint.sh" in redis
+    assert "USER redis" in redis
     assert "build:" not in compose
     assert "up -d --build" not in compose
     assert "up -d --wait --no-build" in (
@@ -61,6 +62,18 @@ def test_runtime_compose_isolates_app_from_authenticated_redis():
     assert "gateway-redis" not in orchestrator
     assert "WEB_CONCURRENCY: \"1\"" in orchestrator
     assert '127.0.0.1:${HH_GATEWAY_PORT:-8443}:8443' in compose
+    gateway = compose.split("  display-gateway:", 1)[1].split(
+        "\n  egress-proxy:", 1
+    )[0]
+    egress = compose.split("  egress-proxy:", 1)[1].split(
+        "\n  privileged-orchestrator:", 1
+    )[0]
+    assert "${HH_SECRET_GID:?" in gateway_store
+    assert "${HH_SECRET_GID:?" in gateway
+    assert "${HH_SECRET_GID:?" in orchestrator
+    assert "${HH_DOCKER_SOCKET_GID:?" in orchestrator
+    assert "group_add:" not in egress
+    assert "DOCKER_GID" not in compose
     for limit in (
         "HH_EGRESS_MAX_CONNECTIONS",
         "HH_EGRESS_MAX_HEADER_BYTES",
@@ -107,6 +120,25 @@ def test_dedicated_daemon_release_gate_checks_exact_security_boundaries():
     assert "-m 0600" in install
     assert "chown" in deployment
     assert "/etc/hh-auth/release.env" in deployment
+    assert "HH_CONFIG_REPLACE" in install
+    assert "HH_SUBGID_FILE" in install
+    assert "HH_SECRET_GID" in install
+    assert "HH_SECRET_HOST_GID" in install
+    assert "0640" in install
+    assert "backup" in install
+    assert 'test -e "$release_env"' in install
+    assert "dockerd-rootless.sh" in deployment
+    assert "--label hh.authorization.daemon=dedicated" in deployment
+    assert "root:root" in deployment
+    assert (
+        "docker exec hh-privileged-orchestrator docker version"
+        in release
+    )
+    assert "hh.authorization.daemon=dedicated" in release
+    orchestrator_image = (
+        ROOT / "ops/hh-auth-orchestrator/Dockerfile"
+    ).read_text()
+    assert "docker.io" in orchestrator_image
     gateway = (ROOT / "ops/hh_auth_runtime/gateway.py").read_text()
     orchestrator_api = (
         ROOT / "ops/hh_auth_runtime/orchestrator_api.py"

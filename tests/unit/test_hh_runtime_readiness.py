@@ -18,7 +18,7 @@ def _environment(tmp_path):
         (cookie_key, "c" * 48),
     ):
         path.write_text(value)
-        path.chmod(0o600)
+        path.chmod(0o640)
     runtime_env = tmp_path / "runtime.env"
     release_env = tmp_path / "release.env"
     runtime_env.write_text("HH_DISPLAY_PUBLIC_ORIGIN=https://display.example.test\n")
@@ -36,7 +36,11 @@ def _environment(tmp_path):
         "HH_DISPLAY_PUBLIC_ORIGIN": "https://display.example.test",
         "PUBLIC_BASE_URL": "https://accounts.example.test",
         "HH_ORCHESTRATOR_TOKEN": "x" * 32,
-        "DOCKER_GID": "991",
+        "HH_DOCKER_SOCKET_GID": "0",
+        "HH_SECRET_GID": "1",
+        "HH_SUBGID_START": str(gateway_password.stat().st_gid),
+        "HH_SUBGID_COUNT": "65536",
+        "HH_SECRET_HOST_GID": str(gateway_password.stat().st_gid),
         "HH_ENGINE_SOCKET": "/run/user/1000/hh-auth-engine/docker.sock",
         "HH_RUNTIME_ENV_FILE": str(runtime_env),
         "HH_RELEASE_ENV_FILE": str(release_env),
@@ -85,6 +89,24 @@ def test_runtime_readiness_rejects_weak_or_readable_secret(tmp_path):
     secret.chmod(0o644)
 
     with pytest.raises(ValueError, match="secret"):
+        validate_readiness(environment, ROOT)
+
+
+def test_runtime_readiness_rejects_incorrect_subgid_mapping(tmp_path):
+    environment = _environment(tmp_path)
+    environment["HH_SECRET_HOST_GID"] = str(
+        int(environment["HH_SECRET_HOST_GID"]) + 1
+    )
+
+    with pytest.raises(ValueError, match="subgid"):
+        validate_readiness(environment, ROOT)
+
+
+def test_runtime_readiness_rejects_non_root_visible_socket_gid(tmp_path):
+    environment = _environment(tmp_path)
+    environment["HH_DOCKER_SOCKET_GID"] = "991"
+
+    with pytest.raises(ValueError, match="socket"):
         validate_readiness(environment, ROOT)
 
 

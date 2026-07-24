@@ -11,7 +11,14 @@ from app.security import canonical_https_origin
 _DIGEST = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
 
 
-def _private_file(path_text, name, *, strong=False):
+def _private_file(
+    path_text,
+    name,
+    *,
+    strong=False,
+    expected_mode=0o600,
+    expected_gid=None,
+):
     path = Path(path_text)
     try:
         file_stat = path.stat()
@@ -24,9 +31,15 @@ def _private_file(path_text, name, *, strong=False):
         or path.is_symlink()
         or not path.is_file()
         or file_stat.st_uid != os.geteuid()
-        or file_stat.st_mode & 0o777 != 0o600
+        or file_stat.st_mode & 0o777 != expected_mode
+        or (
+            expected_gid is not None
+            and file_stat.st_gid != expected_gid
+        )
     ):
-        raise ValueError("%s must be owned by this account and mode 0600" % name)
+        raise ValueError(
+            "%s ownership, group, or mode is invalid" % name
+        )
     if (
         path.parent.is_symlink()
         or directory_stat.st_uid != os.geteuid()
@@ -59,9 +72,28 @@ def validate_readiness(environment, root):
         raise ValueError("application and display origins must be distinct")
     if len(environment.get("HH_ORCHESTRATOR_TOKEN", "")) < 32:
         raise ValueError("orchestrator token is too short")
-    docker_gid = environment.get("DOCKER_GID", "")
-    if not docker_gid.isdecimal() or int(docker_gid) <= 0:
-        raise ValueError("DOCKER_GID must be positive")
+    if environment.get("HH_DOCKER_SOCKET_GID") != "0":
+        raise ValueError(
+            "rootless Docker socket must be visible as container socket GID 0"
+        )
+    mapping_names = (
+        "HH_SECRET_GID",
+        "HH_SUBGID_START",
+        "HH_SUBGID_COUNT",
+        "HH_SECRET_HOST_GID",
+    )
+    if any(not environment.get(name, "").isdecimal() for name in mapping_names):
+        raise ValueError("secret subgid mapping must be numeric")
+    secret_gid = int(environment["HH_SECRET_GID"])
+    subgid_start = int(environment["HH_SUBGID_START"])
+    subgid_count = int(environment["HH_SUBGID_COUNT"])
+    secret_host_gid = int(environment["HH_SECRET_HOST_GID"])
+    if (
+        secret_gid < 1
+        or subgid_count < secret_gid
+        or secret_host_gid != subgid_start + secret_gid - 1
+    ):
+        raise ValueError("secret subgid mapping is invalid")
     engine_socket = environment.get("HH_ENGINE_SOCKET", "")
     if (
         not engine_socket.startswith("/")
@@ -77,7 +109,11 @@ def validate_readiness(environment, root):
     ):
         secret_values.append(
             _private_file(
-                environment.get(name, ""), name + " secret", strong=True
+                environment.get(name, ""),
+                name + " secret",
+                strong=True,
+                expected_mode=0o640,
+                expected_gid=secret_host_gid,
             )
         )
     if len(set(secret_values)) != len(secret_values):
@@ -101,6 +137,9 @@ def validate_readiness(environment, root):
     orchestrator_section = compose.split(
         "  privileged-orchestrator:", 1
     )[1].split("\nnetworks:", 1)[0]
+    non_orchestrator = compose.split(
+        "  privileged-orchestrator:", 1
+    )[0]
     if (
         len(socket_lines) != 1
         or "HH_ENGINE_SOCKET" not in orchestrator_section
@@ -108,6 +147,10 @@ def validate_readiness(environment, root):
         or "build:" in compose
         or "app-orchestrator" in compose
         or "127.0.0.1:${HH_ORCHESTRATOR_PORT:-8099}:8099" not in compose
+        or compose.count("HH_DOCKER_SOCKET_GID") != 1
+        or "HH_DOCKER_SOCKET_GID" not in orchestrator_section
+        or "HH_DOCKER_SOCKET_GID" in non_orchestrator
+        or compose.count("HH_SECRET_GID") != 3
     ):
         raise ValueError("Docker socket boundary is invalid")
     if (
@@ -128,6 +171,9 @@ def validate_readiness(environment, root):
         or compose.count("healthcheck:") != 4
         or 'export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"'
         not in release_gate
+        or "docker exec hh-privileged-orchestrator docker version"
+        not in release_gate
+        or "hh.authorization.daemon=dedicated" not in release_gate
     ):
         raise ValueError("runtime release artifacts are incomplete")
     return {

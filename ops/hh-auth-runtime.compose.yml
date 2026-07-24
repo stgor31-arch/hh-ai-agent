@@ -5,11 +5,15 @@ services:
     secrets:
       - hh_redis_gateway_password
       - hh_redis_orchestrator_password
+    group_add:
+      - ${HH_SECRET_GID:?set mapped container secret GID}
     networks: [gateway-redis, orchestrator-redis]
     read_only: true
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
-    tmpfs: ["/data:rw,noexec,nosuid,nodev,size=64m"]
+    tmpfs:
+      - "/data:rw,noexec,nosuid,nodev,size=64m"
+      - "/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777"
     healthcheck:
       test:
         - CMD-SHELL
@@ -35,6 +39,8 @@ services:
     secrets:
       - hh_redis_gateway_password
       - hh_gateway_cookie_key
+    group_add:
+      - ${HH_SECRET_GID:?set mapped container secret GID}
     depends_on:
       gateway-store:
         condition: service_healthy
@@ -98,6 +104,9 @@ services:
       DOCKER_HOST: unix:///run/hh-engine/docker.sock
       WEB_CONCURRENCY: "1"
     secrets: [hh_redis_orchestrator_password]
+    group_add:
+      - ${HH_SECRET_GID:?set mapped container secret GID}
+      - ${HH_DOCKER_SOCKET_GID:?rootless socket is container GID 0}
     depends_on:
       gateway-store:
         condition: service_healthy
@@ -108,8 +117,6 @@ services:
     volumes:
       - ${HH_ENGINE_SOCKET:?set dedicated HH engine socket}:/run/hh-engine/docker.sock
       - orchestrator-state:/var/lib/hh
-    group_add:
-      - ${DOCKER_GID:?set dedicated daemon socket group id}
     ports:
       - "127.0.0.1:${HH_ORCHESTRATOR_PORT:-8099}:8099"
     read_only: true
