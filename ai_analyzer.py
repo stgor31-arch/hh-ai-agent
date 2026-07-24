@@ -1,5 +1,6 @@
 import asyncio
 import json
+import unicodedata
 from dataclasses import dataclass
 
 import aiohttp
@@ -17,6 +18,12 @@ class AIServiceError(RuntimeError):
     """The AI service did not produce a response that is safe to use."""
 
 
+MODEL_TIMEOUT_SECONDS = 30
+MAX_PROMPT_BYTES = 300_000
+MAX_RESPONSE_BYTES = 256_000
+MAX_VACANCY_TEXT_CHARS = 100_000
+
+
 PROFILE_EVIDENCE = {
     "fmcg_leadership": "18 лет в продажах и FMCG",
     "key_accounts": "работа с федеральными ключевыми клиентами",
@@ -26,7 +33,26 @@ PROFILE_EVIDENCE = {
 }
 
 
+def _bounded_input(value: str, label: str) -> str:
+    if not isinstance(value, str):
+        raise AIServiceError("%s должно быть строкой" % label)
+    normalized = unicodedata.normalize("NFKC", value)
+    normalized = "".join(
+        character
+        for character in normalized
+        if character in "\n\t"
+        or unicodedata.category(character) not in ("Cc", "Cf", "Cs")
+    ).strip()
+    if len(normalized) > MAX_VACANCY_TEXT_CHARS:
+        raise AIServiceError("%s превышает безопасный размер" % label)
+    return normalized
+
+
 def build_analysis_prompt(vacancy_title: str, vacancy_description: str) -> str:
+    vacancy_title = _bounded_input(vacancy_title, "Название вакансии")
+    vacancy_description = _bounded_input(
+        vacancy_description, "Описание вакансии"
+    )
     return f"""
 Ты оцениваешь вакансии для руководителя по ключевым клиентам и коммерческого
 лидера. Целевые роли: senior key-account, National KAM, Group KAM, Head of Key
@@ -54,6 +80,10 @@ Accounts, Commercial Development Manager, директор или замести
 
 
 def build_cover_letter_prompt(vacancy_title: str, vacancy_description: str) -> str:
+    vacancy_title = _bounded_input(vacancy_title, "Название вакансии")
+    vacancy_description = _bounded_input(
+        vacancy_description, "Описание вакансии"
+    )
     return f"""
 Напиши персональное сопроводительное письмо для отклика на вакансию.
 
@@ -78,14 +108,34 @@ def build_cover_letter_prompt(vacancy_title: str, vacancy_description: str) -> s
 
 
 async def _call_ollama(prompt: str) -> str:
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise AIServiceError("Пустой запрос к AI-сервису")
+    if len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
+        raise AIServiceError("Запрос к AI-сервису превышает безопасный размер")
     payload = {"model": OLLAMA_MODEL, "prompt": prompt, "stream": False}
-    timeout = aiohttp.ClientTimeout(total=30)
+    timeout = aiohttp.ClientTimeout(total=MODEL_TIMEOUT_SECONDS)
 
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(OLLAMA_URL, json=payload) as response:
                 response.raise_for_status()
-                data = await response.json()
+                if (
+                    response.content_length is not None
+                    and response.content_length > MAX_RESPONSE_BYTES
+                ):
+                    raise AIServiceError(
+                        "Ответ AI-сервиса превышает безопасный размер"
+                    )
+                chunks = []
+                total = 0
+                async for chunk in response.content.iter_chunked(16_384):
+                    total += len(chunk)
+                    if total > MAX_RESPONSE_BYTES:
+                        raise AIServiceError(
+                            "Ответ AI-сервиса превышает безопасный размер"
+                        )
+                    chunks.append(chunk)
+                data = json.loads(b"".join(chunks).decode("utf-8"))
     except AIServiceError:
         raise
     except Exception as exc:
@@ -94,12 +144,16 @@ async def _call_ollama(prompt: str) -> str:
     text = data.get("response") if isinstance(data, dict) else None
     if not isinstance(text, str) or not text.strip():
         raise AIServiceError("AI-сервис вернул пустой или некорректный ответ")
+    if len(text.encode("utf-8")) > MAX_RESPONSE_BYTES:
+        raise AIServiceError("Ответ AI-сервиса превышает безопасный размер")
     return text.strip()
 
 
 async def _request_model(prompt: str) -> str:
     try:
-        return await _call_ollama(prompt)
+        return await asyncio.wait_for(
+            _call_ollama(prompt), timeout=MODEL_TIMEOUT_SECONDS
+        )
     except AIServiceError:
         raise
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, TypeError) as exc:
@@ -110,7 +164,7 @@ async def analyze_vacancy(vacancy_title: str, vacancy_description: str) -> Vacan
     raw = await _request_model(build_analysis_prompt(vacancy_title, vacancy_description))
     try:
         data = json.loads(raw)
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or set(data) != {"suitable", "reason"}:
             raise TypeError("Ответ модели должен быть JSON-объектом")
 
         suitable = data["suitable"]
@@ -128,30 +182,37 @@ async def analyze_vacancy(vacancy_title: str, vacancy_description: str) -> Vacan
 async def generate_cover_letter(vacancy_title: str, vacancy_description: str) -> str:
     raw = await _request_model(build_cover_letter_prompt(vacancy_title, vacancy_description))
     try:
-        payload, wrapped = _parse_json_payload(raw)
+        payload, _ = _parse_json_payload(raw)
+        if set(payload) != {"evidence_ids", "letter"}:
+            raise ValueError("unexpected fields")
         evidence_ids = payload["evidence_ids"]
         letter = payload["letter"]
         if not isinstance(evidence_ids, list) or not 2 <= len(evidence_ids) <= 3:
             raise ValueError("evidence IDs")
         if len(set(evidence_ids)) != len(evidence_ids) or not all(item in PROFILE_EVIDENCE for item in evidence_ids):
             raise ValueError("unknown evidence")
-        if not isinstance(letter, str):
+        if not isinstance(letter, str) or len(letter) > 3_000:
             raise TypeError("letter")
     except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        return render_evidenced_cover_letter(["fmcg_leadership", "key_accounts"])
-    return render_evidenced_cover_letter(evidence_ids)
+        raise AIServiceError(
+            "Некорректный или неподтвержденный ответ модели для письма"
+        ) from exc
+    rendered = render_evidenced_cover_letter(evidence_ids)
+    validate_cover_letter(rendered)
+    return rendered
 
 
 def _parse_json_payload(raw: str) -> tuple[dict, bool]:
-    """Parse JSON even when the local model adds a short preface or suffix."""
-    text = str(raw or "").strip()
-    try:
-        return json.loads(text), False
-    except json.JSONDecodeError:
-        start, end = text.find("{"), text.rfind("}")
-        if start < 0 or end <= start:
-            raise
-        return json.loads(text[start : end + 1]), True
+    """Parse one strict JSON object; prose wrappers fail closed."""
+
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("empty JSON payload")
+    if len(raw.encode("utf-8")) > MAX_RESPONSE_BYTES:
+        raise ValueError("JSON payload exceeds the safe limit")
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise TypeError("JSON payload must be an object")
+    return payload, False
 
 
 def render_evidenced_cover_letter(evidence_ids: list[str]) -> str:

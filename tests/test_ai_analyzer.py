@@ -54,6 +54,17 @@ async def test_analysis_rejects_malformed_model_response(monkeypatch, raw_respon
 
 
 @pytest.mark.asyncio
+async def test_analysis_rejects_extra_model_fields(monkeypatch):
+    async def respond(*args, **kwargs):
+        return '{"suitable": true, "reason": "Подходит", "score": 100}'
+
+    monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
+
+    with pytest.raises(ai_analyzer.AIServiceError):
+        await ai_analyzer.analyze_vacancy("National KAM", "JBP")
+
+
+@pytest.mark.asyncio
 async def test_analysis_transport_failure_raises(monkeypatch):
     async def fail(*args, **kwargs):
         raise OSError("offline")
@@ -99,26 +110,51 @@ async def test_cover_letter_accepts_russian_text_with_required_signature(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_cover_letter_uses_valid_evidence_when_model_prose_is_wrapped_or_mixed_language(monkeypatch):
+async def test_cover_letter_rejects_wrapped_json(monkeypatch):
     async def respond(*_args, **_kwargs):
         return 'Here is the letter:\n{"evidence_ids":["fmcg_leadership","key_accounts"],"letter":"English draft"}'
 
     monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
 
-    result = await ai_analyzer.generate_cover_letter("National KAM", "JBP")
-
-    assert "18 лет" in result
-    assert "федеральными ключевыми клиентами" in result
+    with pytest.raises(ai_analyzer.AIServiceError):
+        await ai_analyzer.generate_cover_letter("National KAM", "JBP")
 
 
 @pytest.mark.asyncio
-async def test_cover_letter_uses_safe_evidence_fallback_for_malformed_payload(monkeypatch):
+async def test_cover_letter_rejects_malformed_payload_without_fallback(monkeypatch):
     async def respond(*_args, **_kwargs):
         return "not json"
 
     monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
 
-    result = await ai_analyzer.generate_cover_letter("National KAM", "JBP")
+    with pytest.raises(ai_analyzer.AIServiceError):
+        await ai_analyzer.generate_cover_letter("National KAM", "JBP")
 
-    assert "18 лет" in result
-    assert "федеральными ключевыми клиентами" in result
+
+@pytest.mark.asyncio
+async def test_cover_letter_rejects_unknown_evidence_without_fallback(monkeypatch):
+    async def respond(*_args, **_kwargs):
+        return json.dumps(
+            {
+                "evidence_ids": ["unknown", "key_accounts"],
+                "letter": "Безопасный текст",
+            }
+        )
+
+    monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
+
+    with pytest.raises(ai_analyzer.AIServiceError):
+        await ai_analyzer.generate_cover_letter("National KAM", "JBP")
+
+
+@pytest.mark.asyncio
+async def test_legacy_model_call_has_an_outer_timeout(monkeypatch):
+    async def hang(*_args, **_kwargs):
+        await __import__("asyncio").sleep(0.05)
+        return "{}"
+
+    monkeypatch.setattr(ai_analyzer, "_call_ollama", hang)
+    monkeypatch.setattr(ai_analyzer, "MODEL_TIMEOUT_SECONDS", 0.001)
+
+    with pytest.raises(ai_analyzer.AIServiceError):
+        await ai_analyzer.analyze_vacancy("National KAM", "JBP")
