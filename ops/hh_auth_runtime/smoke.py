@@ -421,6 +421,7 @@ export default class RFB {
                 )
                 link = page.locator("#open-display")
                 await link.wait_for(state="visible")
+                original_display_link = await link.get_attribute("href")
                 async with page.expect_popup() as popup:
                     await link.click()
                 display_page = await popup.value
@@ -481,14 +482,18 @@ export default class RFB {
                 reload_resume = True
                 await display_page.close()
 
-                reopen_page = await context.new_page()
-                await reopen_page.goto(
-                    display_origin + "/session/runtime-smoke"
-                )
+                async with page.expect_popup() as reopened_popup:
+                    await link.click()
+                reopen_page = await reopened_popup.value
                 await _wait_page_value(
                     reopen_page, "() => window.__hhEcho", 9
                 )
-                reopen_resume = True
+                spent_original_link_resume = (
+                    await link.get_attribute("href") == original_display_link
+                    and "#access=smoke-display-access-token"
+                    in original_display_link
+                )
+                reopen_resume = spent_original_link_resume
                 await reopen_page.close()
                 await asyncio.sleep(0.1)
 
@@ -573,6 +578,7 @@ export default class RFB {
             "single_lease": single_lease,
             "reload_resume": reload_resume,
             "reopen_resume": reopen_resume,
+            "spent_original_link_resume": spent_original_link_resume,
             "dropped_browser_reconnect": dropped_browser_reconnect,
             "stale_lease_recovered": stale_lease_recovered,
             "revoked_socket_closed": revoked_socket_closed,

@@ -19,6 +19,13 @@ def _environment(tmp_path):
     ):
         path.write_text(value)
         path.chmod(0o600)
+    runtime_env = tmp_path / "runtime.env"
+    release_env = tmp_path / "release.env"
+    runtime_env.write_text("HH_DISPLAY_PUBLIC_ORIGIN=https://display.example.test\n")
+    release_env.write_text("REDIS_IMAGE=registry/redis@sha256:" + "b" * 64 + "\n")
+    runtime_env.chmod(0o600)
+    release_env.chmod(0o600)
+    tmp_path.chmod(0o700)
     return {
         "PYTHON_BASE_IMAGE": "registry/python@sha256:" + "a" * 64,
         "REDIS_IMAGE": "registry/redis@sha256:" + "b" * 64,
@@ -31,6 +38,8 @@ def _environment(tmp_path):
         "HH_ORCHESTRATOR_TOKEN": "x" * 32,
         "DOCKER_GID": "991",
         "HH_ENGINE_SOCKET": "/run/user/1000/hh-auth-engine/docker.sock",
+        "HH_RUNTIME_ENV_FILE": str(runtime_env),
+        "HH_RELEASE_ENV_FILE": str(release_env),
         "HH_REDIS_GATEWAY_PASSWORD_FILE": str(gateway_password),
         "HH_REDIS_ORCHESTRATOR_PASSWORD_FILE": str(orchestrator_password),
         "HH_GATEWAY_COOKIE_KEY_FILE": str(cookie_key),
@@ -86,4 +95,14 @@ def test_runtime_readiness_rejects_reused_runtime_secrets(tmp_path):
     cookie.write_bytes(gateway.read_bytes())
 
     with pytest.raises(ValueError, match="distinct"):
+        validate_readiness(environment, ROOT)
+
+
+def test_runtime_readiness_rejects_secret_directory_readable_by_other_users(
+    tmp_path,
+):
+    environment = _environment(tmp_path)
+    tmp_path.chmod(0o755)
+
+    with pytest.raises(ValueError, match="directory"):
         validate_readiness(environment, ROOT)

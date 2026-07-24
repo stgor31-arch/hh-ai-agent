@@ -9,6 +9,35 @@ from app.security import canonical_https_origin
 
 
 _DIGEST = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
+
+
+def _private_file(path_text, name, *, strong=False):
+    path = Path(path_text)
+    try:
+        file_stat = path.stat()
+        directory_stat = path.parent.stat()
+        value = path.read_bytes().strip()
+    except (OSError, ValueError) as exc:
+        raise ValueError("%s file is unavailable" % name) from exc
+    if (
+        not path.is_absolute()
+        or path.is_symlink()
+        or not path.is_file()
+        or file_stat.st_uid != os.geteuid()
+        or file_stat.st_mode & 0o777 != 0o600
+    ):
+        raise ValueError("%s must be owned by this account and mode 0600" % name)
+    if (
+        path.parent.is_symlink()
+        or directory_stat.st_uid != os.geteuid()
+        or directory_stat.st_mode & 0o777 != 0o700
+    ):
+        raise ValueError("%s directory must be owned and mode 0700" % name)
+    if not value or (strong and len(value) < 32):
+        raise ValueError("%s file is empty or weak" % name)
+    return value
+
+
 def validate_readiness(environment, root):
     root = Path(root)
     for name in (
@@ -46,29 +75,24 @@ def validate_readiness(environment, root):
         "HH_REDIS_ORCHESTRATOR_PASSWORD_FILE",
         "HH_GATEWAY_COOKIE_KEY_FILE",
     ):
-        path = Path(environment.get(name, ""))
-        try:
-            mode = path.stat().st_mode & 0o777
-            value = path.read_bytes().strip()
-        except (OSError, ValueError) as exc:
-            raise ValueError("%s secret file is unavailable" % name) from exc
-        if (
-            not path.is_absolute()
-            or path.is_symlink()
-            or not path.is_file()
-            or mode != 0o600
-            or len(value) < 32
-        ):
-            raise ValueError("%s secret must be strong and mode 0600" % name)
-        secret_values.append(value)
+        secret_values.append(
+            _private_file(
+                environment.get(name, ""), name + " secret", strong=True
+            )
+        )
     if len(set(secret_values)) != len(secret_values):
         raise ValueError("runtime secrets must be distinct")
+    for name in ("HH_RUNTIME_ENV_FILE", "HH_RELEASE_ENV_FILE"):
+        _private_file(environment.get(name, ""), name)
 
     compose = (root / "ops/hh-auth-runtime.compose.yml").read_text()
     engine = (root / "ops/hh_auth_runtime/engine.py").read_text()
     proxy = (root / "ops/hh_auth_runtime/egress_proxy.py").read_text()
     redis_entrypoint = (
         root / "ops/hh-auth-redis/entrypoint.sh"
+    ).read_text()
+    redis_dockerfile = (
+        root / "ops/hh-auth-redis/Dockerfile"
     ).read_text()
     release_gate = (root / "ops/hh-auth-release-gate.sh").read_text()
     socket_lines = [
@@ -99,6 +123,8 @@ def validate_readiness(environment, root):
         "user default off" not in redis_entrypoint
         or "user gateway" not in redis_entrypoint
         or "user orchestrator" not in redis_entrypoint
+        or "COPY ops/hh-auth-redis/entrypoint.sh" not in redis_dockerfile
+        or "./hh-auth-redis/entrypoint.sh:" in compose
         or compose.count("healthcheck:") != 4
         or 'export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"'
         not in release_gate

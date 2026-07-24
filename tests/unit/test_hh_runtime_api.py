@@ -98,11 +98,13 @@ async def test_gateway_redeems_fragment_token_once_and_uses_httponly_grant_cooki
             json={"access": "display-access-token-with-entropy"},
         )
         assert redeemed.status_code == 204
-        assert "__Secure-hh_display=" in redeemed.headers["set-cookie"]
+        assert "__Host-hh_display=" in redeemed.headers["set-cookie"]
         assert "HttpOnly" in redeemed.headers["set-cookie"]
-        assert "Path=/session/runtime-1" in redeemed.headers["set-cookie"]
+        assert "Path=/" in redeemed.headers["set-cookie"]
+        assert "Domain=" not in redeemed.headers["set-cookie"]
         client_script = await client.get("/assets/hh-display.js")
         assert "if (access)" in client_script.text
+        assert "r.status === 409 || r.status === 410" in client_script.text
         assert "connect();" in client_script.text
         assert 'location.pathname + "/ws"' in client_script.text
         replay = await client.post(

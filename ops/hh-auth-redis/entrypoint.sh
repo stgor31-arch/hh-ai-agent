@@ -9,6 +9,6 @@ exec redis-server \
   --appendonly no \
   --user default off \
   --user gateway on ">$gateway_password" '~hh:display:*' \
-    +ping +eval +exists +hget +hgetall +hset +expire +ttl \
+    +ping +eval +exists +hget +hgetall +hset \
   --user orchestrator on ">$orchestrator_password" '~hh:display:*' \
-    +ping +eval +exists +hget +hgetall +hset +expire +ttl
+    +ping +eval +exists +hset +expire +ttl

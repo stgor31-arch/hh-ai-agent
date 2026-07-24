@@ -5,9 +5,22 @@ set -eu
 # DNS policy, resource limits, network membership, raw port exposure, and a
 # forced cleanup retry.
 
+runtime_env=${HH_RUNTIME_ENV_FILE:-/etc/hh-auth/runtime.env}
+release_env=${HH_RELEASE_ENV_FILE:-/etc/hh-auth/release.env}
+test -r "$runtime_env"
+test -r "$release_env"
+test "$(stat -c %a "$runtime_env")" = 600
+test "$(stat -c %a "$release_env")" = 600
+test "$(stat -c %u "$runtime_env")" = "$(id -u)"
+test "$(stat -c %u "$release_env")" = "$(id -u)"
+set -a
+. "$runtime_env"
+. "$release_env"
+set +a
+
 : "${HH_ENGINE_SOCKET:?set dedicated rootless daemon socket}"
 : "${HH_ORCHESTRATOR_TOKEN:?set orchestrator token}"
-: "${REDIS_IMAGE:?set digest-pinned Redis image}"
+: "${REDIS_IMAGE:?set digest-pinned custom Redis image}"
 : "${HH_REDIS_GATEWAY_PASSWORD_FILE:?set gateway Redis password file}"
 : "${HH_REDIS_ORCHESTRATOR_PASSWORD_FILE:?set orchestrator Redis password file}"
 
@@ -28,9 +41,10 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 docker info >/dev/null
-docker compose --env-file /etc/hh-auth/runtime.env \
+PYTHONPATH=.:app .venv/bin/python -m ops.hh_auth_runtime.readiness >/dev/null
+docker compose --env-file "$runtime_env" --env-file "$release_env" \
   -f "$compose" config --quiet
-docker compose --env-file /etc/hh-auth/runtime.env \
+docker compose --env-file "$runtime_env" --env-file "$release_env" \
   -f "$compose" up -d --wait --no-build
 
 # adjacent service isolation: the dedicated daemon must host only this stack.

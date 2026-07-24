@@ -22,35 +22,62 @@ services.
 
 ## Build and supply-chain gate
 
-Production Compose is image-only. Build and push the four local images
-separately, capture immutable registry digests, then scan those images plus
-Redis:
+Production Compose is image-only. Build and push all five local images,
+including the Redis ACL/bootstrap image, write their immutable digests to the
+exact release environment consumed by Compose, then scan every deployed image:
 
 ```sh
 set -eu
 export PYTHON_BASE_IMAGE='registry.example/python@sha256:<64-hex-digest>'
+export REDIS_BASE_IMAGE='registry.example/redis@sha256:<64-hex-digest>'
 export HH_IMAGE_REGISTRY='registry.example/hh'
 export HH_IMAGE_TAG='2026-07-24.1'
-ops/hh-auth-build-images.sh > /tmp/hh-auth-image-digests.env
-cat /tmp/hh-auth-image-digests.env
+export HH_RELEASE_ENV=/etc/hh-auth/release.env
+ops/hh-auth-build-images.sh
+cat /etc/hh-auth/release.env
 set -a
-. /tmp/hh-auth-image-digests.env
 . /etc/hh-auth/runtime.env
+. /etc/hh-auth/release.env
 set +a
 SBOM_OUTPUT_DIR=artifacts/sbom ops/hh-auth-security-gate.sh
 ```
 
 `syft` and `grype` are mandatory. The gate emits SPDX JSON and rejects high or
-critical vulnerabilities. `PYTHON_BASE_IMAGE`, `REDIS_IMAGE`,
+critical vulnerabilities. `PYTHON_BASE_IMAGE`, `REDIS_BASE_IMAGE`,
+`REDIS_IMAGE`,
 `HH_BROWSER_IMAGE`, `HH_GATEWAY_IMAGE`, `HH_ORCHESTRATOR_IMAGE`, and
 `HH_EGRESS_IMAGE` must all be digest references; mutable tags fail closed.
+The runtime environment is always sourced first and the generated release
+environment last, so a fresh immutable digest cannot be shadowed by stale
+runtime configuration.
 
 ## Dedicated daemon and secrets
 
-The service account must already have rootless Docker prerequisites. Start a
-separate daemon with distinct data, exec, and socket paths:
+Create a dedicated `hh-auth` service account with rootless Docker
+prerequisites. Run the installer from the repository as an administrator; it
+explicitly owns `/etc/hh-auth` and every mode-0600 config/secret file to that
+account:
 
 ```sh
+set -eu
+sudo useradd --create-home --shell /bin/bash hh-auth
+HH_SERVICE_USER=hh-auth HH_SERVICE_GROUP=hh-auth \
+  ops/hh-auth-install-config.sh
+sudo chown -R hh-auth:hh-auth /etc/hh-auth
+sudo chmod 0700 /etc/hh-auth
+sudo chmod 0600 /etc/hh-auth/runtime.env /etc/hh-auth/release.env \
+  /etc/hh-auth/redis-gateway-password \
+  /etc/hh-auth/redis-orchestrator-password \
+  /etc/hh-auth/gateway-cookie-key
+sudoedit /etc/hh-auth/runtime.env
+```
+
+Only `hh-auth` may read the directory, runtime/release environments, or
+secrets. The rootless daemon and Compose commands must run as that same
+account. Start a separate daemon with distinct data, exec, and socket paths:
+
+```sh
+sudo -iu hh-auth
 set -eu
 install -d -m 0700 "$HOME/.local/share/hh-auth-docker" \
   "$XDG_RUNTIME_DIR/hh-auth-docker"
@@ -65,22 +92,11 @@ docker info
 test -z "$(docker ps -aq)"
 ```
 
-Create distinct mode-0600 secrets. Copy
-`ops/hh-auth-runtime.env.example` to `/etc/hh-auth/runtime.env` and replace
-every placeholder:
-
-```sh
-sudo install -d -m 0700 /etc/hh-auth
-openssl rand -base64 48 | sudo tee /etc/hh-auth/redis-gateway-password >/dev/null
-openssl rand -base64 48 | sudo tee /etc/hh-auth/redis-orchestrator-password >/dev/null
-openssl rand -base64 48 | sudo tee /etc/hh-auth/gateway-cookie-key >/dev/null
-sudo chmod 0600 /etc/hh-auth/redis-gateway-password \
-  /etc/hh-auth/redis-orchestrator-password /etc/hh-auth/gateway-cookie-key
-```
-
 Redis disables the default user. Gateway and orchestrator use different ACL
 users, different secrets, the `hh:display:*` key prefix, and only the commands
-required by atomic Lua lifecycle operations.
+required by their own atomic Lua lifecycle operations. Its entrypoint is baked
+into the custom digest-scanned image; production Compose has no executable
+host bind mount.
 
 ## Image-only production deployment
 
@@ -91,13 +107,15 @@ set -eu
 cd /srv/hh-ai-agent
 set -a
 . /etc/hh-auth/runtime.env
+. /etc/hh-auth/release.env
 set +a
 export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"
-export PUBLIC_BASE_URL=https://accounts.example.com
 .venv/bin/python -m ops.hh_auth_runtime.readiness
 docker compose --env-file /etc/hh-auth/runtime.env \
+  --env-file /etc/hh-auth/release.env \
   -f ops/hh-auth-runtime.compose.yml config --quiet
 docker compose --env-file /etc/hh-auth/runtime.env \
+  --env-file /etc/hh-auth/release.env \
   -f ops/hh-auth-runtime.compose.yml up -d --wait --no-build
 ```
 
@@ -143,7 +161,8 @@ uses a certificate SPKI pin—this is not an OS CA trust claim. It selects
 portable Playwright Chromium when installed; set
 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` only when an explicit browser is required.
 The smoke covers top-level opening, one-time access replay rejection,
-cookie-backed reload/reopen, clean release, dropped-lease recovery, exact
+cookie-backed reload and reopening from the original spent-fragment application
+link, clean release, dropped-lease recovery, exact
 Origin, heartbeat, revoke/expiry closure, snapshot, and cleanup retry.
 
 ```sh
@@ -171,9 +190,9 @@ set -eu
 cd /srv/hh-ai-agent
 set -a
 . /etc/hh-auth/runtime.env
+. /etc/hh-auth/release.env
 set +a
 export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"
-export PUBLIC_BASE_URL=https://accounts.example.com
 .venv/bin/python -m ops.hh_auth_runtime.readiness
 SBOM_OUTPUT_DIR=/var/lib/hh-auth/sbom ops/hh-auth-security-gate.sh
 ops/hh-auth-release-gate.sh

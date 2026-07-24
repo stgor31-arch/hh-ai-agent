@@ -8,6 +8,7 @@ def test_runtime_artifacts_require_digest_pinned_images_and_security_gate():
     browser = (ROOT / "ops/hh-auth-browser/Dockerfile").read_text()
     orchestrator = (ROOT / "ops/hh-auth-orchestrator/Dockerfile").read_text()
     gateway = (ROOT / "ops/hh-auth-gateway/Dockerfile").read_text()
+    redis = (ROOT / "ops/hh-auth-redis/Dockerfile").read_text()
     compose = (ROOT / "ops/hh-auth-runtime.compose.yml").read_text()
     build = (ROOT / "ops/hh-auth-build-images.sh").read_text()
     gate = (ROOT / "ops/hh-auth-security-gate.sh").read_text()
@@ -15,12 +16,18 @@ def test_runtime_artifacts_require_digest_pinned_images_and_security_gate():
     for dockerfile in (browser, orchestrator, gateway):
         assert "ARG PYTHON_BASE_IMAGE" in dockerfile
         assert "FROM ${PYTHON_BASE_IMAGE}" in dockerfile
+    assert "ARG REDIS_BASE_IMAGE" in redis
+    assert "FROM ${REDIS_BASE_IMAGE}" in redis
+    assert "COPY ops/hh-auth-redis/entrypoint.sh" in redis
     assert "build:" not in compose
     assert "up -d --build" not in compose
     assert "up -d --wait --no-build" in (
         ROOT / "ops/hh-auth-release-gate.sh"
     ).read_text()
     assert "PYTHON_BASE_IMAGE" in build
+    assert "REDIS_BASE_IMAGE" in build
+    assert "build_and_report hh-auth-redis" in build
+    assert 'HH_RELEASE_ENV:-/etc/hh-auth/release.env' in build
     assert "${HH_BROWSER_IMAGE:?" in compose
     assert "syft" in gate
     assert "grype" in gate
@@ -47,6 +54,8 @@ def test_runtime_compose_isolates_app_from_authenticated_redis():
     assert "hh_redis_orchestrator_password" in gateway_store
     assert "gateway-redis" in gateway_store
     assert "orchestrator-redis" in gateway_store
+    assert "entrypoint:" not in gateway_store
+    assert "volumes:" not in gateway_store
     assert "app-orchestrator" not in compose
     assert '127.0.0.1:${HH_ORCHESTRATOR_PORT:-8099}:8099' in orchestrator
     assert "gateway-redis" not in orchestrator
@@ -68,11 +77,16 @@ def test_dedicated_daemon_release_gate_checks_exact_security_boundaries():
     ).read_text()
     release = (ROOT / "ops/hh-auth-release-gate.sh").read_text()
     deployment = (ROOT / "docs/hh-auth-deployment.md").read_text()
+    install = (ROOT / "ops/hh-auth-install-config.sh").read_text()
 
     assert "DOCKER_HOST" not in compose.split("environment:", 1)[0]
     assert "user gateway" in redis_entrypoint
     assert "user orchestrator" in redis_entrypoint
     assert "user default off" in redis_entrypoint
+    assert "+ttl" not in redis_entrypoint.split("--user gateway", 1)[1].split(
+        "--user orchestrator", 1
+    )[0]
+    assert "+hget" not in redis_entrypoint.split("--user orchestrator", 1)[1]
     for check in (
         "forced cleanup retry",
         "DNS policy",
@@ -84,6 +98,15 @@ def test_dedicated_daemon_release_gate_checks_exact_security_boundaries():
     ):
         assert check in release
     assert 'export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"' in release
+    assert '. "$runtime_env"' in release
+    assert '. "$release_env"' in release
+    assert release.index('. "$runtime_env"') < release.index('. "$release_env"')
+    assert '--env-file "$runtime_env"' in release
+    assert '--env-file "$release_env"' in release
+    assert "install -o \"$service_user\"" in install
+    assert "-m 0600" in install
+    assert "chown" in deployment
+    assert "/etc/hh-auth/release.env" in deployment
     gateway = (ROOT / "ops/hh_auth_runtime/gateway.py").read_text()
     orchestrator_api = (
         ROOT / "ops/hh_auth_runtime/orchestrator_api.py"

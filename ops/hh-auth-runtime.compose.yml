@@ -2,9 +2,6 @@ services:
   gateway-store:
     container_name: hh-gateway-store
     image: ${REDIS_IMAGE:?set digest-pinned Redis image}
-    entrypoint: ["/opt/hh/redis-entrypoint.sh"]
-    volumes:
-      - ./hh-auth-redis/entrypoint.sh:/opt/hh/redis-entrypoint.sh:ro
     secrets:
       - hh_redis_gateway_password
       - hh_redis_orchestrator_password

@@ -20,6 +20,7 @@ async def test_local_tls_display_smoke_is_machine_verifiable():
         "single_lease": True,
         "reload_resume": True,
         "reopen_resume": True,
+        "spent_original_link_resume": True,
         "dropped_browser_reconnect": True,
         "stale_lease_recovered": True,
         "revoked_socket_closed": True,

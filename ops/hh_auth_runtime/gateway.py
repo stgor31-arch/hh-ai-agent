@@ -24,7 +24,7 @@ from .gateway_store import (
 )
 
 
-COOKIE_NAME = "__Secure-hh_display"
+COOKIE_NAME = "__Host-hh_display"
 MAX_REDEEM_BODY = 2048
 COOKIE_VERSION = "v1"
 
@@ -152,8 +152,11 @@ if (!/^runtime-[A-Za-z0-9_]{1,96}$/.test(runtimeId)) {
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({access})
     }).then(r => {
-      if (!r.ok) throw new Error();
-      connect();
+      if (r.ok || r.status === 409 || r.status === 410) {
+        connect();
+        return;
+      }
+      throw new Error();
     }).catch(() => { status.textContent = "Unavailable."; });
 } else {
   connect();
@@ -227,7 +230,7 @@ if (!/^runtime-[A-Za-z0-9_]{1,96}$/.test(runtimeId)) {
             secure=True,
             httponly=True,
             samesite="strict",
-            path="/session/%s" % runtime_id,
+            path="/",
         )
         return _headers(response)
 
