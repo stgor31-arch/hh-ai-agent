@@ -9,13 +9,19 @@ def test_runtime_artifacts_require_digest_pinned_images_and_security_gate():
     orchestrator = (ROOT / "ops/hh-auth-orchestrator/Dockerfile").read_text()
     gateway = (ROOT / "ops/hh-auth-gateway/Dockerfile").read_text()
     compose = (ROOT / "ops/hh-auth-runtime.compose.yml").read_text()
+    build = (ROOT / "ops/hh-auth-build-images.sh").read_text()
     gate = (ROOT / "ops/hh-auth-security-gate.sh").read_text()
 
     for dockerfile in (browser, orchestrator, gateway):
         assert "ARG PYTHON_BASE_IMAGE" in dockerfile
         assert "FROM ${PYTHON_BASE_IMAGE}" in dockerfile
-    assert "PYTHON_BASE_IMAGE:?" in compose
-    assert "BROWSER_IMAGE:?" in compose
+    assert "build:" not in compose
+    assert "up -d --build" not in compose
+    assert "up -d --wait --no-build" in (
+        ROOT / "ops/hh-auth-release-gate.sh"
+    ).read_text()
+    assert "PYTHON_BASE_IMAGE" in build
+    assert "${HH_BROWSER_IMAGE:?" in compose
     assert "syft" in gate
     assert "grype" in gate
     for image in (
@@ -37,19 +43,73 @@ def test_runtime_compose_isolates_app_from_authenticated_redis():
         "\nnetworks:", 1
     )[0]
 
-    assert "hh_redis_password" in gateway_store
+    assert "hh_redis_gateway_password" in gateway_store
+    assert "hh_redis_orchestrator_password" in gateway_store
     assert "gateway-redis" in gateway_store
     assert "orchestrator-redis" in gateway_store
-    assert "app-orchestrator" not in gateway_store
-    assert "app-orchestrator" in orchestrator
+    assert "app-orchestrator" not in compose
+    assert '127.0.0.1:${HH_ORCHESTRATOR_PORT:-8099}:8099' in orchestrator
     assert "gateway-redis" not in orchestrator
     assert "WEB_CONCURRENCY: \"1\"" in orchestrator
+    assert '127.0.0.1:${HH_GATEWAY_PORT:-8443}:8443' in compose
     for limit in (
         "HH_EGRESS_MAX_CONNECTIONS",
         "HH_EGRESS_MAX_HEADER_BYTES",
+        "HH_EGRESS_MAX_HANDSHAKE_SECONDS",
         "HH_EGRESS_MAX_TUNNEL_SECONDS",
     ):
         assert limit in compose
+
+
+def test_dedicated_daemon_release_gate_checks_exact_security_boundaries():
+    compose = (ROOT / "ops/hh-auth-runtime.compose.yml").read_text()
+    redis_entrypoint = (
+        ROOT / "ops/hh-auth-redis/entrypoint.sh"
+    ).read_text()
+    release = (ROOT / "ops/hh-auth-release-gate.sh").read_text()
+    deployment = (ROOT / "docs/hh-auth-deployment.md").read_text()
+
+    assert "DOCKER_HOST" not in compose.split("environment:", 1)[0]
+    assert "user gateway" in redis_entrypoint
+    assert "user orchestrator" in redis_entrypoint
+    assert "user default off" in redis_entrypoint
+    for check in (
+        "forced cleanup retry",
+        "DNS policy",
+        "resource limits",
+        "network membership",
+        "Redis ACL",
+        "raw port",
+        "adjacent service",
+    ):
+        assert check in release
+    assert 'export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"' in release
+    gateway = (ROOT / "ops/hh_auth_runtime/gateway.py").read_text()
+    orchestrator_api = (
+        ROOT / "ops/hh_auth_runtime/orchestrator_api.py"
+    ).read_text()
+    for source in (gateway, orchestrator_api):
+        assert "socket_connect_timeout=" in source
+        assert "socket_timeout=" in source
+    assert "dedicated rootless HH Docker daemon" in deployment
+
+
+def test_all_long_running_services_have_real_healthchecks():
+    compose = (ROOT / "ops/hh-auth-runtime.compose.yml").read_text()
+    assert compose.count("healthcheck:") == 4
+    boundaries = (
+        ("gateway-store", "display-gateway"),
+        ("display-gateway", "egress-proxy"),
+        ("egress-proxy", "privileged-orchestrator"),
+        ("privileged-orchestrator", None),
+    )
+    for service, following in boundaries:
+        section = compose.split("  %s:" % service, 1)[1]
+        if following:
+            section = section.split("\n  %s:" % following, 1)[0]
+        else:
+            section = section.split("\nnetworks:", 1)[0]
+        assert "healthcheck:" in section
 
 
 def test_browser_processes_are_supervised_and_have_readiness_probe():

@@ -9,15 +9,11 @@ from app.security import canonical_https_origin
 
 
 _DIGEST = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
-_NETWORK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
-
-
 def validate_readiness(environment, root):
     root = Path(root)
     for name in (
-        "PYTHON_BASE_IMAGE",
         "REDIS_IMAGE",
-        "BROWSER_IMAGE",
+        "HH_BROWSER_IMAGE",
         "HH_GATEWAY_IMAGE",
         "HH_ORCHESTRATOR_IMAGE",
         "HH_EGRESS_IMAGE",
@@ -44,16 +40,37 @@ def validate_readiness(environment, root):
         or not engine_socket.endswith(".sock")
     ):
         raise ValueError("HH_ENGINE_SOCKET must be a dedicated absolute socket")
-    for name in ("HH_APP_CONTROL_NETWORK", "HH_PUBLIC_EDGE_NETWORK"):
-        if not _NETWORK.fullmatch(environment.get(name, "")):
-            raise ValueError("%s is invalid" % name)
-    password_file = environment.get("HH_REDIS_PASSWORD_FILE", "")
-    if not password_file.startswith("/"):
-        raise ValueError("HH_REDIS_PASSWORD_FILE must be absolute")
+    secret_values = []
+    for name in (
+        "HH_REDIS_GATEWAY_PASSWORD_FILE",
+        "HH_REDIS_ORCHESTRATOR_PASSWORD_FILE",
+        "HH_GATEWAY_COOKIE_KEY_FILE",
+    ):
+        path = Path(environment.get(name, ""))
+        try:
+            mode = path.stat().st_mode & 0o777
+            value = path.read_bytes().strip()
+        except (OSError, ValueError) as exc:
+            raise ValueError("%s secret file is unavailable" % name) from exc
+        if (
+            not path.is_absolute()
+            or path.is_symlink()
+            or not path.is_file()
+            or mode != 0o600
+            or len(value) < 32
+        ):
+            raise ValueError("%s secret must be strong and mode 0600" % name)
+        secret_values.append(value)
+    if len(set(secret_values)) != len(secret_values):
+        raise ValueError("runtime secrets must be distinct")
 
     compose = (root / "ops/hh-auth-runtime.compose.yml").read_text()
     engine = (root / "ops/hh_auth_runtime/engine.py").read_text()
     proxy = (root / "ops/hh_auth_runtime/egress_proxy.py").read_text()
+    redis_entrypoint = (
+        root / "ops/hh-auth-redis/entrypoint.sh"
+    ).read_text()
+    release_gate = (root / "ops/hh-auth-release-gate.sh").read_text()
     socket_lines = [
         line for line in compose.splitlines() if "HH_ENGINE_SOCKET" in line
     ]
@@ -64,6 +81,9 @@ def validate_readiness(environment, root):
         len(socket_lines) != 1
         or "HH_ENGINE_SOCKET" not in orchestrator_section
         or "/var/run/docker.sock" in compose
+        or "build:" in compose
+        or "app-orchestrator" in compose
+        or "127.0.0.1:${HH_ORCHESTRATOR_PORT:-8099}:8099" not in compose
     ):
         raise ValueError("Docker socket boundary is invalid")
     if (
@@ -71,15 +91,27 @@ def validate_readiness(environment, root):
         or "HH_BROWSER_PROXY=http://egress:8080" not in engine
         or "port != 443" not in proxy
         or "HH_EGRESS_MAX_CONNECTIONS" not in proxy
+        or "HH_EGRESS_MAX_HANDSHAKE_SECONDS" not in proxy
         or "is_link_local" not in (root / "ops/hh_auth_runtime/policy.py").read_text()
     ):
         raise ValueError("egress enforcement artifacts are incomplete")
+    if (
+        "user default off" not in redis_entrypoint
+        or "user gateway" not in redis_entrypoint
+        or "user orchestrator" not in redis_entrypoint
+        or compose.count("healthcheck:") != 4
+        or 'export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"'
+        not in release_gate
+    ):
+        raise ValueError("runtime release artifacts are incomplete")
     return {
         "digest_pins": True,
         "distinct_origins": True,
         "docker_socket_boundary": True,
         "egress_policy": True,
         "network_and_redis_boundary": True,
+        "secret_files": True,
+        "dedicated_daemon": True,
         "all_images_scanned_command": "ops/hh-auth-security-gate.sh",
         "local_tls_smoke_command": (
             ".venv/bin/python -m ops.hh_auth_runtime.smoke"

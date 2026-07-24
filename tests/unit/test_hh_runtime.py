@@ -58,11 +58,13 @@ async def test_gateway_access_token_is_single_use_expiring_and_independently_rev
         now + timedelta(minutes=15),
     )
 
-    grant = await registry.redeem(
+    grant = (
+        await registry.redeem(
         "runtime-1", "display-access-token-with-entropy", now
-    )
+        )
+    ).grant
     target = await registry.authorize("runtime-1", grant, now)
-    assert target.startswith("ws://browser-runtime-1:6080/")
+    assert target.target.startswith("ws://browser-runtime-1:6080/")
     with pytest.raises(GatewayTokenReplay):
         await registry.redeem(
             "runtime-1", "display-access-token-with-entropy", now
@@ -75,7 +77,9 @@ async def test_gateway_access_token_is_single_use_expiring_and_independently_rev
 
 @pytest.mark.asyncio
 async def test_gateway_allows_one_live_connection_and_revocation_invalidates_it():
-    registry = InMemoryGatewayRegistry(grant_factory=lambda: "grant")
+    registry = InMemoryGatewayRegistry(
+        grant_factory=lambda: "grant", lease_seconds=2
+    )
     now = datetime.now(timezone.utc)
     await registry.register(
         "runtime-1",
@@ -83,9 +87,10 @@ async def test_gateway_allows_one_live_connection_and_revocation_invalidates_it(
         "ws://browser-runtime-1:6080/websockify?token=internal",
         now + timedelta(minutes=1),
     )
-    grant = await registry.redeem(
+    redeemed = await registry.redeem(
         "runtime-1", "display-access-token-with-entropy", now
     )
+    grant = redeemed.grant
     await registry.acquire_connection("runtime-1", grant, "lease-1", now)
     with pytest.raises(Exception, match="already active"):
         await registry.acquire_connection("runtime-1", grant, "lease-2", now)
@@ -94,6 +99,40 @@ async def test_gateway_allows_one_live_connection_and_revocation_invalidates_it(
         await registry.validate_connection(
             "runtime-1", grant, "lease-1", now
         )
+
+
+@pytest.mark.asyncio
+async def test_gateway_lease_heartbeat_renews_and_crash_recovers_after_short_ttl():
+    registry = InMemoryGatewayRegistry(
+        grant_factory=lambda: "grant", lease_seconds=2
+    )
+    now = datetime.now(timezone.utc)
+    await registry.register(
+        "runtime-1",
+        "display-access-token-with-entropy",
+        "ws://browser-runtime-1:6080/websockify?token=internal",
+        now + timedelta(minutes=1),
+    )
+    grant = (
+        await registry.redeem(
+            "runtime-1", "display-access-token-with-entropy", now
+        )
+    ).grant
+    await registry.acquire_connection("runtime-1", grant, "lease-1", now)
+    await registry.renew_connection(
+        "runtime-1", grant, "lease-1", now + timedelta(seconds=1)
+    )
+    with pytest.raises(Exception, match="already active"):
+        await registry.acquire_connection(
+            "runtime-1", grant, "lease-2", now + timedelta(seconds=2)
+        )
+
+    resumed = await registry.acquire_connection(
+        "runtime-1", grant, "lease-2", now + timedelta(seconds=4)
+    )
+
+    assert resumed.target.startswith("ws://browser-runtime-1:6080/")
+    assert resumed.expires_at == now + timedelta(minutes=1)
 
 
 @pytest.mark.asyncio
@@ -118,6 +157,22 @@ async def test_redis_revoke_is_atomic_and_preserves_existing_ttl():
     assert "'lease_id', ''" in script
     assert "TTL" in script
     assert "EXPIRE" not in script
+
+
+@pytest.mark.asyncio
+async def test_redis_revalidates_target_returned_by_atomic_lease_script():
+    class Redis:
+        async def eval(self, *_args):
+            return [
+                b"ws://gateway-store:6379/control",
+                str(int((datetime.now(timezone.utc) + timedelta(minutes=1)).timestamp())),
+            ]
+
+    registry = RedisGatewayRegistry(Redis(), lease_seconds=2)
+    with pytest.raises(ValueError, match="display target"):
+        await registry.acquire_connection(
+            "runtime-1", "grant", "lease", datetime.now(timezone.utc)
+        )
 
 
 def test_runtime_ledger_locks_file_to_one_worker_and_sets_busy_timeout():
@@ -154,10 +209,12 @@ async def test_create_redeem_snapshot_destroy_and_hard_ttl_reaper_is_failure_iso
         expires_at=now + timedelta(seconds=1),
         now=now,
     )
-    grant = await registry.redeem(
+    grant = (
+        await registry.redeem(
         first.runtime_id, "display-access-token-with-entropy", now
-    )
-    assert await registry.authorize(first.runtime_id, grant, now)
+        )
+    ).grant
+    assert (await registry.authorize(first.runtime_id, grant, now)).target
     snapshot = await orchestrator.snapshot(first.runtime_id, now=now)
     assert snapshot["current_url"] == "https://hh.ru/applicant/resumes"
 
@@ -180,6 +237,52 @@ async def test_create_redeem_snapshot_destroy_and_hard_ttl_reaper_is_failure_iso
     result = await orchestrator.reap(now=now + timedelta(seconds=3))
     assert result == {"due": 1, "destroyed": 1, "pending": 0}
     assert ledger.get(first.runtime_id).status == "destroyed"
+
+
+@pytest.mark.asyncio
+async def test_destroy_and_reap_attempt_engine_when_gateway_revoke_hangs():
+    class HangingGateway(InMemoryGatewayRegistry):
+        async def revoke(self, runtime_id):
+            del runtime_id
+            await __import__("asyncio").Event().wait()
+
+        async def reap(self, now):
+            del now
+            await __import__("asyncio").Event().wait()
+
+    now = datetime.now(timezone.utc)
+    gateway = HangingGateway()
+    engine = InMemoryRuntimeEngine()
+    ledger = RuntimeLedger(":memory:")
+    orchestrator = PrivilegedOrchestrator(
+        engine,
+        gateway,
+        ledger,
+        public_display_origin="https://display.example.test",
+        runtime_id_factory=iter(("runtime-1", "runtime-2")).__next__,
+        access_token_factory=lambda: "display-access-token-with-entropy",
+        gateway_timeout=0.01,
+    )
+    for user, authorization in (
+        ("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+        ("dddddddd-dddd-4ddd-8ddd-dddddddddddd", "cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
+    ):
+        await orchestrator.create(
+            authorization_session_id=authorization,
+            user_id=user,
+            generation=1,
+            expires_at=now + timedelta(seconds=1),
+            now=now,
+        )
+
+    acknowledged = await orchestrator.destroy("runtime-1")
+    result = await orchestrator.reap(now=now + timedelta(seconds=2))
+
+    assert acknowledged is False
+    assert {"runtime-1", "runtime-2"} <= set(engine.destroyed)
+    assert result == {"due": 2, "destroyed": 0, "pending": 2}
+    assert ledger.get("runtime-1").status == "destroy_pending"
+    assert ledger.get("runtime-2").status == "destroy_pending"
 
 
 def test_docker_engine_launch_enforces_internal_network_and_hardening():

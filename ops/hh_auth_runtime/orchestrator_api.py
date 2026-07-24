@@ -99,6 +99,8 @@ def create_orchestrator_app(orchestrator, *, bearer_token, reap_interval=5):
 
     @app.get("/health", include_in_schema=False)
     async def health():
+        if not await orchestrator.health():
+            raise HTTPException(503, "unavailable")
         return Response(status_code=204)
 
     return app
@@ -120,9 +122,15 @@ def main():
         Path(password_path).read_text().strip() if password_path else None
     )
     redis = Redis.from_url(
-        os.environ["HH_GATEWAY_REDIS_URL"], password=password
+        os.environ["HH_GATEWAY_REDIS_URL"],
+        password=password,
+        socket_connect_timeout=float(
+            os.environ.get("HH_REDIS_CONNECT_TIMEOUT", "1")
+        ),
+        socket_timeout=float(os.environ.get("HH_REDIS_SOCKET_TIMEOUT", "1")),
     )
-    registry = RedisGatewayRegistry(redis)
+    store_timeout = float(os.environ.get("HH_GATEWAY_STORE_TIMEOUT", "1"))
+    registry = RedisGatewayRegistry(redis, operation_timeout=store_timeout)
     engine = DockerRuntimeEngine(
         browser_image=os.environ["HH_BROWSER_IMAGE"],
         gateway_container=os.environ.get(
@@ -137,6 +145,7 @@ def main():
         registry,
         RuntimeLedger(os.environ.get("HH_ORCHESTRATOR_DB", "/var/lib/hh/state.db")),
         public_display_origin=os.environ["HH_DISPLAY_PUBLIC_ORIGIN"],
+        gateway_timeout=store_timeout,
     )
     app = create_orchestrator_app(
         orchestrator, bearer_token=os.environ["HH_ORCHESTRATOR_TOKEN"]

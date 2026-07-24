@@ -8,11 +8,21 @@ from ops.hh_auth_runtime.readiness import validate_readiness
 ROOT = Path(__file__).parents[2]
 
 
-def _environment():
+def _environment(tmp_path):
+    gateway_password = tmp_path / "gateway-password"
+    orchestrator_password = tmp_path / "orchestrator-password"
+    cookie_key = tmp_path / "cookie-key"
+    for path, value in (
+        (gateway_password, "g" * 48),
+        (orchestrator_password, "o" * 48),
+        (cookie_key, "c" * 48),
+    ):
+        path.write_text(value)
+        path.chmod(0o600)
     return {
         "PYTHON_BASE_IMAGE": "registry/python@sha256:" + "a" * 64,
         "REDIS_IMAGE": "registry/redis@sha256:" + "b" * 64,
-        "BROWSER_IMAGE": "registry/browser@sha256:" + "c" * 64,
+        "HH_BROWSER_IMAGE": "registry/browser@sha256:" + "c" * 64,
         "HH_GATEWAY_IMAGE": "registry/gateway@sha256:" + "d" * 64,
         "HH_ORCHESTRATOR_IMAGE": "registry/orchestrator@sha256:" + "e" * 64,
         "HH_EGRESS_IMAGE": "registry/egress@sha256:" + "f" * 64,
@@ -21,14 +31,14 @@ def _environment():
         "HH_ORCHESTRATOR_TOKEN": "x" * 32,
         "DOCKER_GID": "991",
         "HH_ENGINE_SOCKET": "/run/user/1000/hh-auth-engine/docker.sock",
-        "HH_APP_CONTROL_NETWORK": "hh-app-control",
-        "HH_PUBLIC_EDGE_NETWORK": "hh-public-edge",
-        "HH_REDIS_PASSWORD_FILE": "/run/secrets/hh-redis-password",
+        "HH_REDIS_GATEWAY_PASSWORD_FILE": str(gateway_password),
+        "HH_REDIS_ORCHESTRATOR_PASSWORD_FILE": str(orchestrator_password),
+        "HH_GATEWAY_COOKIE_KEY_FILE": str(cookie_key),
     }
 
 
-def test_runtime_readiness_validates_digest_origins_and_socket_boundary():
-    result = validate_readiness(_environment(), ROOT)
+def test_runtime_readiness_validates_digest_origins_and_socket_boundary(tmp_path):
+    result = validate_readiness(_environment(tmp_path), ROOT)
 
     assert result["digest_pins"] is True
     assert result["distinct_origins"] is True
@@ -38,22 +48,42 @@ def test_runtime_readiness_validates_digest_origins_and_socket_boundary():
 
 
 @pytest.mark.parametrize(
-    "field,value",
+        "field,value",
     [
-        ("BROWSER_IMAGE", "registry/browser:latest"),
+        ("HH_BROWSER_IMAGE", "registry/browser:latest"),
         ("HH_DISPLAY_PUBLIC_ORIGIN", "http://display.example.test"),
         ("HH_ORCHESTRATOR_TOKEN", "short"),
     ],
 )
-def test_runtime_readiness_fails_closed(field, value):
-    environment = _environment()
+def test_runtime_readiness_fails_closed(field, value, tmp_path):
+    environment = _environment(tmp_path)
     environment[field] = value
     with pytest.raises(ValueError):
         validate_readiness(environment, ROOT)
 
 
-def test_runtime_readiness_rejects_same_app_and_display_origin():
-    environment = _environment()
+def test_runtime_readiness_rejects_same_app_and_display_origin(tmp_path):
+    environment = _environment(tmp_path)
     environment["PUBLIC_BASE_URL"] = environment["HH_DISPLAY_PUBLIC_ORIGIN"]
+    with pytest.raises(ValueError, match="distinct"):
+        validate_readiness(environment, ROOT)
+
+
+def test_runtime_readiness_rejects_weak_or_readable_secret(tmp_path):
+    environment = _environment(tmp_path)
+    secret = Path(environment["HH_REDIS_GATEWAY_PASSWORD_FILE"])
+    secret.write_text("short")
+    secret.chmod(0o644)
+
+    with pytest.raises(ValueError, match="secret"):
+        validate_readiness(environment, ROOT)
+
+
+def test_runtime_readiness_rejects_reused_runtime_secrets(tmp_path):
+    environment = _environment(tmp_path)
+    gateway = Path(environment["HH_REDIS_GATEWAY_PASSWORD_FILE"])
+    cookie = Path(environment["HH_GATEWAY_COOKIE_KEY_FILE"])
+    cookie.write_bytes(gateway.read_bytes())
+
     with pytest.raises(ValueError, match="distinct"):
         validate_readiness(environment, ROOT)

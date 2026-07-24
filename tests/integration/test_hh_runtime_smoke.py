@@ -8,14 +8,20 @@ async def test_local_tls_display_smoke_is_machine_verifiable():
     result = await run_local_tls_smoke()
 
     assert result == {
-        "tls_verified": True,
+        "http_client_ca_verified": True,
+        "browser_spki_pinned": True,
         "fake_hh_tls": True,
         "top_level_window": True,
         "csp_hardened": True,
         "origin_rejected": True,
-        "one_time_redeem": True,
+        "app_login_token_single_use": True,
+        "access_token_replay_rejected": True,
         "opaque_websocket": True,
         "single_lease": True,
+        "reload_resume": True,
+        "reopen_resume": True,
+        "dropped_browser_reconnect": True,
+        "stale_lease_recovered": True,
         "revoked_socket_closed": True,
         "expired_socket_closed": True,
         "snapshot": True,

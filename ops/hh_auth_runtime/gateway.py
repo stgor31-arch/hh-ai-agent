@@ -1,6 +1,8 @@
 """Public HTTPS gateway for one-time noVNC access and opaque WS relay."""
 
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -15,11 +17,16 @@ from fastapi.staticfiles import StaticFiles
 from app.hh_runtime_ids import is_valid_runtime_id
 from app.security import canonical_https_origin
 
-from .gateway_store import GatewayTokenUnavailable, RedisGatewayRegistry
+from .gateway_store import (
+    GatewayLeaseActive,
+    GatewayTokenUnavailable,
+    RedisGatewayRegistry,
+)
 
 
-COOKIE_NAME = "__Host-hh_display"
+COOKIE_NAME = "__Secure-hh_display"
 MAX_REDEEM_BODY = 2048
+COOKIE_VERSION = "v1"
 
 
 async def _read_capped(request, limit):
@@ -40,6 +47,38 @@ def _headers(response):
     return response
 
 
+def _cookie_key(value):
+    if isinstance(value, str):
+        value = value.encode("utf-8")
+    if not isinstance(value, bytes) or len(value) < 32:
+        raise ValueError("gateway cookie signing key is too short")
+    return value
+
+
+def _encode_display_cookie(key, runtime_id, grant, expires_at):
+    expiry = str(int(expires_at.timestamp()))
+    payload = ".".join((COOKIE_VERSION, runtime_id, expiry, grant))
+    signature = hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
+    return payload + "." + signature
+
+
+def _decode_display_cookie(key, value, runtime_id):
+    try:
+        version, cookie_runtime, expiry, grant, signature = value.split(".", 4)
+        payload = ".".join((version, cookie_runtime, expiry, grant))
+        expected = hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
+        if (
+            version != COOKIE_VERSION
+            or cookie_runtime != runtime_id
+            or not hmac.compare_digest(signature, expected)
+        ):
+            raise ValueError
+        expires_at = datetime.fromtimestamp(int(expiry), timezone.utc)
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("invalid display cookie") from exc
+    return grant, expires_at
+
+
 def create_gateway_app(
     registry,
     *,
@@ -47,11 +86,40 @@ def create_gateway_app(
     novnc_root=None,
     upstream_connector=None,
     revalidate_seconds=1.0,
+    store_timeout=1.0,
+    lease_wait_seconds=4.0,
+    cookie_signing_key=None,
     approved_https_ports=(443,),
 ):
     origin = canonical_https_origin(
         public_origin, approved_ports=approved_https_ports
     )
+    signing_key = _cookie_key(cookie_signing_key)
+    if (
+        store_timeout <= 0
+        or revalidate_seconds <= 0
+        or lease_wait_seconds <= 0
+    ):
+        raise ValueError("gateway timeouts must be positive")
+
+    async def store_call(awaitable):
+        return await asyncio.wait_for(awaitable, timeout=store_timeout)
+
+    async def acquire_connection(runtime_id, grant, lease_id, now):
+        deadline = asyncio.get_running_loop().time() + lease_wait_seconds
+        while True:
+            try:
+                return await store_call(
+                    registry.acquire_connection(
+                        runtime_id, grant, lease_id, now
+                    )
+                )
+            except GatewayLeaseActive:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise
+                await asyncio.sleep(min(revalidate_seconds, remaining))
+                now = datetime.now(timezone.utc)
     app = FastAPI(
         title="HH one-time display gateway",
         docs_url=None,
@@ -70,20 +138,25 @@ const status = document.querySelector("#status");
 const runtimeId = location.pathname.split("/").filter(Boolean).pop();
 const access = new URLSearchParams(location.hash.slice(1)).get("access");
 history.replaceState(null, "", location.pathname);
-if (!access || !/^runtime-[A-Za-z0-9_]{1,96}$/.test(runtimeId)) {
+const connect = () => {
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  new RFB(document.querySelector("#screen"),
+    scheme + "://" + location.host + location.pathname + "/ws");
+  status.remove();
+};
+if (!/^runtime-[A-Za-z0-9_]{1,96}$/.test(runtimeId)) {
   status.textContent = "Unavailable.";
-} else {
+} else if (access) {
   fetch(location.pathname + "/redeem", {
-    method: "POST", credentials: "same-origin",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({access})
-  }).then(r => {
-    if (!r.ok) throw new Error();
-    const scheme = location.protocol === "https:" ? "wss" : "ws";
-    new RFB(document.querySelector("#screen"),
-      scheme + "://" + location.host + "/ws/" + encodeURIComponent(runtimeId));
-    status.remove();
-  }).catch(() => { status.textContent = "Unavailable."; });
+      method: "POST", credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({access})
+    }).then(r => {
+      if (!r.ok) throw new Error();
+      connect();
+    }).catch(() => { status.textContent = "Unavailable."; });
+} else {
+  connect();
 }
 """
         response = Response(script, media_type="application/javascript")
@@ -123,9 +196,13 @@ if (!access || !/^runtime-[A-Za-z0-9_]{1,96}$/.test(runtimeId)) {
                 or not (20 <= len(access) <= 512)
             ):
                 raise ValueError
-            grant = await registry.redeem(
-                runtime_id, access, datetime.now(timezone.utc)
+            redeemed = await store_call(
+                registry.redeem(
+                    runtime_id, access, datetime.now(timezone.utc)
+                )
             )
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(503, "display session unavailable") from exc
         except GatewayTokenUnavailable as exc:
             raise HTTPException(410, "display session unavailable") from exc
         except (KeyError, TypeError, ValueError) as exc:
@@ -133,16 +210,28 @@ if (!access || !/^runtime-[A-Za-z0-9_]{1,96}$/.test(runtimeId)) {
         response = Response(status_code=204)
         response.set_cookie(
             COOKIE_NAME,
-            "%s.%s" % (runtime_id, grant),
-            max_age=15 * 60,
+            _encode_display_cookie(
+                signing_key,
+                runtime_id,
+                redeemed.grant,
+                redeemed.expires_at,
+            ),
+            max_age=max(
+                1,
+                int(
+                    (
+                        redeemed.expires_at - datetime.now(timezone.utc)
+                    ).total_seconds()
+                ),
+            ),
             secure=True,
             httponly=True,
             samesite="strict",
-            path="/",
+            path="/session/%s" % runtime_id,
         )
         return _headers(response)
 
-    @app.websocket("/ws/{runtime_id}")
+    @app.websocket("/session/{runtime_id}/ws")
     async def websocket_proxy(websocket: WebSocket, runtime_id: str):
         if (
             not is_valid_runtime_id(runtime_id)
@@ -153,12 +242,19 @@ if (!access || !/^runtime-[A-Za-z0-9_]{1,96}$/.test(runtimeId)) {
         cookie = websocket.cookies.get(COOKIE_NAME, "")
         lease_id = secrets.token_urlsafe(24)
         try:
-            cookie_runtime, grant = cookie.split(".", 1)
-            if cookie_runtime != runtime_id:
-                raise ValueError
-            target = await registry.acquire_connection(
-                runtime_id, grant, lease_id, datetime.now(timezone.utc)
+            grant, local_expiry = _decode_display_cookie(
+                signing_key, cookie, runtime_id
             )
+            current = datetime.now(timezone.utc)
+            if local_expiry <= current:
+                raise ValueError
+            authorization = await acquire_connection(
+                runtime_id, grant, lease_id, current
+            )
+            if int(authorization.expires_at.timestamp()) != int(
+                local_expiry.timestamp()
+            ):
+                raise ValueError
         except Exception:
             await websocket.close(code=4401)
             return
@@ -169,19 +265,40 @@ if (!access || !/^runtime-[A-Za-z0-9_]{1,96}$/.test(runtimeId)) {
                 connector_owner=upstream_connector is None,
             ) as session:
                 async with session.ws_connect(
-                    target, autoping=True, max_msg_size=2 * 1024 * 1024
+                    authorization.target,
+                    autoping=True,
+                    max_msg_size=2 * 1024 * 1024,
+                    timeout=min(
+                        store_timeout,
+                        max(
+                            0.1,
+                            (
+                                local_expiry - datetime.now(timezone.utc)
+                            ).total_seconds(),
+                        ),
+                    ),
                 ) as upstream:
 
                     async def connection_guard():
                         while True:
                             await asyncio.sleep(revalidate_seconds)
                             try:
-                                await registry.validate_connection(
-                                    runtime_id,
-                                    grant,
-                                    lease_id,
-                                    datetime.now(timezone.utc),
+                                current = datetime.now(timezone.utc)
+                                if current >= local_expiry:
+                                    raise ValueError
+                                renewed = await store_call(
+                                    registry.renew_connection(
+                                        runtime_id,
+                                        grant,
+                                        lease_id,
+                                        current,
+                                    )
                                 )
+                                if (
+                                    int(renewed.expires_at.timestamp())
+                                    != int(local_expiry.timestamp())
+                                ):
+                                    raise ValueError
                             except Exception:
                                 await websocket.close(code=4401)
                                 await upstream.close()
@@ -222,10 +339,19 @@ if (!access || !/^runtime-[A-Za-z0-9_]{1,96}$/.test(runtimeId)) {
                     await asyncio.gather(*pending, return_exceptions=True)
                     await asyncio.gather(*done, return_exceptions=True)
         finally:
-            await registry.release_connection(runtime_id, lease_id)
+            try:
+                await store_call(
+                    registry.release_connection(runtime_id, lease_id)
+                )
+            except Exception:
+                pass
 
     @app.get("/health", include_in_schema=False)
     async def health():
+        try:
+            await store_call(registry.health())
+        except Exception as exc:
+            raise HTTPException(503, "unavailable") from exc
         return Response(status_code=204)
 
     return app
@@ -240,11 +366,29 @@ def main():
         Path(password_path).read_text().strip() if password_path else None
     )
     redis = Redis.from_url(
-        os.environ["HH_GATEWAY_REDIS_URL"], password=password
+        os.environ["HH_GATEWAY_REDIS_URL"],
+        password=password,
+        socket_connect_timeout=float(
+            os.environ.get("HH_REDIS_CONNECT_TIMEOUT", "1")
+        ),
+        socket_timeout=float(os.environ.get("HH_REDIS_SOCKET_TIMEOUT", "1")),
     )
+    cookie_key = Path(os.environ["HH_GATEWAY_COOKIE_KEY_FILE"]).read_bytes()
+    store_timeout = float(os.environ.get("HH_GATEWAY_STORE_TIMEOUT", "1"))
     app = create_gateway_app(
-        RedisGatewayRegistry(redis),
+        RedisGatewayRegistry(
+            redis,
+            lease_seconds=float(
+                os.environ.get("HH_GATEWAY_LEASE_SECONDS", "3")
+            ),
+            operation_timeout=store_timeout,
+        ),
         public_origin=os.environ["HH_DISPLAY_PUBLIC_ORIGIN"],
+        cookie_signing_key=cookie_key,
+        store_timeout=store_timeout,
+        lease_wait_seconds=float(
+            os.environ.get("HH_GATEWAY_LEASE_WAIT_SECONDS", "4")
+        ),
     )
     uvicorn.run(app, host="0.0.0.0", port=8443, proxy_headers=True)
 

@@ -1,121 +1,150 @@
 # HH authorization deployment and release gates
 
-Apply Alembic through revision `0005_hh_destroy_outbox` before enabling HH
-authorization. The runtime is four separately deployed boundaries:
+Apply Alembic through `0005_hh_destroy_outbox` before enabling authorization.
+The trust boundary is one dedicated rootless HH Docker daemon containing only:
 
-1. the application is control-plane only and calls the authenticated private
-   orchestrator API;
-2. `privileged-orchestrator` is the only service with Docker Engine access and
-   implements create, snapshot, destroy, hard TTL, and durable retry;
-3. `display-gateway` redeems a one-time token, stores only its hash in Redis,
-   issues an HttpOnly grant, and relays opaque noVNC WebSocket bytes;
-4. `egress-proxy` is the only browser path to the Internet and permits CONNECT
-   port 443 only for the configured HH identity/static hostname allowlist.
-5. Redis is password-authenticated from a Docker secret and multi-homed onto
-   two isolated networks. The application network has no route to Redis.
+1. password/ACL-protected Redis;
+2. the public-display gateway;
+3. the HH-only egress proxy;
+4. the privileged orchestrator;
+5. ephemeral isolated browser containers.
 
-Raw VNC, CDP, browser control port 8765, Redis, the orchestrator, and the engine
-socket must never be published. The application must never join a per-runtime
-browser network or receive credentials, pixels, keyboard events, VNC, or CDP.
+The application and adjacent services stay outside this daemon. The application
+calls the authenticated orchestrator through a host-loopback published port.
+The reverse proxy terminates public TLS/WSS and forwards to the gateway's
+host-loopback port. Raw VNC, CDP, browser control, Redis, and the Docker socket
+are never published.
+
+The orchestrator controls only the dedicated rootless HH Docker daemon. Never
+give it `/var/run/docker.sock`, another service's daemon, or a general-purpose
+daemon. A compromise of the orchestrator must not grant control over adjacent
+services.
 
 ## Build and supply-chain gate
 
-Every base and deployed image is mandatory and digest-pinned. Build/push the
-four local images, resolve their registry digests, then scan those four plus
+Production Compose is image-only. Build and push the four local images
+separately, capture immutable registry digests, then scan those images plus
 Redis:
 
 ```sh
+set -eu
 export PYTHON_BASE_IMAGE='registry.example/python@sha256:<64-hex-digest>'
-docker build \
-  --build-arg PYTHON_BASE_IMAGE="$PYTHON_BASE_IMAGE" \
-  -f ops/hh-auth-browser/Dockerfile \
-  -t registry.example/hh-browser:release .
-docker push registry.example/hh-browser:release
-export HH_BROWSER_IMAGE='registry.example/hh-browser@sha256:<resolved-digest>'
-export HH_GATEWAY_IMAGE='registry.example/hh-auth-gateway@sha256:<resolved-digest>'
-export HH_ORCHESTRATOR_IMAGE='registry.example/hh-auth-orchestrator@sha256:<resolved-digest>'
-export HH_EGRESS_IMAGE='registry.example/hh-auth-egress@sha256:<resolved-digest>'
-export REDIS_IMAGE='registry.example/redis@sha256:<resolved-digest>'
+export HH_IMAGE_REGISTRY='registry.example/hh'
+export HH_IMAGE_TAG='2026-07-24.1'
+ops/hh-auth-build-images.sh > /tmp/hh-auth-image-digests.env
+cat /tmp/hh-auth-image-digests.env
+set -a
+. /tmp/hh-auth-image-digests.env
+. /etc/hh-auth/runtime.env
+set +a
 SBOM_OUTPUT_DIR=artifacts/sbom ops/hh-auth-security-gate.sh
 ```
 
-The security gate requires `syft` and `grype`, emits SPDX JSON, and fails on
-high-or-critical vulnerabilities. CI/release must not supply mutable tags to
-any base or deployed image variable.
+`syft` and `grype` are mandatory. The gate emits SPDX JSON and rejects high or
+critical vulnerabilities. `PYTHON_BASE_IMAGE`, `REDIS_IMAGE`,
+`HH_BROWSER_IMAGE`, `HH_GATEWAY_IMAGE`, `HH_ORCHESTRATOR_IMAGE`, and
+`HH_EGRESS_IMAGE` must all be digest references; mutable tags fail closed.
 
-## Runtime composition
+## Dedicated daemon and secrets
 
-Copy `ops/hh-auth-runtime.env.example` to a root-readable deployment secret
-file, create the Redis password secret, replace every placeholder, and validate
-before starting:
+The service account must already have rootless Docker prerequisites. Start a
+separate daemon with distinct data, exec, and socket paths:
+
+```sh
+set -eu
+install -d -m 0700 "$HOME/.local/share/hh-auth-docker" \
+  "$XDG_RUNTIME_DIR/hh-auth-docker"
+systemd-run --user --unit hh-auth-dockerd --property Restart=always \
+  dockerd-rootless.sh \
+  --host "unix://$XDG_RUNTIME_DIR/hh-auth-docker/docker.sock" \
+  --data-root "$HOME/.local/share/hh-auth-docker/data" \
+  --exec-root "$XDG_RUNTIME_DIR/hh-auth-docker/exec"
+export HH_ENGINE_SOCKET="$XDG_RUNTIME_DIR/hh-auth-docker/docker.sock"
+export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"
+docker info
+test -z "$(docker ps -aq)"
+```
+
+Create distinct mode-0600 secrets. Copy
+`ops/hh-auth-runtime.env.example` to `/etc/hh-auth/runtime.env` and replace
+every placeholder:
 
 ```sh
 sudo install -d -m 0700 /etc/hh-auth
-openssl rand -base64 48 | sudo tee /etc/hh-auth/redis-password >/dev/null
-sudo chmod 0600 /etc/hh-auth/redis-password
-docker compose --env-file /etc/hh-auth/runtime.env \
-  -f ops/hh-auth-runtime.compose.yml config --quiet
+openssl rand -base64 48 | sudo tee /etc/hh-auth/redis-gateway-password >/dev/null
+openssl rand -base64 48 | sudo tee /etc/hh-auth/redis-orchestrator-password >/dev/null
+openssl rand -base64 48 | sudo tee /etc/hh-auth/gateway-cookie-key >/dev/null
+sudo chmod 0600 /etc/hh-auth/redis-gateway-password \
+  /etc/hh-auth/redis-orchestrator-password /etc/hh-auth/gateway-cookie-key
+```
+
+Redis disables the default user. Gateway and orchestrator use different ACL
+users, different secrets, the `hh:display:*` key prefix, and only the commands
+required by atomic Lua lifecycle operations.
+
+## Image-only production deployment
+
+Every Docker and Compose command must target the dedicated socket:
+
+```sh
+set -eu
+cd /srv/hh-ai-agent
 set -a
 . /etc/hh-auth/runtime.env
 set +a
-PUBLIC_BASE_URL=https://accounts.example.com \
-  .venv/bin/python -m ops.hh_auth_runtime.readiness
+export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"
+export PUBLIC_BASE_URL=https://accounts.example.com
+.venv/bin/python -m ops.hh_auth_runtime.readiness
 docker compose --env-file /etc/hh-auth/runtime.env \
-  -f ops/hh-auth-runtime.compose.yml up -d --build --wait
+  -f ops/hh-auth-runtime.compose.yml config --quiet
+docker compose --env-file /etc/hh-auth/runtime.env \
+  -f ops/hh-auth-runtime.compose.yml up -d --wait --no-build
 ```
 
-`HH_APP_CONTROL_NETWORK` joins only the application and orchestrator.
-`gateway-redis` joins only gateway and Redis; `orchestrator-redis` joins only
-orchestrator and Redis. `HH_PUBLIC_EDGE_NETWORK` is shared only with the TLS
-reverse proxy.
-The reverse proxy must terminate HTTPS/WSS for `HH_DISPLAY_PUBLIC_ORIGIN`, set
-HSTS, and forward only to `display-gateway:8443`. The public display origin and
-application origin must be distinct.
+`hh-auth-gateway-redis` contains only gateway and Redis.
+`hh-auth-orchestrator-redis` contains only orchestrator and Redis. The
+application is on neither network. Gateway and orchestrator bind only
+`127.0.0.1:${HH_GATEWAY_PORT}` and
+`127.0.0.1:${HH_ORCHESTRATOR_PORT}` respectively. The reverse proxy forwards
+the distinct `HH_DISPLAY_PUBLIC_ORIGIN` to the gateway loopback port.
 
-Run the complete display stack on a dedicated rootless Docker daemon containing
-no unrelated workloads. `HH_ENGINE_SOCKET` must point to that daemon's private
-Unix socket; mounting `/var/run/docker.sock` is prohibited. Only
-`privileged-orchestrator` receives this socket, as `/run/hh-engine/docker.sock`,
-and its injected engine accepts only fixed create/snapshot/destroy operations.
-
-The orchestrator creates one `--internal` network per authorization, attaches
-only that browser plus the gateway and egress proxy, applies non-root,
-read-only, cap-drop, no-new-privileges, PID/CPU/memory/tmpfs controls, and never
-publishes a browser port. Chromium is forced to `http://egress:8080`; the proxy
-resolves each hostname itself and denies non-allowlisted names plus loopback,
-RFC1918, carrier-grade NAT, link-local, multicast, reserved, and metadata
-addresses. Any required new HH hostname must be reviewed and added explicitly
-to `HH_EGRESS_ALLOWLIST`; broad Internet suffixes are prohibited.
+Each authorization receives an internal network containing only its browser,
+gateway, and egress proxy. The browser is non-root, read-only, cap-dropped,
+no-new-privileges, PID/CPU/memory/tmpfs limited, and has no published port.
+Chromium is forced through `http://egress:8080`. The proxy resolves hosts
+itself, permits CONNECT port 443 only for the reviewed HH allowlist, rejects
+private/link-local/metadata answers, limits concurrent connections and
+aggregate headers, and applies one whole-handshake and one tunnel deadline.
 
 ## Application settings
 
 ```text
-HH_AUTH_ENABLED=true
-HH_DISPLAY_ORCHESTRATOR_URL=http://hh-privileged-orchestrator:8099
+HH_AUTH_ENABLED=false
+HH_DISPLAY_ORCHESTRATOR_URL=http://127.0.0.1:8099
 HH_DISPLAY_PUBLIC_BASE_URL=https://hh-display.example.com
-HH_DISPLAY_ORCHESTRATOR_TOKEN=<same random value as HH_ORCHESTRATOR_TOKEN>
+HH_DISPLAY_ORCHESTRATOR_TOKEN=<same value as HH_ORCHESTRATOR_TOKEN>
 HH_AUTH_MAX_GLOBAL_SESSIONS=4
 HH_AUTH_MAX_SESSIONS_PER_USER=1
 HH_LOGIN_TOKEN_RETENTION_SECONDS=86400
 HH_AUTH_CLEANUP_INTERVAL_SECONDS=60
 ```
 
-The application records `destroy_pending` transactionally for completed,
-failed, expired, revoked, disconnected, and suspended sessions. It retries
-until the orchestrator acknowledges the request. The orchestrator first
-revokes the independent gateway record, then destroys the container/network;
-its SQLite WAL outbox and hard TTL reaper continue after application or
-orchestrator restarts. The SQLite ledger holds an exclusive worker lock and
-the service must run with `WEB_CONCURRENCY=1`. One cleanup failure does not stop
-other runtimes.
+Keep `HH_AUTH_ENABLED=false` through all machine and human gates. Runtime
+cleanup attempts bounded Redis revocation and Docker destruction independently:
+a Redis stall leaves the durable outbox pending but cannot prevent browser and
+network destruction. SQLite WAL uses an exclusive single-worker lock and
+`WEB_CONCURRENCY=1`.
 
-## Machine-verifiable pre-release gates
+## Local machine-verifiable gates
 
-The local smoke creates a temporary CA, verifies TLS against that CA, runs the
-actual `create_app` and `create_gateway_app` factories, and drives installed
-Chrome through Playwright. It verifies the explicit top-level display tab,
-strict CSP/framing, exact WebSocket Origin, one live connection, opaque relay,
-active revoke/expiry closure, and idempotent destroy retry:
+The local smoke uses the actual `create_app`, orchestrator, and
+`create_gateway_app` paths. A generated CA verifies HTTP-client TLS. The browser
+uses a certificate SPKI pin—this is not an OS CA trust claim. It selects
+portable Playwright Chromium when installed; set
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE` only when an explicit browser is required.
+The smoke covers top-level opening, one-time access replay rejection,
+cookie-backed reload/reopen, clean release, dropped-lease recovery, exact
+Origin, heartbeat, revoke/expiry closure, snapshot, and cleanup retry.
 
 ```sh
 PYTHONPYCACHEPREFIX=/tmp/hh-auth-pyc \
@@ -127,16 +156,15 @@ TEST_DATABASE_URL=postgresql+asyncpg://hh_test_user@127.0.0.1:55432/hh_ai_agent_
   tests/unit/test_hh_runtime.py \
   tests/unit/test_hh_runtime_api.py \
   tests/unit/test_hh_runtime_artifacts.py \
+  tests/unit/test_hh_runtime_readiness.py \
   tests/integration/test_hh_runtime_smoke.py \
   tests/integration/test_hh_authorization.py \
   tests/integration/test_schema_constraints.py -q
 ```
 
-On the deployment host additionally verify image build/health, DNS policy,
-container limits, absence of published browser ports, expiry reaping, forced
-destroy retry, TLS/WSS headers, and adjacent-service isolation.
+## VPS and credential-dependent gates
 
-Exact fail-closed VPS gate (replace the two public URLs only):
+On the target VPS, run the scanner and exact fail-closed topology/runtime gate:
 
 ```sh
 set -eu
@@ -144,27 +172,23 @@ cd /srv/hh-ai-agent
 set -a
 . /etc/hh-auth/runtime.env
 set +a
+export DOCKER_HOST="unix://${HH_ENGINE_SOCKET#unix://}"
 export PUBLIC_BASE_URL=https://accounts.example.com
 .venv/bin/python -m ops.hh_auth_runtime.readiness
 SBOM_OUTPUT_DIR=/var/lib/hh-auth/sbom ops/hh-auth-security-gate.sh
-docker compose --env-file /etc/hh-auth/runtime.env \
-  -f ops/hh-auth-runtime.compose.yml config --quiet
-docker compose --env-file /etc/hh-auth/runtime.env \
-  -f ops/hh-auth-runtime.compose.yml up -d --build --wait
-docker inspect hh-display-gateway hh-egress-proxy \
-  hh-privileged-orchestrator --format '{{.Name}} {{.State.Health.Status}}'
-test -z "$(docker ps --filter label=hh.authorization.runtime \
-  --format '{{.Ports}}' | grep -v '^$' || true)"
+ops/hh-auth-release-gate.sh
 curl --fail --proto '=https' --tlsv1.2 \
   https://hh-display.example.com/health
 ```
 
-Do not enable `HH_AUTH_ENABLED=true` until all commands above pass and a human
-has completed one real HH login in the isolated top-level display tab, confirmed
-the app-side completion flow, then verified expiry closes the tab session and
-`docker ps --filter label=hh.authorization.runtime` returns no stale runtime.
+The release gate checks dedicated-daemon adjacent-service isolation, all four
+healthchecks, Redis ACL separation/default-user denial, DNS policy, static and
+per-runtime network membership, browser resource limits, raw-port isolation,
+and a forced cleanup failure followed by a convergent retry.
 
-The only intentionally remaining release gate is a user-assisted real HH.ru
-login with real credentials on the target VPS. Credentials and verification
-codes must be typed only into the isolated noVNC browser. They must never be
-entered into the application, orchestrator API, logs, tests, or support chat.
+Only after every command succeeds may a user perform one real HH.ru login.
+Credentials and verification codes are typed only into the isolated top-level
+display tab, never into the application, API, logs, tests, or support chat.
+Confirm app-side completion, cookie-backed display reload, hard expiry closure,
+and no stale `hh.authorization.runtime` containers. Then, and only then, set
+`HH_AUTH_ENABLED=true`.

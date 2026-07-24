@@ -1,93 +1,153 @@
 services:
   gateway-store:
-    image: ${REDIS_IMAGE:?set a digest-pinned Redis image}
-    command:
-      - sh
-      - -ec
-      - exec redis-server --save '' --appendonly yes --requirepass "$$(cat /run/secrets/hh_redis_password)"
-    secrets: [hh_redis_password]
+    container_name: hh-gateway-store
+    image: ${REDIS_IMAGE:?set digest-pinned Redis image}
+    entrypoint: ["/opt/hh/redis-entrypoint.sh"]
+    volumes:
+      - ./hh-auth-redis/entrypoint.sh:/opt/hh/redis-entrypoint.sh:ro
+    secrets:
+      - hh_redis_gateway_password
+      - hh_redis_orchestrator_password
     networks: [gateway-redis, orchestrator-redis]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    tmpfs: ["/data:rw,noexec,nosuid,nodev,size=64m"]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - REDISCLI_AUTH="$$(cat /run/secrets/hh_redis_orchestrator_password)" redis-cli --user orchestrator ping | grep -qx PONG
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
 
   display-gateway:
     container_name: hh-display-gateway
-    image: ${HH_GATEWAY_IMAGE:?set a digest-addressed built gateway image}
-    build:
-      context: ..
-      dockerfile: ops/hh-auth-gateway/Dockerfile
-      args:
-        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:?set a digest-pinned Python image}
+    image: ${HH_GATEWAY_IMAGE:?set digest-pinned gateway image}
     environment:
-      HH_GATEWAY_REDIS_URL: redis://gateway-store:6379/0
-      HH_REDIS_PASSWORD_FILE: /run/secrets/hh_redis_password
+      HH_GATEWAY_REDIS_URL: redis://gateway@gateway-store:6379/0
+      HH_REDIS_PASSWORD_FILE: /run/secrets/hh_redis_gateway_password
+      HH_GATEWAY_COOKIE_KEY_FILE: /run/secrets/hh_gateway_cookie_key
       HH_DISPLAY_PUBLIC_ORIGIN: ${HH_DISPLAY_PUBLIC_ORIGIN:?set HTTPS origin}
-    secrets: [hh_redis_password]
+      HH_REDIS_CONNECT_TIMEOUT: ${HH_REDIS_CONNECT_TIMEOUT:-1}
+      HH_REDIS_SOCKET_TIMEOUT: ${HH_REDIS_SOCKET_TIMEOUT:-1}
+      HH_GATEWAY_LEASE_SECONDS: ${HH_GATEWAY_LEASE_SECONDS:-3}
+      HH_GATEWAY_LEASE_WAIT_SECONDS: ${HH_GATEWAY_LEASE_WAIT_SECONDS:-4}
+      HH_GATEWAY_STORE_TIMEOUT: ${HH_GATEWAY_STORE_TIMEOUT:-1}
+    secrets:
+      - hh_redis_gateway_password
+      - hh_gateway_cookie_key
+    depends_on:
+      gateway-store:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${HH_GATEWAY_PORT:-8443}:8443"
     read_only: true
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m"]
-    networks: [gateway-redis, public-edge]
+    networks: [gateway-redis]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8443/health', timeout=2).read()"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
 
   egress-proxy:
     container_name: hh-egress-proxy
-    image: ${HH_EGRESS_IMAGE:?set a digest-addressed built egress image}
-    build:
-      context: ..
-      dockerfile: ops/hh-auth-egress/Dockerfile
-      args:
-        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:?set a digest-pinned Python image}
+    image: ${HH_EGRESS_IMAGE:?set digest-pinned egress image}
     environment:
       HH_EGRESS_ALLOWLIST: hh.ru,.hh.ru,hhcdn.ru,.hhcdn.ru,hhstatic.ru,.hhstatic.ru,hhcdn.io,.hhcdn.io
       HH_EGRESS_MAX_CONNECTIONS: ${HH_EGRESS_MAX_CONNECTIONS:-128}
       HH_EGRESS_MAX_HEADER_BYTES: ${HH_EGRESS_MAX_HEADER_BYTES:-16384}
+      HH_EGRESS_MAX_HANDSHAKE_SECONDS: ${HH_EGRESS_MAX_HANDSHAKE_SECONDS:-5}
       HH_EGRESS_MAX_TUNNEL_SECONDS: ${HH_EGRESS_MAX_TUNNEL_SECONDS:-900}
     read_only: true
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     networks: [egress-uplink]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket; s=socket.create_connection(('127.0.0.1',8080),2); s.close()"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
 
   privileged-orchestrator:
     container_name: hh-privileged-orchestrator
-    image: ${HH_ORCHESTRATOR_IMAGE:?set a digest-addressed built orchestrator image}
-    build:
-      context: ..
-      dockerfile: ops/hh-auth-orchestrator/Dockerfile
-      args:
-        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:?set a digest-pinned Python image}
+    image: ${HH_ORCHESTRATOR_IMAGE:?set digest-pinned orchestrator image}
     environment:
-      HH_BROWSER_IMAGE: ${BROWSER_IMAGE:?set a digest-pinned browser image}
-      HH_GATEWAY_REDIS_URL: redis://gateway-store:6379/0
-      HH_REDIS_PASSWORD_FILE: /run/secrets/hh_redis_password
+      HH_BROWSER_IMAGE: ${HH_BROWSER_IMAGE:?set digest-pinned browser image}
+      HH_GATEWAY_REDIS_URL: redis://orchestrator@gateway-store:6379/0
+      HH_REDIS_PASSWORD_FILE: /run/secrets/hh_redis_orchestrator_password
       HH_DISPLAY_PUBLIC_ORIGIN: ${HH_DISPLAY_PUBLIC_ORIGIN:?set HTTPS origin}
       HH_ORCHESTRATOR_TOKEN: ${HH_ORCHESTRATOR_TOKEN:?set at least 32 characters}
       HH_ORCHESTRATOR_DB: /var/lib/hh/state.db
       HH_GATEWAY_CONTAINER: hh-display-gateway
       HH_EGRESS_CONTAINER: hh-egress-proxy
+      HH_REDIS_CONNECT_TIMEOUT: ${HH_REDIS_CONNECT_TIMEOUT:-1}
+      HH_REDIS_SOCKET_TIMEOUT: ${HH_REDIS_SOCKET_TIMEOUT:-1}
+      HH_GATEWAY_STORE_TIMEOUT: ${HH_GATEWAY_STORE_TIMEOUT:-1}
       DOCKER_HOST: unix:///run/hh-engine/docker.sock
       WEB_CONCURRENCY: "1"
-    secrets: [hh_redis_password]
+    secrets: [hh_redis_orchestrator_password]
+    depends_on:
+      gateway-store:
+        condition: service_healthy
+      display-gateway:
+        condition: service_healthy
+      egress-proxy:
+        condition: service_healthy
     volumes:
       - ${HH_ENGINE_SOCKET:?set dedicated HH engine socket}:/run/hh-engine/docker.sock
       - orchestrator-state:/var/lib/hh
     group_add:
-      - ${DOCKER_GID:?set the host Docker socket group id}
-    networks: [orchestrator-redis, app-orchestrator]
+      - ${DOCKER_GID:?set dedicated daemon socket group id}
+    ports:
+      - "127.0.0.1:${HH_ORCHESTRATOR_PORT:-8099}:8099"
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m"]
+    networks: [orchestrator-redis]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8099/health', timeout=2).read()"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
 
 networks:
-  app-orchestrator:
-    internal: true
-    name: ${HH_APP_CONTROL_NETWORK:?set shared private app control network}
   gateway-redis:
     internal: true
+    name: hh-auth-gateway-redis
   orchestrator-redis:
     internal: true
-  public-edge:
-    external: true
-    name: ${HH_PUBLIC_EDGE_NETWORK:?set TLS proxy network}
-  egress-uplink: {}
+    name: hh-auth-orchestrator-redis
+  egress-uplink:
+    name: hh-auth-egress-uplink
 
 volumes:
   orchestrator-state: {}
 
 secrets:
-  hh_redis_password:
-    file: ${HH_REDIS_PASSWORD_FILE:?set Redis password secret file}
+  hh_redis_gateway_password:
+    file: ${HH_REDIS_GATEWAY_PASSWORD_FILE:?set gateway Redis password file}
+  hh_redis_orchestrator_password:
+    file: ${HH_REDIS_ORCHESTRATOR_PASSWORD_FILE:?set orchestrator Redis password file}
+  hh_gateway_cookie_key:
+    file: ${HH_GATEWAY_COOKIE_KEY_FILE:?set gateway cookie key file}

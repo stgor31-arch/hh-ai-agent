@@ -1,5 +1,6 @@
 """Privileged runtime orchestrator with durable destroy reconciliation."""
 
+import asyncio
 import fcntl
 import os
 import secrets
@@ -126,6 +127,9 @@ class RuntimeLedger:
         ).fetchone()
         return self._row(row) if row else None
 
+    def health(self):
+        return self._connection.execute("SELECT 1").fetchone()[0] == 1
+
     @staticmethod
     def _row(row):
         return RuntimeRow(
@@ -166,6 +170,9 @@ class InMemoryRuntimeEngine:
             raise RuntimeError("injected destroy failure")
         self.destroyed.append(runtime_id)
 
+    async def health(self):
+        return True
+
 
 class PrivilegedOrchestrator:
     """Own Docker lifecycle; the application receives metadata only."""
@@ -180,7 +187,10 @@ class PrivilegedOrchestrator:
         runtime_id_factory=None,
         access_token_factory=None,
         max_ttl=timedelta(minutes=15),
+        gateway_timeout=1.0,
     ):
+        if gateway_timeout <= 0:
+            raise ValueError("gateway_timeout must be positive")
         self._engine = engine
         self._gateway = gateway_registry
         self._ledger = ledger
@@ -192,6 +202,12 @@ class PrivilegedOrchestrator:
             lambda: secrets.token_urlsafe(32)
         )
         self._max_ttl = max_ttl
+        self._gateway_timeout = gateway_timeout
+
+    async def _gateway_call(self, awaitable):
+        return await asyncio.wait_for(
+            awaitable, timeout=self._gateway_timeout
+        )
 
     async def create(
         self,
@@ -217,12 +233,14 @@ class PrivilegedOrchestrator:
             endpoints = await self._engine.launch(
                 RuntimeLaunchRequest(runtime_id=runtime_id, expires_at=expiry)
             )
-            await self._gateway.register(
-                runtime_id, access_token, endpoints.display_target, expiry
+            await self._gateway_call(
+                self._gateway.register(
+                    runtime_id, access_token, endpoints.display_target, expiry
+                )
             )
         except Exception:
             self._ledger.mark_pending(runtime_id)
-            await self._attempt_destroy(runtime_id)
+            await self._cleanup(runtime_id)
             raise
         return OrchestratorHandle(
             runtime_id=runtime_id,
@@ -238,7 +256,7 @@ class PrivilegedOrchestrator:
         if row is None or row.status != "active" or row.expires_at <= current:
             if row is not None:
                 self._ledger.mark_pending(runtime_id)
-                await self._gateway.revoke(runtime_id)
+                await self._cleanup(runtime_id)
             raise KeyError("runtime unavailable")
         return await self._engine.snapshot(runtime_id)
 
@@ -246,34 +264,48 @@ class PrivilegedOrchestrator:
         if self._ledger.get(runtime_id) is None:
             return False
         self._ledger.mark_pending(runtime_id)
-        await self._gateway.revoke(runtime_id)
-        return await self._attempt_destroy(runtime_id)
+        return await self._cleanup(runtime_id)
 
-    async def _attempt_destroy(self, runtime_id):
+    async def _cleanup(self, runtime_id):
+        errors = []
+        try:
+            await self._gateway_call(self._gateway.revoke(runtime_id))
+        except Exception as exc:
+            errors.append("gateway revoke: %s" % exc)
         try:
             await self._engine.destroy(runtime_id)
         except Exception as exc:
-            self._ledger.fail(runtime_id, exc)
+            errors.append("engine destroy: %s" % exc)
+        if errors:
+            self._ledger.fail(runtime_id, "; ".join(errors))
             return False
         self._ledger.acknowledge(runtime_id)
         return True
 
     async def reap(self, *, now=None, limit=100):
         current = _utc(now or datetime.now(timezone.utc))
-        await self._gateway.reap(current)
+        try:
+            await self._gateway_call(self._gateway.reap(current))
+        except Exception:
+            pass
         due = self._ledger.due(current, limit)
         destroyed = 0
         for row in due:
             self._ledger.mark_pending(row.runtime_id)
-            try:
-                await self._gateway.revoke(row.runtime_id)
-            except Exception as exc:
-                self._ledger.fail(row.runtime_id, exc)
-                continue
-            if await self._attempt_destroy(row.runtime_id):
+            if await self._cleanup(row.runtime_id):
                 destroyed += 1
         return {
             "due": len(due),
             "destroyed": destroyed,
             "pending": len(due) - destroyed,
         }
+
+    async def health(self):
+        if not self._ledger.health():
+            return False
+        gateway, engine = await asyncio.gather(
+            self._gateway_call(self._gateway.health()),
+            self._engine.health(),
+            return_exceptions=True,
+        )
+        return gateway is True and engine is True

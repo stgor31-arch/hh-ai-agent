@@ -76,7 +76,9 @@ async def test_gateway_redeems_fragment_token_once_and_uses_httponly_grant_cooki
         now + timedelta(minutes=10),
     )
     app = create_gateway_app(
-        registry, public_origin="https://display.example.test"
+        registry,
+        public_origin="https://display.example.test",
+        cookie_signing_key=b"g" * 32,
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
@@ -96,8 +98,13 @@ async def test_gateway_redeems_fragment_token_once_and_uses_httponly_grant_cooki
             json={"access": "display-access-token-with-entropy"},
         )
         assert redeemed.status_code == 204
-        assert "__Host-hh_display=" in redeemed.headers["set-cookie"]
+        assert "__Secure-hh_display=" in redeemed.headers["set-cookie"]
         assert "HttpOnly" in redeemed.headers["set-cookie"]
+        assert "Path=/session/runtime-1" in redeemed.headers["set-cookie"]
+        client_script = await client.get("/assets/hh-display.js")
+        assert "if (access)" in client_script.text
+        assert "connect();" in client_script.text
+        assert 'location.pathname + "/ws"' in client_script.text
         replay = await client.post(
             "/session/runtime-1/redeem",
             headers={"Origin": "https://display.example.test"},
@@ -110,11 +117,12 @@ def test_gateway_rejects_sibling_same_site_websocket_origin_before_accept():
     app = create_gateway_app(
         InMemoryGatewayRegistry(),
         public_origin="https://display.example.test",
+        cookie_signing_key=b"g" * 32,
     )
     with TestClient(app) as client:
         with pytest.raises(WebSocketDisconnect) as denied:
             with client.websocket_connect(
-                "/ws/runtime-1",
+                "/session/runtime-1/ws",
                 headers={"Origin": "https://sibling.example.test"},
             ):
                 pass
@@ -234,3 +242,46 @@ async def test_egress_proxy_enforces_tunnel_duration_without_injecting_http_afte
 
     assert writer.output == b"HTTP/1.1 200 Connection Established\r\n\r\n"
     assert writer.closed and upstream_writer.closed
+
+
+@pytest.mark.asyncio
+async def test_egress_proxy_enforces_one_deadline_for_whole_handshake():
+    class Writer:
+        def __init__(self):
+            self.output = bytearray()
+            self.closed = False
+
+        def write(self, data):
+            self.output.extend(data)
+
+        async def drain(self):
+            return None
+
+        def is_closing(self):
+            return self.closed
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            return None
+
+    reader = asyncio.StreamReader()
+    writer = Writer()
+    proxy = HHEgressProxy(
+        EgressPolicy(("hh.ru", ".hh.ru")),
+        max_handshake_seconds=0.03,
+    )
+
+    async def slow_headers():
+        reader.feed_data(b"CONNECT api.hh.ru:443 HTTP/1.1\r\n")
+        await asyncio.sleep(0.02)
+        reader.feed_data(b"X-A: one\r\n")
+        await asyncio.sleep(0.02)
+        reader.feed_data(b"\r\n")
+
+    producer = asyncio.create_task(slow_headers())
+    await proxy.handle(reader, writer)
+    await producer
+
+    assert b"403 Forbidden" in writer.output

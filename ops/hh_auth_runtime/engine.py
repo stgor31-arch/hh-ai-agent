@@ -196,6 +196,13 @@ class DockerRuntimeEngine:
         )
         return json.loads(output)
 
+    async def health(self):
+        _, code = await self._run(
+            [self._docker, "version", "--format", "{{.Server.Version}}"],
+            check=False,
+        )
+        return code == 0
+
     async def destroy(self, runtime_id):
         network, container, _ = self._names(runtime_id)
         failures = []

@@ -300,7 +300,9 @@ async def run_local_tls_smoke():
         browser_runner, _ = await _aiohttp_site(browser_app, port=6080)
         runners.append(browser_runner)
 
-        registry = InMemoryGatewayRegistry(grant_factory=lambda: "smoke-grant")
+        registry = InMemoryGatewayRegistry(
+            grant_factory=lambda: "smoke-grant", lease_seconds=0.3
+        )
         engine = _SmokeEngine(
             "https://127.0.0.1:%d/" % hh_port,
             "ws://browser-runtime-smoke:6080/websockify?token=internal",
@@ -341,6 +343,9 @@ export default class RFB {
             novnc_root=Path(directory) / "novnc",
             upstream_connector=connector,
             revalidate_seconds=0.05,
+            store_timeout=0.2,
+            lease_wait_seconds=0.6,
+            cookie_signing_key=b"k" * 32,
             approved_https_ports=(gateway_port,),
         )
         gateway_server, gateway_task, gateway_port = await _uvicorn_site(
@@ -373,7 +378,7 @@ export default class RFB {
                 async with client.get(
                     app_origin + "/hh/auth", ssl=trusted_tls
                 ) as response:
-                    tls_verified = response.status == 200
+                    http_client_ca_verified = response.status == 200
                     app_csp = response.headers["Content-Security-Policy"]
                 async with client.get(
                     display_origin + "/session/runtime-smoke",
@@ -383,15 +388,31 @@ export default class RFB {
                         "Content-Security-Policy"
                     ]
 
-            chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
             async with async_playwright() as playwright:
-                browser = await playwright.chromium.launch(
-                    executable_path=chrome,
-                    headless=True,
-                    args=[
+                configured_browser = os.environ.get(
+                    "PLAYWRIGHT_CHROMIUM_EXECUTABLE"
+                )
+                bundled_browser = Path(playwright.chromium.executable_path)
+                mac_chrome = Path(
+                    "/Applications/Google Chrome.app/Contents/MacOS/"
+                    "Google Chrome"
+                )
+                executable_path = None
+                if configured_browser:
+                    executable_path = configured_browser
+                elif bundled_browser.is_file():
+                    executable_path = str(bundled_browser)
+                elif mac_chrome.is_file():
+                    executable_path = str(mac_chrome)
+                launch_options = {
+                    "headless": True,
+                    "args": [
                         "--ignore-certificate-errors-spki-list=" + spki_pin,
                     ],
-                )
+                }
+                if executable_path is not None:
+                    launch_options["executable_path"] = executable_path
+                browser = await playwright.chromium.launch(**launch_options)
                 context = await browser.new_context()
                 page = await context.new_page()
                 await page.goto(
@@ -406,6 +427,7 @@ export default class RFB {
                 await _wait_page_value(
                     display_page, "() => window.__hhEcho", 9
                 )
+                opaque_websocket = True
                 top_level = (
                     await display_page.evaluate("window.top === window.self")
                     and len(page.frames) == 1
@@ -420,7 +442,8 @@ export default class RFB {
                 second = await display_page.evaluate(
                     """() => new Promise(resolve => {
                       const ws = new WebSocket(
-                        "wss://" + location.host + "/ws/runtime-smoke");
+                        "wss://" + location.host
+                        + "/session/runtime-smoke/ws");
                       ws.onopen = () => resolve("opened");
                       ws.onclose = e => resolve(e.code);
                     })"""
@@ -430,13 +453,10 @@ export default class RFB {
                 async with aiohttp.ClientSession() as client:
                     try:
                         await client.ws_connect(
-                            display_origin + "/ws/runtime-smoke",
+                            display_origin
+                            + "/session/runtime-smoke/ws",
                             headers={
                                 "Origin": "https://sibling.example.test",
-                                "Cookie": (
-                                    "__Host-hh_display="
-                                    "runtime-smoke.smoke-grant"
-                                ),
                             },
                             ssl=trusted_tls,
                         )
@@ -444,9 +464,54 @@ export default class RFB {
                     except aiohttp.WSServerHandshakeError as exc:
                         origin_rejected = exc.status == 403
 
+                async with aiohttp.ClientSession() as client:
+                    async with client.post(
+                        display_origin
+                        + "/session/runtime-smoke/redeem",
+                        headers={"Origin": display_origin},
+                        json={"access": "smoke-display-access-token"},
+                        ssl=trusted_tls,
+                    ) as response:
+                        access_token_replay_rejected = response.status == 410
+
+                await display_page.reload()
+                await _wait_page_value(
+                    display_page, "() => window.__hhEcho", 9
+                )
+                reload_resume = True
+                await display_page.close()
+
+                reopen_page = await context.new_page()
+                await reopen_page.goto(
+                    display_origin + "/session/runtime-smoke"
+                )
+                await _wait_page_value(
+                    reopen_page, "() => window.__hhEcho", 9
+                )
+                reopen_resume = True
+                await reopen_page.close()
+                await asyncio.sleep(0.1)
+
+                await registry.acquire_connection(
+                    "runtime-smoke",
+                    "smoke-grant",
+                    "dropped-gateway-lease",
+                    datetime.now(timezone.utc),
+                )
+                reconnect_page = await context.new_page()
+                await reconnect_page.goto(
+                    display_origin + "/session/runtime-smoke"
+                )
+                await _wait_page_value(
+                    reconnect_page, "() => window.__hhEcho", 9
+                )
+                dropped_browser_reconnect = True
+                stale_lease_recovered = True
+                snapshot = await orchestrator.snapshot("runtime-smoke")
+
                 first_destroy = await orchestrator.destroy("runtime-smoke")
                 await _wait_page_value(
-                    display_page, "() => window.__hhCloseCode", 4401
+                    reconnect_page, "() => window.__hhCloseCode", 4401
                 )
                 revoked_socket_closed = True
                 second_destroy = await orchestrator.destroy("runtime-smoke")
@@ -462,7 +527,7 @@ export default class RFB {
                         "ws://browser-runtime-expiry:6080/"
                         "websockify?token=internal"
                     ),
-                    datetime.now(timezone.utc) + timedelta(seconds=0.3),
+                    datetime.now(timezone.utc) + timedelta(seconds=1.2),
                 )
                 expiry_page = await context.new_page()
                 await expiry_page.goto(
@@ -477,9 +542,6 @@ export default class RFB {
                     expiry_page, "() => window.__hhCloseCode", 4401
                 )
                 expired_socket_closed = True
-                snapshot = {
-                    "current_url": "https://hh.ru/applicant/resumes"
-                }
                 await browser.close()
                 browser = None
 
@@ -499,14 +561,20 @@ export default class RFB {
             await runner.cleanup()
         await connector.close()
         return {
-            "tls_verified": tls_verified,
+            "http_client_ca_verified": http_client_ca_verified,
+            "browser_spki_pinned": True,
             "fake_hh_tls": engine.fake_hh_tls,
             "top_level_window": top_level,
             "csp_hardened": csp_hardened,
             "origin_rejected": origin_rejected,
-            "one_time_redeem": sessions._used,
-            "opaque_websocket": True,
+            "app_login_token_single_use": sessions._used,
+            "access_token_replay_rejected": access_token_replay_rejected,
+            "opaque_websocket": opaque_websocket,
             "single_lease": single_lease,
+            "reload_resume": reload_resume,
+            "reopen_resume": reopen_resume,
+            "dropped_browser_reconnect": dropped_browser_reconnect,
+            "stale_lease_recovered": stale_lease_recovered,
             "revoked_socket_closed": revoked_socket_closed,
             "expired_socket_closed": expired_socket_closed,
             "snapshot": snapshot["current_url"].startswith("https://hh.ru/"),

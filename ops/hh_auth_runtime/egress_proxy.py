@@ -16,14 +16,21 @@ class HHEgressProxy:
         resolver=None,
         max_connections=128,
         max_header_bytes=16 * 1024,
+        max_handshake_seconds=5,
         max_tunnel_seconds=15 * 60,
     ):
-        if min(max_connections, max_header_bytes, max_tunnel_seconds) <= 0:
+        if min(
+            max_connections,
+            max_header_bytes,
+            max_handshake_seconds,
+            max_tunnel_seconds,
+        ) <= 0:
             raise ValueError("egress limits must be positive")
         self._policy = policy
         self._resolver = resolver or asyncio.get_running_loop().getaddrinfo
         self._connections = asyncio.Semaphore(max_connections)
         self._max_header_bytes = max_header_bytes
+        self._max_handshake_seconds = max_handshake_seconds
         self._max_tunnel_seconds = max_tunnel_seconds
 
     async def resolve_allowed(self, hostname, port):
@@ -47,27 +54,36 @@ class HHEgressProxy:
         try:
             await asyncio.wait_for(self._connections.acquire(), timeout=0.05)
             acquired = True
-            request_line = await asyncio.wait_for(reader.readline(), timeout=5)
-            if len(request_line) > 4096:
-                raise PermissionError("request line too long")
-            method, authority, version = request_line.decode("ascii").strip().split()
-            if method != "CONNECT" or version not in ("HTTP/1.0", "HTTP/1.1"):
-                raise PermissionError("CONNECT required")
-            parsed = urlsplit("//" + authority)
-            if not parsed.hostname or parsed.username or parsed.password:
-                raise PermissionError("invalid authority")
-            port = parsed.port or 443
-            header_bytes = 0
-            while True:
-                line = await asyncio.wait_for(reader.readline(), timeout=5)
-                if line in (b"\r\n", b"\n", b""):
-                    break
-                header_bytes += len(line)
-                if header_bytes > self._max_header_bytes:
-                    raise PermissionError("headers too large")
-            address = await self.resolve_allowed(parsed.hostname, port)
-            upstream_reader, upstream_writer = await asyncio.open_connection(
-                address, port
+
+            async def establish():
+                request_line = await reader.readline()
+                if len(request_line) > 4096:
+                    raise PermissionError("request line too long")
+                method, authority, version = (
+                    request_line.decode("ascii").strip().split()
+                )
+                if method != "CONNECT" or version not in (
+                    "HTTP/1.0",
+                    "HTTP/1.1",
+                ):
+                    raise PermissionError("CONNECT required")
+                parsed = urlsplit("//" + authority)
+                if not parsed.hostname or parsed.username or parsed.password:
+                    raise PermissionError("invalid authority")
+                port = parsed.port or 443
+                header_bytes = 0
+                while True:
+                    line = await reader.readline()
+                    if line in (b"\r\n", b"\n", b""):
+                        break
+                    header_bytes += len(line)
+                    if header_bytes > self._max_header_bytes:
+                        raise PermissionError("headers too large")
+                address = await self.resolve_allowed(parsed.hostname, port)
+                return await asyncio.open_connection(address, port)
+
+            upstream_reader, upstream_writer = await asyncio.wait_for(
+                establish(), timeout=self._max_handshake_seconds
             )
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
@@ -119,6 +135,9 @@ async def serve():
         max_connections=int(os.environ.get("HH_EGRESS_MAX_CONNECTIONS", "128")),
         max_header_bytes=int(
             os.environ.get("HH_EGRESS_MAX_HEADER_BYTES", str(16 * 1024))
+        ),
+        max_handshake_seconds=float(
+            os.environ.get("HH_EGRESS_MAX_HANDSHAKE_SECONDS", "5")
         ),
         max_tunnel_seconds=int(
             os.environ.get("HH_EGRESS_MAX_TUNNEL_SECONDS", str(15 * 60))
