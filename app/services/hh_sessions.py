@@ -153,6 +153,7 @@ def _serialize_storage_state(state_json: Any, *, require_resumable=False) -> byt
             raise HHSessionStateInvalid("storage state cookie sameSite is invalid")
         if require_resumable and not cookie["value"]:
             raise HHSessionStateInvalid("storage state cookie is empty")
+    canonical_origins = []
     for origin in origins:
         if set(origin) != {"origin", "localStorage"}:
             raise HHSessionStateInvalid("storage state origin is malformed")
@@ -181,7 +182,10 @@ def _serialize_storage_state(state_json: Any, *, require_resumable=False) -> byt
             )
         ):
             raise HHSessionStateInvalid("storage state origin is malformed")
-    normalized = {"cookies": cookies, "origins": origins}
+        canonical_origins.append(
+            {"origin": canonical, "localStorage": origin["localStorage"]}
+        )
+    normalized = {"cookies": cookies, "origins": canonical_origins}
     if require_resumable and not cookies:
         raise HHSessionStateInvalid("storage state has no HH session cookie")
     try:

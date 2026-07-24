@@ -14,7 +14,14 @@ _NETWORK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 
 def validate_readiness(environment, root):
     root = Path(root)
-    for name in ("PYTHON_BASE_IMAGE", "REDIS_IMAGE", "BROWSER_IMAGE"):
+    for name in (
+        "PYTHON_BASE_IMAGE",
+        "REDIS_IMAGE",
+        "BROWSER_IMAGE",
+        "HH_GATEWAY_IMAGE",
+        "HH_ORCHESTRATOR_IMAGE",
+        "HH_EGRESS_IMAGE",
+    ):
         if not _DIGEST.fullmatch(environment.get(name, "")):
             raise ValueError("%s must be digest-pinned" % name)
     display_origin = canonical_https_origin(
@@ -40,6 +47,9 @@ def validate_readiness(environment, root):
     for name in ("HH_APP_CONTROL_NETWORK", "HH_PUBLIC_EDGE_NETWORK"):
         if not _NETWORK.fullmatch(environment.get(name, "")):
             raise ValueError("%s is invalid" % name)
+    password_file = environment.get("HH_REDIS_PASSWORD_FILE", "")
+    if not password_file.startswith("/"):
+        raise ValueError("HH_REDIS_PASSWORD_FILE must be absolute")
 
     compose = (root / "ops/hh-auth-runtime.compose.yml").read_text()
     engine = (root / "ops/hh_auth_runtime/engine.py").read_text()
@@ -60,6 +70,7 @@ def validate_readiness(environment, root):
         '"create", "--internal"' not in engine
         or "HH_BROWSER_PROXY=http://egress:8080" not in engine
         or "port != 443" not in proxy
+        or "HH_EGRESS_MAX_CONNECTIONS" not in proxy
         or "is_link_local" not in (root / "ops/hh_auth_runtime/policy.py").read_text()
     ):
         raise ValueError("egress enforcement artifacts are incomplete")
@@ -68,6 +79,8 @@ def validate_readiness(environment, root):
         "distinct_origins": True,
         "docker_socket_boundary": True,
         "egress_policy": True,
+        "network_and_redis_boundary": True,
+        "all_images_scanned_command": "ops/hh-auth-security-gate.sh",
         "local_tls_smoke_command": (
             ".venv/bin/python -m ops.hh_auth_runtime.smoke"
         ),

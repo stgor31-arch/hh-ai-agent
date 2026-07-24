@@ -14,10 +14,16 @@ from app.services.hh_sessions import HHSessions
 from app.web.auth_routes import create_auth_router
 
 
-def create_app(hh_sessions=None, display_orchestrator=None) -> FastAPI:
+def create_app(
+    hh_sessions=None,
+    display_orchestrator=None,
+    *,
+    settings_override=None,
+    approved_https_ports=(443,),
+) -> FastAPI:
     """Create the web application without altering legacy entrypoints."""
 
-    settings = get_settings()
+    settings = settings_override or get_settings()
     orchestrator = display_orchestrator
     sessions = hh_sessions
     if sessions is None and settings.hh_auth_enabled:
@@ -74,6 +80,7 @@ def create_app(hh_sessions=None, display_orchestrator=None) -> FastAPI:
                     if settings.hh_auth_enabled
                     else None
                 ),
+                approved_https_ports=approved_https_ports,
             )
         )
 

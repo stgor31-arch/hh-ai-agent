@@ -5,6 +5,7 @@ import hmac
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel
@@ -112,7 +113,15 @@ def main():
     from .gateway_store import RedisGatewayRegistry
     from .orchestrator import PrivilegedOrchestrator, RuntimeLedger
 
-    redis = Redis.from_url(os.environ["HH_GATEWAY_REDIS_URL"])
+    if os.environ.get("WEB_CONCURRENCY", "1") != "1":
+        raise RuntimeError("privileged orchestrator requires exactly one worker")
+    password_path = os.environ.get("HH_REDIS_PASSWORD_FILE")
+    password = (
+        Path(password_path).read_text().strip() if password_path else None
+    )
+    redis = Redis.from_url(
+        os.environ["HH_GATEWAY_REDIS_URL"], password=password
+    )
     registry = RedisGatewayRegistry(redis)
     engine = DockerRuntimeEngine(
         browser_image=os.environ["HH_BROWSER_IMAGE"],

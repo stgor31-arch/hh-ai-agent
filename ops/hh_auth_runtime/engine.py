@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
+from app.hh_runtime_ids import require_runtime_id
+
 
 _DIGEST_IMAGE = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
 
@@ -42,6 +44,7 @@ class DockerRuntimeEngine:
 
     @staticmethod
     def _names(runtime_id):
+        require_runtime_id(runtime_id)
         suffix = runtime_id.removeprefix("runtime-")
         return (
             "hh-auth-%s" % runtime_id,
@@ -196,29 +199,76 @@ class DockerRuntimeEngine:
     async def destroy(self, runtime_id):
         network, container, _ = self._names(runtime_id)
         failures = []
-        commands = [
-            [self._docker, "rm", "--force", container],
+        container_ids, container_lookup = await self._run(
             [
                 self._docker,
-                "network",
-                "disconnect",
-                "--force",
-                network,
-                self._gateway,
+                "container",
+                "ls",
+                "--all",
+                "--quiet",
+                "--filter",
+                "name=^/%s$" % container,
             ],
-            [
-                self._docker,
-                "network",
-                "disconnect",
-                "--force",
-                network,
-                self._egress,
-            ],
-            [self._docker, "network", "rm", network],
-        ]
-        for command in commands:
-            _, code = await self._run(command, check=False)
+            check=False,
+        )
+        if container_lookup:
+            failures.append("inspect container")
+        elif container_ids:
+            _, code = await self._run(
+                [self._docker, "rm", "--force", container], check=False
+            )
             if code:
-                failures.append(" ".join(command[1:3]))
+                failures.append("rm container")
+
+        network_ids, network_lookup = await self._run(
+            [
+                self._docker,
+                "network",
+                "ls",
+                "--quiet",
+                "--filter",
+                "name=^%s$" % network,
+            ],
+            check=False,
+        )
+        if network_lookup:
+            failures.append("inspect network")
+        elif network_ids:
+            network_members, inspect_code = await self._run(
+                [
+                    self._docker,
+                    "network",
+                    "inspect",
+                    "--format",
+                    "{{range .Containers}}{{println .Name}}{{end}}",
+                    network,
+                ],
+                check=False,
+            )
+            if inspect_code:
+                failures.append("inspect network members")
+            else:
+                attached = set(network_members.splitlines())
+                for dependency in (self._gateway, self._egress):
+                    if dependency in attached:
+                        _, code = await self._run(
+                            [
+                                self._docker,
+                                "network",
+                                "disconnect",
+                                "--force",
+                                network,
+                                dependency,
+                            ],
+                            check=False,
+                        )
+                        if code:
+                            failures.append("disconnect %s" % dependency)
+                if not failures:
+                    _, code = await self._run(
+                        [self._docker, "network", "rm", network], check=False
+                    )
+                    if code:
+                        failures.append("rm network")
         if failures:
             raise RuntimeError("runtime cleanup incomplete: %s" % ", ".join(failures))

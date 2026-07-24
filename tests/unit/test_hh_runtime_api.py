@@ -3,6 +3,8 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
+from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from ops.hh_auth_runtime.egress_proxy import HHEgressProxy
 from ops.hh_auth_runtime.gateway import create_gateway_app
@@ -83,6 +85,11 @@ async def test_gateway_redeems_fragment_token_once_and_uses_httponly_grant_cooki
         landing = await client.get("/session/runtime-1")
         assert landing.status_code == 200
         assert "access=" not in landing.text
+        assert "<iframe" not in landing.text
+        assert "unsafe-inline" not in landing.headers["content-security-policy"]
+        assert "wss:" not in landing.headers["content-security-policy"]
+        assert "frame-ancestors 'none'" in landing.headers["content-security-policy"]
+        assert landing.headers["x-frame-options"] == "DENY"
         redeemed = await client.post(
             "/session/runtime-1/redeem",
             headers={"Origin": "https://display.example.test"},
@@ -97,6 +104,21 @@ async def test_gateway_redeems_fragment_token_once_and_uses_httponly_grant_cooki
             json={"access": "display-access-token-with-entropy"},
         )
         assert replay.status_code == 410
+
+
+def test_gateway_rejects_sibling_same_site_websocket_origin_before_accept():
+    app = create_gateway_app(
+        InMemoryGatewayRegistry(),
+        public_origin="https://display.example.test",
+    )
+    with TestClient(app) as client:
+        with pytest.raises(WebSocketDisconnect) as denied:
+            with client.websocket_connect(
+                "/ws/runtime-1",
+                headers={"Origin": "https://sibling.example.test"},
+            ):
+                pass
+        assert denied.value.code == 4403
 
 
 @pytest.mark.asyncio
@@ -118,3 +140,97 @@ async def test_egress_proxy_resolves_and_rejects_if_any_answer_is_not_public():
         await proxy.resolve_allowed("evil.example", 443)
     with pytest.raises(PermissionError):
         await proxy.resolve_allowed("api.hh.ru", 80)
+
+
+@pytest.mark.asyncio
+async def test_egress_proxy_rejects_aggregate_header_over_limit():
+    class Writer:
+        def __init__(self):
+            self.output = bytearray()
+            self.closed = False
+
+        def write(self, data):
+            self.output.extend(data)
+
+        async def drain(self):
+            return None
+
+        def is_closing(self):
+            return self.closed
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            return None
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(
+        b"CONNECT api.hh.ru:443 HTTP/1.1\r\n"
+        + b"X-A: " + b"a" * 40 + b"\r\n"
+        + b"X-B: " + b"b" * 40 + b"\r\n\r\n"
+    )
+    reader.feed_eof()
+    writer = Writer()
+    proxy = HHEgressProxy(
+        EgressPolicy(("hh.ru", ".hh.ru")),
+        max_connections=1,
+        max_header_bytes=64,
+        max_tunnel_seconds=1,
+    )
+
+    await proxy.handle(reader, writer)
+
+    assert b"403 Forbidden" in writer.output
+
+
+@pytest.mark.asyncio
+async def test_egress_proxy_enforces_tunnel_duration_without_injecting_http_after_connect(
+    monkeypatch,
+):
+    class Writer:
+        def __init__(self):
+            self.output = bytearray()
+            self.closed = False
+
+        def write(self, data):
+            self.output.extend(data)
+
+        async def drain(self):
+            return None
+
+        def is_closing(self):
+            return self.closed
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            return None
+
+    async def resolver(_host, _port, type=0):
+        del type
+        return [(2, 1, 6, "", ("93.184.216.34", 443))]
+
+    upstream_reader = asyncio.StreamReader()
+    upstream_writer = Writer()
+
+    async def open_connection(_address, _port):
+        return upstream_reader, upstream_writer
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"CONNECT api.hh.ru:443 HTTP/1.1\r\n\r\n")
+    writer = Writer()
+    proxy = HHEgressProxy(
+        EgressPolicy(("hh.ru", ".hh.ru")),
+        resolver=resolver,
+        max_connections=1,
+        max_header_bytes=64,
+        max_tunnel_seconds=0.01,
+    )
+
+    await proxy.handle(reader, writer)
+
+    assert writer.output == b"HTTP/1.1 200 Connection Established\r\n\r\n"
+    assert writer.closed and upstream_writer.closed

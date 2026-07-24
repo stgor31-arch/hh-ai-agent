@@ -1,5 +1,7 @@
 """Privileged runtime orchestrator with durable destroy reconciliation."""
 
+import fcntl
+import os
 import secrets
 import sqlite3
 import uuid
@@ -36,8 +38,23 @@ class RuntimeLedger:
     """SQLite WAL outbox surviving orchestrator restarts."""
 
     def __init__(self, path):
-        self._connection = sqlite3.connect(path)
+        self._lock_fd = None
+        if str(path) != ":memory:":
+            lock_path = str(path) + ".worker.lock"
+            self._lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(
+                    self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB
+                )
+            except BlockingIOError as exc:
+                os.close(self._lock_fd)
+                self._lock_fd = None
+                raise RuntimeError(
+                    "orchestrator ledger already has an active worker"
+                ) from exc
+        self._connection = sqlite3.connect(path, timeout=5)
         self._connection.row_factory = sqlite3.Row
+        self._connection.execute("PRAGMA busy_timeout=5000")
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute(
             """
@@ -51,6 +68,13 @@ class RuntimeLedger:
             """
         )
         self._connection.commit()
+
+    def close(self):
+        self._connection.close()
+        if self._lock_fd is not None:
+            fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            os.close(self._lock_fd)
+            self._lock_fd = None
 
     def add(self, runtime_id, expires_at):
         self._connection.execute(

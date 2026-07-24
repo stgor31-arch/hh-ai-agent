@@ -5,7 +5,6 @@ display gateway.  This client handles lifecycle metadata and the final browser
 snapshot only; it never proxies VNC/CDP traffic.
 """
 
-import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -15,9 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from app.security import canonical_https_origin
-
-
-_RUNTIME_ID = re.compile(r"[A-Za-z0-9_-]{1,128}$")
+from app.hh_runtime_ids import is_valid_runtime_id
 
 
 @dataclass(frozen=True)
@@ -116,9 +113,9 @@ class HTTPDisplayOrchestrator:
         payload = response.json()
         runtime_id = payload.get("runtime_id")
         display_url = payload.get("display_url")
-        if not isinstance(runtime_id, str) or not _RUNTIME_ID.fullmatch(runtime_id):
+        if not is_valid_runtime_id(runtime_id):
             raise ValueError("orchestrator returned an invalid runtime ID")
-        self._validate_display_url(display_url)
+        self._validate_display_url(runtime_id, display_url)
         return DisplaySessionHandle(
             runtime_id=runtime_id,
             display_url=display_url,
@@ -163,10 +160,10 @@ class HTTPDisplayOrchestrator:
             await self._client.aclose()
 
     def _validate_runtime_id(self, runtime_id):
-        if not isinstance(runtime_id, str) or not _RUNTIME_ID.fullmatch(runtime_id):
+        if not is_valid_runtime_id(runtime_id):
             raise ValueError("invalid runtime ID")
 
-    def _validate_display_url(self, display_url):
+    def _validate_display_url(self, runtime_id, display_url):
         if not isinstance(display_url, str):
             raise ValueError("orchestrator returned an invalid display URL")
         parts = urlsplit(display_url)
@@ -176,7 +173,7 @@ class HTTPDisplayOrchestrator:
         fragment = parse_qs(parts.fragment, strict_parsing=True)
         if (
             origin != self._display_origin
-            or not parts.path.startswith("/session/")
+            or parts.path != "/session/%s" % runtime_id
             or parts.query
             or set(fragment) != {"access"}
             or len(fragment["access"]) != 1

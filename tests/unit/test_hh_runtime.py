@@ -1,4 +1,5 @@
 import ipaddress
+import tempfile
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -8,6 +9,7 @@ from ops.hh_auth_runtime.gateway_store import (
     GatewayTokenExpired,
     GatewayTokenReplay,
     InMemoryGatewayRegistry,
+    RedisGatewayRegistry,
 )
 from ops.hh_auth_runtime.orchestrator import (
     InMemoryRuntimeEngine,
@@ -69,6 +71,65 @@ async def test_gateway_access_token_is_single_use_expiring_and_independently_rev
     await registry.revoke("runtime-1")
     with pytest.raises(GatewayTokenExpired):
         await registry.authorize("runtime-1", grant, now)
+
+
+@pytest.mark.asyncio
+async def test_gateway_allows_one_live_connection_and_revocation_invalidates_it():
+    registry = InMemoryGatewayRegistry(grant_factory=lambda: "grant")
+    now = datetime.now(timezone.utc)
+    await registry.register(
+        "runtime-1",
+        "display-access-token-with-entropy",
+        "ws://browser-runtime-1:6080/websockify?token=internal",
+        now + timedelta(minutes=1),
+    )
+    grant = await registry.redeem(
+        "runtime-1", "display-access-token-with-entropy", now
+    )
+    await registry.acquire_connection("runtime-1", grant, "lease-1", now)
+    with pytest.raises(Exception, match="already active"):
+        await registry.acquire_connection("runtime-1", grant, "lease-2", now)
+    await registry.revoke("runtime-1")
+    with pytest.raises(GatewayTokenExpired):
+        await registry.validate_connection(
+            "runtime-1", grant, "lease-1", now
+        )
+
+
+@pytest.mark.asyncio
+async def test_redis_revoke_is_atomic_and_preserves_existing_ttl():
+    class Redis:
+        def __init__(self):
+            self.calls = []
+
+        async def eval(self, *args):
+            self.calls.append(args)
+            return 120
+
+    redis = Redis()
+    registry = RedisGatewayRegistry(redis)
+
+    await registry.revoke("runtime-1")
+
+    assert len(redis.calls) == 1
+    script, key_count, key = redis.calls[0]
+    assert key_count == 1 and key == "hh:display:runtime-1"
+    assert "'revoked', '1'" in script
+    assert "'lease_id', ''" in script
+    assert "TTL" in script
+    assert "EXPIRE" not in script
+
+
+def test_runtime_ledger_locks_file_to_one_worker_and_sets_busy_timeout():
+    with tempfile.TemporaryDirectory() as directory:
+        path = "%s/state.db" % directory
+        first = RuntimeLedger(path)
+        assert first._connection.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        with pytest.raises(RuntimeError, match="active worker"):
+            RuntimeLedger(path)
+        first.close()
+        replacement = RuntimeLedger(path)
+        replacement.close()
 
 
 @pytest.mark.asyncio
@@ -155,3 +216,44 @@ def test_docker_engine_launch_enforces_internal_network_and_hardening():
         for row in connect_rows
     )
     compile(engine.snapshot_program(), "<snapshot-program>", "exec")
+
+
+@pytest.mark.asyncio
+async def test_docker_destroy_treats_not_found_as_success_and_retries_partial_cleanup():
+    engine = DockerRuntimeEngine(
+        browser_image="registry.example/hh-browser@sha256:" + "a" * 64,
+        gateway_container="hh-display-gateway",
+        egress_proxy_container="hh-egress-proxy",
+    )
+    calls = []
+    first_network_remove = True
+    network_exists = True
+    attached = {"hh-display-gateway", "hh-egress-proxy"}
+
+    async def fake_run(command, check=True):
+        nonlocal first_network_remove, network_exists
+        del check
+        calls.append(command)
+        if command[1:3] == ["container", "ls"]:
+            return "", 0
+        if command[1:3] == ["network", "ls"]:
+            return ("network-id" if network_exists else ""), 0
+        if command[1:3] == ["network", "inspect"]:
+            return "\n".join(sorted(attached)), 0
+        if command[1:3] == ["network", "disconnect"]:
+            attached.discard(command[-1])
+            return "", 0
+        if command[1:3] == ["network", "rm"] and first_network_remove:
+            first_network_remove = False
+            return "", 1
+        if command[1:3] == ["network", "rm"]:
+            network_exists = False
+            return "", 0
+        return "", 0
+
+    engine._run = fake_run
+    with pytest.raises(RuntimeError, match="cleanup incomplete"):
+        await engine.destroy("runtime-1")
+    await engine.destroy("runtime-1")
+    await engine.destroy("runtime-1")
+    assert sum(command[1:3] == ["network", "rm"] for command in calls) == 2

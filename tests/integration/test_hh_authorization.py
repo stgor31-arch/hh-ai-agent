@@ -32,6 +32,7 @@ from app.services.hh_sessions import (
     HHCaptchaRequired,
     HHSessionStateInvalid,
     HHSessions,
+    _serialize_storage_state,
 )
 from app.web.auth_routes import create_auth_router
 from fastapi import FastAPI
@@ -49,6 +50,18 @@ def _test_database_url():
     if not (make_url(url).database or "").endswith("_test"):
         pytest.fail("TEST_DATABASE_URL must name a database ending in _test", pytrace=False)
     return url
+
+
+def test_storage_state_persists_canonical_playwright_origins():
+    encoded = _serialize_storage_state(
+        {
+            "cookies": [],
+            "origins": [
+                {"origin": "https://HH.RU:443", "localStorage": []}
+            ],
+        }
+    )
+    assert json.loads(encoded)["origins"][0]["origin"] == "https://hh.ru"
 
 
 @pytest_asyncio.fixture
@@ -890,6 +903,11 @@ async def test_protected_web_exchange_blocks_replay_idor_and_csrf_and_disables_c
         assert landing.headers["cache-control"] == "no-store"
         assert landing.headers["referrer-policy"] == "no-referrer"
         assert "frame-ancestors 'none'" in landing.headers["content-security-policy"]
+        assert "<iframe" not in landing.text
+        assert 'target="_blank"' in landing.text
+        assert 'rel="noopener noreferrer"' in landing.text
+        assert "unsafe-inline" not in landing.headers["content-security-policy"]
+        assert "frame-src 'none'" in landing.headers["content-security-policy"]
 
         wrong_origin = await client.post(
             "/hh/auth/exchange",

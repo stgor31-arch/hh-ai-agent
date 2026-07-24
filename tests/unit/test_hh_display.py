@@ -24,7 +24,7 @@ async def test_private_orchestrator_client_returns_only_canonical_public_display
             json={
                 "runtime_id": "runtime-123",
                 "display_url": (
-                    "https://display.example.test/session/opaque"
+                    "https://display.example.test/session/runtime-123"
                     "#access=one-time-display-secret"
                 ),
             },

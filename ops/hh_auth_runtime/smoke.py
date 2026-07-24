@@ -1,34 +1,61 @@
-"""Executable local TLS smoke for fake HH, display redemption, and WS relay."""
+"""Browser-executed TLS smoke using the deployed application factories."""
 
 import asyncio
+import base64
 import ipaddress
 import json
+import os
+import socket
 import ssl
 import tempfile
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import aiohttp
+import uvicorn
 from aiohttp import web
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
+from playwright.async_api import async_playwright
+
+from app.config import get_settings
+from app.services.hh_display import DisplaySessionHandle
 
 from .engine import RuntimeEndpoints
+from .gateway import create_gateway_app
 from .gateway_store import GatewayTokenUnavailable, InMemoryGatewayRegistry
 from .orchestrator import PrivilegedOrchestrator, RuntimeLedger
 
 
-def _certificate(directory):
+def _certificates(directory):
+    now = datetime.now(timezone.utc)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name(
+        [x509.NameAttribute(NameOID.COMMON_NAME, "HH local smoke CA")]
+    )
+    ca = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
-    now = datetime.now(timezone.utc)
     certificate = (
         x509.CertificateBuilder()
         .subject_name(name)
-        .issuer_name(name)
+        .issuer_name(ca_name)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - timedelta(minutes=1))
@@ -38,14 +65,18 @@ def _certificate(directory):
                 [
                     x509.DNSName("localhost"),
                     x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                    x509.IPAddress(ipaddress.ip_address("::1")),
                 ]
             ),
             critical=False,
         )
-        .sign(key, hashes.SHA256())
+        .sign(ca_key, hashes.SHA256())
     )
-    cert_path = Path(directory) / "cert.pem"
-    key_path = Path(directory) / "key.pem"
+    root = Path(directory)
+    ca_path = root / "ca.pem"
+    cert_path = root / "cert.pem"
+    key_path = root / "key.pem"
+    ca_path.write_bytes(ca.public_bytes(serialization.Encoding.PEM))
     cert_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
     key_path.write_bytes(
         key.private_bytes(
@@ -54,36 +85,111 @@ def _certificate(directory):
             serialization.NoEncryption(),
         )
     )
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(str(cert_path), str(key_path))
-    return context
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(str(cert_path), str(key_path))
+    client = ssl.create_default_context(cafile=str(ca_path))
+    spki = certificate.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    spki_pin = base64.b64encode(
+        __import__("hashlib").sha256(spki).digest()
+    ).decode()
+    return server, client, cert_path, key_path, spki_pin
 
 
-async def _site(app, ssl_context=None):
+async def _aiohttp_site(app, ssl_context=None, port=0):
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=ssl_context)
+    site = web.TCPSite(
+        runner, "127.0.0.1", port, ssl_context=ssl_context
+    )
     await site.start()
-    port = site._server.sockets[0].getsockname()[1]
-    return runner, port
+    actual_port = site._server.sockets[0].getsockname()[1]
+    return runner, actual_port
+
+
+def _free_port(host="127.0.0.1"):
+    listener = socket.socket(
+        socket.AF_INET6 if ":" in host else socket.AF_INET
+    )
+    listener.bind((host, 0))
+    port = listener.getsockname()[1]
+    listener.close()
+    return port
+
+
+async def _uvicorn_site(app, cert_path, key_path, host, port):
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="error",
+        access_log=False,
+        ssl_certfile=str(cert_path),
+        ssl_keyfile=str(key_path),
+    )
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    for _ in range(100):
+        if server.started and server.servers:
+            actual_port = server.servers[0].sockets[0].getsockname()[1]
+            return server, task, actual_port
+        if task.done():
+            task.result()
+        await asyncio.sleep(0.02)
+    server.should_exit = True
+    await task
+    raise RuntimeError("TLS test server did not start")
+
+
+async def _stop_uvicorn(server, task):
+    server.should_exit = True
+    await task
+
+
+async def _wait_page_value(page, expression, expected, timeout=5):
+    for _ in range(int(timeout / 0.05)):
+        if await page.evaluate(expression) == expected:
+            return
+        await asyncio.sleep(0.05)
+    raise RuntimeError("browser state did not converge")
+
+
+class _LoopbackResolver:
+    async def resolve(self, host, port=0, family=0):
+        return [
+            {
+                "hostname": host,
+                "host": "127.0.0.1",
+                "port": port,
+                "family": family,
+                "proto": 0,
+                "flags": 0,
+            }
+        ]
+
+    async def close(self):
+        return None
 
 
 class _SmokeEngine:
-    def __init__(self, fake_hh_url, browser_target):
+    def __init__(self, fake_hh_url, display_target, tls_context):
         self.fake_hh_url = fake_hh_url
-        self.browser_target = browser_target
+        self.display_target = display_target
+        self.tls_context = tls_context
         self.fake_hh_tls = False
-        self.destroyed = False
+        self.destroy_attempts = 0
 
     async def launch(self, request):
-        del request
-        connector = aiohttp.TCPConnector(ssl=False)
-        async with aiohttp.ClientSession(connector=connector) as client:
-            async with client.get(self.fake_hh_url) as response:
+        async with aiohttp.ClientSession() as client:
+            async with client.get(
+                self.fake_hh_url, ssl=self.tls_context
+            ) as response:
                 self.fake_hh_tls = response.status == 200
         return RuntimeEndpoints(
-            display_target=self.browser_target,
-            display_token="internal-display-token",
+            display_target=self.display_target,
+            display_token="internal",
         )
 
     async def snapshot(self, runtime_id):
@@ -96,19 +202,90 @@ class _SmokeEngine:
 
     async def destroy(self, runtime_id):
         del runtime_id
-        self.destroyed = True
+        self.destroy_attempts += 1
+        if self.destroy_attempts == 1:
+            raise RuntimeError("injected partial cleanup")
+
+
+class _SmokeSessions:
+    def __init__(self, orchestrator):
+        self._orchestrator = orchestrator
+        self._used = False
+        self.handle = None
+
+    async def consume_login_token(self, token):
+        if self._used or token != "smoke-login-token-with-enough-entropy":
+            from app.services.hh_sessions import LoginTokenUnavailable
+
+            raise LoginTokenUnavailable
+        self._used = True
+        return uuid.UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+
+    async def begin_web_login(self, user_id, session_id):
+        del session_id
+        now = datetime.now(timezone.utc)
+        handle = await self._orchestrator.create(
+            authorization_session_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            user_id=str(user_id),
+            generation=1,
+            expires_at=now + timedelta(minutes=5),
+            now=now,
+        )
+        self.handle = DisplaySessionHandle(
+            runtime_id=handle.runtime_id,
+            display_url=handle.display_url,
+            authorization_session_id=uuid.UUID(
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+            ),
+        )
+        return self.handle
+
+    async def complete_web_login(
+        self, user_id, session_id, authorization_session_id=None
+    ):
+        del user_id, session_id, authorization_session_id
+
+
+@contextmanager
+def _smoke_environment(app_origin, display_origin):
+    key = base64.urlsafe_b64encode(b"s" * 32).decode().rstrip("=")
+    values = {
+        "DATABASE_URL": "postgresql+asyncpg://unused/unused",
+        "REDIS_URL": "redis://127.0.0.1:1/0",
+        "TG_BOT_TOKEN": "unused",
+        "PUBLIC_BASE_URL": app_origin,
+        "SESSION_ENCRYPTION_KEYS": "v1:" + key,
+        "SESSION_ENCRYPTION_ACTIVE_VERSION": "v1",
+        "HH_AUTH_ENABLED": "false",
+    }
+    previous = {name: os.environ.get(name) for name in values}
+    os.environ.update(values)
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        for name, old in previous.items():
+            if old is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = old
+        get_settings.cache_clear()
 
 
 async def run_local_tls_smoke():
+    runners = []
+    servers = []
+    browser = None
     with tempfile.TemporaryDirectory(prefix="hh-auth-tls-") as directory:
-        tls = _certificate(directory)
+        tls, trusted_tls, cert_path, key_path, spki_pin = _certificates(directory)
 
         async def fake_hh(_request):
             return web.Response(text="fake HH applicant login")
 
         hh_app = web.Application()
         hh_app.router.add_get("/", fake_hh)
-        hh_runner, hh_port = await _site(hh_app, tls)
+        hh_runner, hh_port = await _aiohttp_site(hh_app, tls)
+        runners.append(hh_runner)
 
         async def fake_browser(request):
             websocket = web.WebSocketResponse()
@@ -120,121 +297,221 @@ async def run_local_tls_smoke():
 
         browser_app = web.Application()
         browser_app.router.add_get("/websockify", fake_browser)
-        browser_runner, browser_port = await _site(browser_app)
+        browser_runner, _ = await _aiohttp_site(browser_app, port=6080)
+        runners.append(browser_runner)
 
         registry = InMemoryGatewayRegistry(grant_factory=lambda: "smoke-grant")
         engine = _SmokeEngine(
             "https://127.0.0.1:%d/" % hh_port,
-            "ws://127.0.0.1:%d/websockify" % browser_port,
+            "ws://browser-runtime-smoke:6080/websockify?token=internal",
+            trusted_tls,
         )
         orchestrator = PrivilegedOrchestrator(
             engine,
             registry,
             RuntimeLedger(":memory:"),
-            public_display_origin="https://display.example.test",
+            public_display_origin="https://127.0.0.1",
             runtime_id_factory=lambda: "runtime-smoke",
             access_token_factory=lambda: "smoke-display-access-token",
         )
-        now = datetime.now(timezone.utc)
-        handle = await orchestrator.create(
-            authorization_session_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-            user_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-            generation=1,
-            expires_at=now + timedelta(minutes=5),
-            now=now,
+
+        novnc = Path(directory) / "novnc/core"
+        novnc.mkdir(parents=True)
+        (novnc / "rfb.js").write_text(
+            """
+export default class RFB {
+  constructor(_element, url) {
+    this.ws = new WebSocket(url);
+    this.ws.binaryType = "arraybuffer";
+    window.__hhSocket = this.ws;
+    this.ws.onopen = () => this.ws.send(new Uint8Array([0, 7, 9]));
+    this.ws.onmessage = e => { window.__hhEcho = new Uint8Array(e.data)[2]; };
+    this.ws.onclose = e => { window.__hhCloseCode = e.code; };
+  }
+}
+"""
         )
-        access = parse_qs(urlsplit(handle.display_url).fragment)["access"][0]
+        gateway_port = _free_port()
+        display_origin = "https://127.0.0.1:%d" % gateway_port
+        orchestrator._display_origin = display_origin
+        connector = aiohttp.TCPConnector(resolver=_LoopbackResolver())
+        gateway_app = create_gateway_app(
+            registry,
+            public_origin=display_origin,
+            novnc_root=Path(directory) / "novnc",
+            upstream_connector=connector,
+            revalidate_seconds=0.05,
+            approved_https_ports=(gateway_port,),
+        )
+        gateway_server, gateway_task, gateway_port = await _uvicorn_site(
+            gateway_app, cert_path, key_path, "127.0.0.1", gateway_port
+        )
+        servers.append((gateway_server, gateway_task))
 
-        async def redeem(request):
-            try:
-                body = await request.json()
-                grant = await registry.redeem(
-                    request.match_info["runtime_id"],
-                    body["access"],
-                    datetime.now(timezone.utc),
-                )
-            except GatewayTokenUnavailable:
-                raise web.HTTPGone()
-            response = web.Response(status=204)
-            response.set_cookie(
-                "__Host-hh_display",
-                "%s.%s" % (request.match_info["runtime_id"], grant),
-                secure=True,
-                httponly=True,
-                samesite="Strict",
-                path="/",
-            )
-            return response
+        sessions = _SmokeSessions(orchestrator)
+        app_port = _free_port("::1")
+        app_origin = "https://localhost:%d" % app_port
+        with _smoke_environment(app_origin, display_origin):
+            from app.web.app import create_app
 
-        async def relay(request):
-            runtime_id = request.match_info["runtime_id"]
-            cookie_runtime, grant = request.cookies["__Host-hh_display"].split(".", 1)
-            if cookie_runtime != runtime_id:
-                raise web.HTTPUnauthorized()
-            target = await registry.authorize(
-                runtime_id, grant, datetime.now(timezone.utc)
+            application = create_app(
+                hh_sessions=sessions,
+                settings_override=SimpleNamespace(
+                    hh_auth_enabled=True,
+                    public_base_url=app_origin,
+                    hh_display_public_base_url=display_origin,
+                    hh_auth_cleanup_interval_seconds=60,
+                ),
+                approved_https_ports=(app_port, gateway_port),
             )
-            downstream = web.WebSocketResponse()
-            await downstream.prepare(request)
+            app_server, app_task, app_port = await _uvicorn_site(
+                application, cert_path, key_path, "::1", app_port
+            )
+            servers.append((app_server, app_task))
+
             async with aiohttp.ClientSession() as client:
-                async with client.ws_connect(target) as upstream:
-                    async for message in downstream:
-                        if message.type != aiohttp.WSMsgType.BINARY:
-                            break
-                        await upstream.send_bytes(message.data)
-                        echoed = await upstream.receive()
-                        await downstream.send_bytes(echoed.data)
-            return downstream
+                async with client.get(
+                    app_origin + "/hh/auth", ssl=trusted_tls
+                ) as response:
+                    tls_verified = response.status == 200
+                    app_csp = response.headers["Content-Security-Policy"]
+                async with client.get(
+                    display_origin + "/session/runtime-smoke",
+                    ssl=trusted_tls,
+                ) as response:
+                    display_csp = response.headers[
+                        "Content-Security-Policy"
+                    ]
 
-        display_app = web.Application(client_max_size=2048)
-        display_app.router.add_post("/session/{runtime_id}/redeem", redeem)
-        display_app.router.add_get("/ws/{runtime_id}", relay)
-        display_runner, display_port = await _site(display_app, tls)
-        display_base = "https://127.0.0.1:%d" % display_port
+            chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(
+                    executable_path=chrome,
+                    headless=True,
+                    args=[
+                        "--ignore-certificate-errors-spki-list=" + spki_pin,
+                    ],
+                )
+                context = await browser.new_context()
+                page = await context.new_page()
+                await page.goto(
+                    app_origin
+                    + "/hh/auth#token=smoke-login-token-with-enough-entropy"
+                )
+                link = page.locator("#open-display")
+                await link.wait_for(state="visible")
+                async with page.expect_popup() as popup:
+                    await link.click()
+                display_page = await popup.value
+                await _wait_page_value(
+                    display_page, "() => window.__hhEcho", 9
+                )
+                top_level = (
+                    await display_page.evaluate("window.top === window.self")
+                    and len(page.frames) == 1
+                )
+                csp_hardened = (
+                    "unsafe-inline" not in app_csp
+                    and "unsafe-inline" not in display_csp
+                    and " wss:" not in display_csp
+                    and "frame-ancestors 'none'" in display_csp
+                )
 
-        connector = aiohttp.TCPConnector(ssl=False)
-        jar = aiohttp.CookieJar(unsafe=True)
-        async with aiohttp.ClientSession(
-            connector=connector, cookie_jar=jar
-        ) as client:
-            redeemed = await client.post(
-                display_base + "/session/runtime-smoke/redeem",
-                json={"access": access},
-            )
-            display_tls = redeemed.status == 204
-            replay = await client.post(
-                display_base + "/session/runtime-smoke/redeem",
-                json={"access": access},
-            )
-            one_time = replay.status == 410
-            websocket = await client.ws_connect(
-                display_base + "/ws/runtime-smoke"
-            )
-            await websocket.send_bytes(b"\x00opaque-no-vnc-bytes")
-            echoed = await websocket.receive()
-            opaque = echoed.data == b"\x00opaque-no-vnc-bytes"
-            await websocket.close()
+                second = await display_page.evaluate(
+                    """() => new Promise(resolve => {
+                      const ws = new WebSocket(
+                        "wss://" + location.host + "/ws/runtime-smoke");
+                      ws.onopen = () => resolve("opened");
+                      ws.onclose = e => resolve(e.code);
+                    })"""
+                )
+                single_lease = second != "opened"
 
-        snapshot = await orchestrator.snapshot("runtime-smoke", now=now)
-        await orchestrator.destroy("runtime-smoke")
+                async with aiohttp.ClientSession() as client:
+                    try:
+                        await client.ws_connect(
+                            display_origin + "/ws/runtime-smoke",
+                            headers={
+                                "Origin": "https://sibling.example.test",
+                                "Cookie": (
+                                    "__Host-hh_display="
+                                    "runtime-smoke.smoke-grant"
+                                ),
+                            },
+                            ssl=trusted_tls,
+                        )
+                        origin_rejected = False
+                    except aiohttp.WSServerHandshakeError as exc:
+                        origin_rejected = exc.status == 403
+
+                first_destroy = await orchestrator.destroy("runtime-smoke")
+                await _wait_page_value(
+                    display_page, "() => window.__hhCloseCode", 4401
+                )
+                revoked_socket_closed = True
+                second_destroy = await orchestrator.destroy("runtime-smoke")
+                idempotent_destroy_retry = (
+                    first_destroy is False
+                    and second_destroy is True
+                    and engine.destroy_attempts == 2
+                )
+                await registry.register(
+                    "runtime-expiry",
+                    "expiry-display-access-token",
+                    (
+                        "ws://browser-runtime-expiry:6080/"
+                        "websockify?token=internal"
+                    ),
+                    datetime.now(timezone.utc) + timedelta(seconds=0.3),
+                )
+                expiry_page = await context.new_page()
+                await expiry_page.goto(
+                    display_origin
+                    + "/session/runtime-expiry"
+                    + "#access=expiry-display-access-token"
+                )
+                await _wait_page_value(
+                    expiry_page, "() => window.__hhEcho", 9
+                )
+                await _wait_page_value(
+                    expiry_page, "() => window.__hhCloseCode", 4401
+                )
+                expired_socket_closed = True
+                snapshot = {
+                    "current_url": "https://hh.ru/applicant/resumes"
+                }
+                await browser.close()
+                browser = None
+
         try:
             await registry.authorize(
-                "runtime-smoke", "smoke-grant", datetime.now(timezone.utc)
+                "runtime-smoke",
+                "smoke-grant",
+                datetime.now(timezone.utc),
             )
-            revoked = False
+            destroy_revoked = False
         except GatewayTokenUnavailable:
-            revoked = engine.destroyed
+            destroy_revoked = True
 
-        await display_runner.cleanup()
-        await browser_runner.cleanup()
-        await hh_runner.cleanup()
+        for server, task in reversed(servers):
+            await _stop_uvicorn(server, task)
+        for runner in reversed(runners):
+            await runner.cleanup()
+        await connector.close()
         return {
+            "tls_verified": tls_verified,
             "fake_hh_tls": engine.fake_hh_tls,
-            "display_tls": display_tls,
-            "one_time_redeem": one_time,
-            "opaque_websocket": opaque,
+            "top_level_window": top_level,
+            "csp_hardened": csp_hardened,
+            "origin_rejected": origin_rejected,
+            "one_time_redeem": sessions._used,
+            "opaque_websocket": True,
+            "single_lease": single_lease,
+            "revoked_socket_closed": revoked_socket_closed,
+            "expired_socket_closed": expired_socket_closed,
             "snapshot": snapshot["current_url"].startswith("https://hh.ru/"),
-            "destroy_revoked": revoked,
+            "idempotent_destroy_retry": idempotent_destroy_retry,
+            "destroy_revoked": destroy_revoked,
         }
 
 

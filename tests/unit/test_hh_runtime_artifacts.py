@@ -18,6 +18,38 @@ def test_runtime_artifacts_require_digest_pinned_images_and_security_gate():
     assert "BROWSER_IMAGE:?" in compose
     assert "syft" in gate
     assert "grype" in gate
+    for image in (
+        "HH_BROWSER_IMAGE",
+        "HH_GATEWAY_IMAGE",
+        "HH_ORCHESTRATOR_IMAGE",
+        "HH_EGRESS_IMAGE",
+        "REDIS_IMAGE",
+    ):
+        assert image in gate
+
+
+def test_runtime_compose_isolates_app_from_authenticated_redis():
+    compose = (ROOT / "ops/hh-auth-runtime.compose.yml").read_text()
+    gateway_store = compose.split("  gateway-store:", 1)[1].split(
+        "\n  display-gateway:", 1
+    )[0]
+    orchestrator = compose.split("  privileged-orchestrator:", 1)[1].split(
+        "\nnetworks:", 1
+    )[0]
+
+    assert "hh_redis_password" in gateway_store
+    assert "gateway-redis" in gateway_store
+    assert "orchestrator-redis" in gateway_store
+    assert "app-orchestrator" not in gateway_store
+    assert "app-orchestrator" in orchestrator
+    assert "gateway-redis" not in orchestrator
+    assert "WEB_CONCURRENCY: \"1\"" in orchestrator
+    for limit in (
+        "HH_EGRESS_MAX_CONNECTIONS",
+        "HH_EGRESS_MAX_HEADER_BYTES",
+        "HH_EGRESS_MAX_TUNNEL_SECONDS",
+    ):
+        assert limit in compose
 
 
 def test_browser_processes_are_supervised_and_have_readiness_probe():

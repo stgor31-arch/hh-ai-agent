@@ -46,8 +46,8 @@ def _error(status_code: int, detail: str) -> HTTPException:
     )
 
 
-def _expected_origin(public_base_url: str) -> str:
-    return canonical_https_origin(public_base_url)
+def _expected_origin(public_base_url: str, approved_ports=(443,)) -> str:
+    return canonical_https_origin(public_base_url, approved_ports=approved_ports)
 
 
 def _encode_web_session(
@@ -119,12 +119,15 @@ def create_auth_router(
     *,
     public_base_url: str,
     display_public_base_url: str = None,
+    approved_https_ports=(443,),
 ) -> APIRouter:
     """Build routes that derive tenant identity only from protected server state."""
 
-    expected_origin = _expected_origin(public_base_url)
+    expected_origin = _expected_origin(public_base_url, approved_https_ports)
     display_origin = (
-        canonical_https_origin(display_public_base_url)
+        canonical_https_origin(
+            display_public_base_url, approved_ports=approved_https_ports
+        )
         if display_public_base_url
         else None
     )
@@ -132,56 +135,62 @@ def create_auth_router(
         raise ValueError("application and display origins must be distinct")
     router = APIRouter()
 
-    @router.get("/hh/auth", response_class=HTMLResponse)
-    async def auth_landing():
-        nonce = secrets.token_urlsafe(18)
-        html = """<!doctype html>
-<html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">
-<title>HH.ru authorization</title></head>
-<body><p id="status">Preparing secure HH.ru authorization…</p>
-<script nonce="%s">
+    @router.get("/hh/auth/client.js", include_in_schema=False)
+    async def auth_client():
+        script = r"""
+const status = document.querySelector("#status");
+const openDisplay = document.querySelector("#open-display");
+const complete = document.querySelector("#complete");
 const token = new URLSearchParams(location.hash.slice(1)).get("token");
 history.replaceState(null, "", location.pathname);
-if (!token) { document.querySelector("#status").textContent = "Link unavailable."; }
-else {
+if (!token) {
+  status.textContent = "Link unavailable.";
+} else {
   fetch("/hh/auth/exchange", {
     method: "POST", credentials: "same-origin",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({token})
   }).then(r => r.ok ? r.json() : Promise.reject())
     .then(data => {
-      document.querySelector("#status").textContent =
-        "Complete sign-in in the isolated HH window, then confirm.";
+      status.textContent =
+        "Open the isolated HH window, finish sign-in, then confirm here.";
       if (data.display_url) {
-        const frame = document.createElement("iframe");
-        frame.src = data.display_url;
-        frame.title = "Isolated HH.ru browser";
-        frame.referrerPolicy = "no-referrer";
-        frame.style = "width:100%%;height:70vh;border:1px solid #ccc";
-        document.body.appendChild(frame);
+        openDisplay.href = data.display_url;
+        openDisplay.hidden = false;
       }
-      const button = document.createElement("button");
-      button.textContent = "I signed in";
-      button.onclick = () => fetch("/hh/auth/complete", {
+      complete.hidden = false;
+      complete.addEventListener("click", () => fetch("/hh/auth/complete", {
         method: "POST", credentials: "same-origin",
         headers: {"X-CSRF-Token": data.csrf_token}
       }).then(r => {
-        document.querySelector("#status").textContent =
-          r.ok ? "HH.ru connected. You may close this page." :
-          "Sign-in is incomplete. Finish it and try again.";
-      });
-      document.body.appendChild(button);
+        status.textContent = r.ok
+          ? "HH.ru connected. You may close this page."
+          : "Sign-in is incomplete. Finish it and try again.";
+      }));
     })
-    .catch(() => { document.querySelector("#status").textContent = "Link unavailable."; });
+    .catch(() => { status.textContent = "Link unavailable."; });
 }
-</script></body></html>""" % nonce
+"""
+        response = Response(script, media_type="application/javascript")
+        return _security_headers(response)
+
+    @router.get("/hh/auth", response_class=HTMLResponse)
+    async def auth_landing():
+        html = """<!doctype html>
+<html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+<title>HH.ru authorization</title></head>
+<body><p id="status">Preparing secure HH.ru authorization…</p>
+<p><a id="open-display" href="#" target="_blank" rel="noopener noreferrer"
+hidden>Open isolated HH.ru window</a></p>
+<button id="complete" type="button" hidden>I signed in</button>
+<script src="/hh/auth/client.js" defer></script></body></html>"""
         response = HTMLResponse(html)
         response.headers["Content-Security-Policy"] = (
-            "default-src 'none'; script-src 'nonce-%s'; connect-src 'self'; "
-            "style-src 'unsafe-inline'; img-src 'none'; frame-src %s; "
+            "default-src 'none'; script-src 'self'; connect-src 'self'; "
+            "style-src 'self'; img-src 'none'; frame-src 'none'; "
             "frame-ancestors 'none'; "
             "base-uri 'none'; form-action 'self'"
-        ) % (nonce, display_origin or "'none'")
+        )
         return _security_headers(response)
 
     @router.post("/hh/auth/exchange")
