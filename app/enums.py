@@ -37,6 +37,12 @@ class HHAuthorizationStatus(StringEnum):
     FAILED = "failed"
 
 
+class ResumeProposalState(StringEnum):
+    PENDING = "pending"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
 class VacancyState(StringEnum):
     FOUND = "found"
     FILTERED = "filtered"

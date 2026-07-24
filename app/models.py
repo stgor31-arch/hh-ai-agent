@@ -30,6 +30,7 @@ from app.enums import (
     NotificationState,
     PaymentProvider,
     PaymentState,
+    ResumeProposalState,
     SubmissionState,
     SubscriptionState,
     UserState,
@@ -242,6 +243,22 @@ class Resume(UpdatedAtMixin, Base):
     __table_args__ = (
         UniqueConstraint("user_id", "hh_resume_id", name="uq_resumes_user_hh_id"),
         UniqueConstraint("id", "user_id", name="uq_resumes_id_user"),
+        CheckConstraint(
+            "artifact_digest IS NULL OR artifact_digest ~ '^[0-9a-f]{64}$'",
+            name="ck_resumes_artifact_digest_sha256",
+        ),
+        ForeignKeyConstraint(
+            ["current_summary_version_id", "user_id", "id"],
+            [
+                "resume_summary_versions.id",
+                "resume_summary_versions.user_id",
+                "resume_summary_versions.resume_id",
+            ],
+            name="fk_resumes_current_summary_version_user",
+            use_alter=True,
+            deferrable=True,
+            initially="DEFERRED",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -254,11 +271,169 @@ class Resume(UpdatedAtMixin, Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     hh_url: Mapped[Optional[str]] = mapped_column(Text)
     encrypted_artifact: Mapped[Optional[str]] = mapped_column(Text)
+    artifact_digest: Mapped[Optional[str]] = mapped_column(String(64))
     candidate_summary_encrypted: Mapped[Optional[str]] = mapped_column(Text)
+    current_summary_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True)
+    )
     summary_confirmed_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True)
     )
     archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+class ResumeSummaryProposal(UpdatedAtMixin, Base):
+    __tablename__ = "resume_summary_proposals"
+    __table_args__ = (
+        UniqueConstraint(
+            "id",
+            "user_id",
+            "resume_id",
+            name="uq_resume_summary_proposals_id_user_resume",
+        ),
+        UniqueConstraint(
+            "resume_id",
+            "idempotency_key_hash",
+            name="uq_resume_summary_proposals_idempotency",
+        ),
+        UniqueConstraint("claim_id", name="uq_resume_summary_proposals_claim"),
+        ForeignKeyConstraint(
+            ["resume_id", "user_id"],
+            ["resumes.id", "resumes.user_id"],
+            name="fk_resume_summary_proposals_resume_user",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "source_digest ~ '^[0-9a-f]{64}$'",
+            name="ck_resume_summary_proposals_source_sha256",
+        ),
+        CheckConstraint(
+            "idempotency_key_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_resume_summary_proposals_idempotency_sha256",
+        ),
+        CheckConstraint(
+            "requested_by_user_id = user_id",
+            name="ck_resume_summary_proposals_requester_owner",
+        ),
+        CheckConstraint(
+            "(state = 'pending' AND claim_id IS NOT NULL "
+            "AND claim_expires_at IS NOT NULL AND summary_encrypted IS NULL "
+            "AND failure_code IS NULL) OR "
+            "(state = 'succeeded' AND claim_id IS NULL "
+            "AND claim_expires_at IS NULL AND summary_encrypted IS NOT NULL "
+            "AND failure_code IS NULL) OR "
+            "(state = 'failed' AND claim_id IS NULL "
+            "AND claim_expires_at IS NULL AND summary_encrypted IS NULL "
+            "AND failure_code IS NOT NULL)",
+            name="ck_resume_summary_proposals_state_payload",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    resume_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    source_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[ResumeProposalState] = mapped_column(
+        _enum_type(ResumeProposalState, "resume_proposal_state"),
+        nullable=False,
+        default=ResumeProposalState.PENDING,
+        server_default=ResumeProposalState.PENDING.value,
+    )
+    summary_encrypted: Mapped[Optional[str]] = mapped_column(Text)
+    model_provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    model_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    requested_by_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    idempotency_key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    claim_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True))
+    claim_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    failure_code: Mapped[Optional[str]] = mapped_column(String(64))
+
+
+class ResumeSummaryVersion(CreatedAtMixin, Base):
+    __tablename__ = "resume_summary_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "id",
+            "user_id",
+            "resume_id",
+            name="uq_resume_summary_versions_id_user_resume",
+        ),
+        UniqueConstraint(
+            "resume_id",
+            "version",
+            name="uq_resume_summary_versions_resume_version",
+        ),
+        UniqueConstraint(
+            "proposal_id",
+            name="uq_resume_summary_versions_proposal",
+        ),
+        UniqueConstraint(
+            "resume_id",
+            "confirmation_idempotency_hash",
+            name="uq_resume_summary_versions_confirmation_idempotency",
+        ),
+        ForeignKeyConstraint(
+            ["resume_id", "user_id"],
+            ["resumes.id", "resumes.user_id"],
+            name="fk_resume_summary_versions_resume_user",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["proposal_id", "user_id", "resume_id"],
+            [
+                "resume_summary_proposals.id",
+                "resume_summary_proposals.user_id",
+                "resume_summary_proposals.resume_id",
+            ],
+            name="fk_resume_summary_versions_proposal_user_resume",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "version > 0",
+            name="ck_resume_summary_versions_positive",
+        ),
+        CheckConstraint(
+            "source_digest ~ '^[0-9a-f]{64}$'",
+            name="ck_resume_summary_versions_source_sha256",
+        ),
+        CheckConstraint(
+            "confirmation_idempotency_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_resume_summary_versions_confirmation_sha256",
+        ),
+        CheckConstraint(
+            "confirmed_by_user_id = user_id",
+            name="ck_resume_summary_versions_confirmer_owner",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    resume_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    proposal_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    summary_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    confirmed_by_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    confirmation_idempotency_hash: Mapped[str] = mapped_column(
+        String(64), nullable=False
+    )
+    confirmed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
 
 
 class SearchProfile(UpdatedAtMixin, Base):
@@ -389,6 +564,42 @@ class Vacancy(UpdatedAtMixin, Base):
             name="fk_vacancies_profile_version_user",
             ondelete="RESTRICT",
         ),
+        ForeignKeyConstraint(
+            ["confirmed_summary_version_id", "user_id", "resume_id"],
+            [
+                "resume_summary_versions.id",
+                "resume_summary_versions.user_id",
+                "resume_summary_versions.resume_id",
+            ],
+            name="fk_vacancies_confirmed_summary_user_resume",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["ai_claim_summary_version_id", "user_id", "resume_id"],
+            [
+                "resume_summary_versions.id",
+                "resume_summary_versions.user_id",
+                "resume_summary_versions.resume_id",
+            ],
+            name="fk_vacancies_ai_claim_summary_user_resume",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("ai_claim_id", name="uq_vacancies_ai_claim"),
+        CheckConstraint(
+            "(ai_claim_id IS NULL AND ai_claim_kind IS NULL "
+            "AND ai_claim_source_state IS NULL "
+            "AND ai_claim_expires_at IS NULL "
+            "AND ai_claim_summary_version_id IS NULL "
+            "AND ai_claim_profile_version_id IS NULL) OR "
+            "(ai_claim_id IS NOT NULL "
+            "AND ai_claim_kind IN ('relevance', 'letter') "
+            "AND ai_claim_source_state = 'found' "
+            "AND state = ai_claim_source_state "
+            "AND ai_claim_expires_at IS NOT NULL "
+            "AND ai_claim_summary_version_id = confirmed_summary_version_id "
+            "AND ai_claim_profile_version_id IS NOT DISTINCT FROM profile_version_id)",
+            name="ck_vacancies_ai_claim_consistent",
+        ),
         Index("ix_vacancies_user_state", "user_id", "state"),
     )
 
@@ -401,6 +612,9 @@ class Vacancy(UpdatedAtMixin, Base):
     hh_vacancy_id: Mapped[str] = mapped_column(String(128), nullable=False)
     resume_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     profile_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True))
+    confirmed_summary_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True)
+    )
     state: Mapped[VacancyState] = mapped_column(
         _enum_type(VacancyState, "vacancy_state"),
         nullable=False,
@@ -421,6 +635,18 @@ class Vacancy(UpdatedAtMixin, Base):
     decision_callback_id: Mapped[Optional[str]] = mapped_column(String(128))
     failure_code: Mapped[Optional[str]] = mapped_column(String(64))
     terminal_failure_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    ai_claim_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True))
+    ai_claim_kind: Mapped[Optional[str]] = mapped_column(String(32))
+    ai_claim_source_state: Mapped[Optional[str]] = mapped_column(String(32))
+    ai_claim_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    ai_claim_summary_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True)
+    )
+    ai_claim_profile_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True)
+    )
 
 
 class SubmissionAttempt(UpdatedAtMixin, Base):

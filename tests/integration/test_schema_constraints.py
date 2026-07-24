@@ -18,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.security as security
+import app.models as models
 from app.models import (
     Base,
     HHAccount,
@@ -51,6 +52,8 @@ EXPECTED_TABLES = {
     "notifications",
     "hh_login_tokens",
     "hh_authorization_sessions",
+    "resume_summary_proposals",
+    "resume_summary_versions",
 }
 
 
@@ -220,6 +223,54 @@ def test_orm_sensitive_columns_are_encrypted_envelope_contracts():
         "session_generation",
         "session_ciphertext_hash",
     } <= set(HHAccount.__table__.columns.keys())
+    proposal = getattr(models, "ResumeSummaryProposal", None)
+    version = getattr(models, "ResumeSummaryVersion", None)
+    assert proposal is not None
+    assert version is not None
+    assert {
+        "id",
+        "user_id",
+        "resume_id",
+        "source_digest",
+        "state",
+        "summary_encrypted",
+        "model_provider",
+        "model_name",
+        "requested_by_user_id",
+        "idempotency_key_hash",
+        "claim_id",
+        "claim_expires_at",
+        "failure_code",
+        "created_at",
+        "updated_at",
+    } == set(proposal.__table__.columns.keys())
+    assert {
+        "id",
+        "user_id",
+        "resume_id",
+        "proposal_id",
+        "version",
+        "source_digest",
+        "summary_encrypted",
+        "confirmed_by_user_id",
+        "confirmation_idempotency_hash",
+        "confirmed_at",
+        "created_at",
+    } == set(version.__table__.columns.keys())
+    assert "candidate_summary" not in set(version.__table__.columns.keys())
+    assert {
+        "artifact_digest",
+        "current_summary_version_id",
+    } <= set(Resume.__table__.columns.keys())
+    assert {
+        "confirmed_summary_version_id",
+        "ai_claim_id",
+        "ai_claim_kind",
+        "ai_claim_source_state",
+        "ai_claim_expires_at",
+        "ai_claim_summary_version_id",
+        "ai_claim_profile_version_id",
+    } <= set(Vacancy.__table__.columns.keys())
 
 
 def test_orm_notification_target_is_derived_from_user():
@@ -244,6 +295,14 @@ def test_orm_current_version_relationship_is_deferred_and_deletion_safe():
     assert constraint.deferrable is True
     assert constraint.initially == "DEFERRED"
     assert constraint.ondelete is None
+    resume_constraint = next(
+        constraint
+        for constraint in Resume.__table__.foreign_key_constraints
+        if constraint.name == "fk_resumes_current_summary_version_user"
+    )
+    assert resume_constraint.deferrable is True
+    assert resume_constraint.initially == "DEFERRED"
+    assert resume_constraint.ondelete is None
 
 
 @pytest.mark.asyncio
@@ -277,6 +336,8 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
             table: {column["name"] for column in inspector.get_columns(table, schema)}
             for table in (
                 "resumes",
+                "resume_summary_proposals",
+                "resume_summary_versions",
                 "vacancies",
                 "submission_attempts",
                 "payments",
@@ -295,7 +356,15 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
         }
         foreign_keys = {
             foreign_key["name"]: foreign_key
-            for table in ("notifications", "payments", "search_profiles")
+            for table in (
+                "notifications",
+                "payments",
+                "search_profiles",
+                "resumes",
+                "resume_summary_proposals",
+                "resume_summary_versions",
+                "vacancies",
+            )
             for foreign_key in inspector.get_foreign_keys(table, schema=schema)
         }
         return columns, indexes, checks, foreign_keys
@@ -308,10 +377,41 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
     assert "candidate_summary_encrypted" in columns["resumes"]
     assert "candidate_summary" not in columns["resumes"]
     assert {
+        "artifact_digest",
+        "current_summary_version_id",
+    } <= columns["resumes"]
+    assert {
+        "source_digest",
+        "summary_encrypted",
+        "model_provider",
+        "model_name",
+        "requested_by_user_id",
+        "idempotency_key_hash",
+        "claim_id",
+        "claim_expires_at",
+        "failure_code",
+    } <= columns["resume_summary_proposals"]
+    assert {
+        "proposal_id",
+        "version",
+        "source_digest",
+        "summary_encrypted",
+        "confirmed_by_user_id",
+        "confirmation_idempotency_hash",
+        "confirmed_at",
+    } <= columns["resume_summary_versions"]
+    assert {
         "extracted_data_encrypted",
         "evaluation_encrypted",
         "letter_text_encrypted",
         "terminal_failure_at",
+        "confirmed_summary_version_id",
+        "ai_claim_id",
+        "ai_claim_kind",
+        "ai_claim_source_state",
+        "ai_claim_expires_at",
+        "ai_claim_summary_version_id",
+        "ai_claim_profile_version_id",
     } <= columns["vacancies"]
     assert "terminal_failure_at" in columns["submission_attempts"]
     assert {"extracted_data", "evaluation", "letter_text"}.isdisjoint(
@@ -351,6 +451,20 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
         "initially": "DEFERRED",
         "deferrable": True,
     }
+    assert foreign_keys["fk_resumes_current_summary_version_user"]["options"] == {
+        "initially": "DEFERRED",
+        "deferrable": True,
+    }
+    assert foreign_keys[
+        "fk_resume_summary_versions_proposal_user_resume"
+    ]["constrained_columns"] == ["proposal_id", "user_id", "resume_id"]
+    assert foreign_keys[
+        "fk_vacancies_confirmed_summary_user_resume"
+    ]["constrained_columns"] == [
+        "confirmed_summary_version_id",
+        "user_id",
+        "resume_id",
+    ]
 
 
 @pytest.mark.asyncio
@@ -387,6 +501,161 @@ async def test_terminal_failure_timestamp_is_set_once_and_survives_retry(db_sess
     attempt.attempt_count = 2
     await db_session.flush()
     assert attempt.terminal_failure_at == attempt_failure_at
+
+
+@pytest.mark.asyncio
+async def test_resume_summary_history_is_tenant_bound_versioned_and_immutable(
+    db_session,
+):
+    proposal_type = getattr(models, "ResumeSummaryProposal", None)
+    version_type = getattr(models, "ResumeSummaryVersion", None)
+    assert proposal_type is not None
+    assert version_type is not None
+    owner = User(telegram_id=991101)
+    other = User(telegram_id=991102)
+    db_session.add_all([owner, other])
+    await db_session.flush()
+    resume = Resume(
+        user_id=owner.id,
+        hh_resume_id="summary-history",
+        title="Synthetic",
+        artifact_digest="a" * 64,
+    )
+    db_session.add(resume)
+    await db_session.flush()
+    proposal = proposal_type(
+        user_id=owner.id,
+        resume_id=resume.id,
+        source_digest="a" * 64,
+        state="succeeded",
+        summary_encrypted="v1.synthetic-proposal",
+        model_provider="ollama",
+        model_name="synthetic-model",
+        requested_by_user_id=owner.id,
+        idempotency_key_hash="b" * 64,
+    )
+    db_session.add(proposal)
+    await db_session.flush()
+    version = version_type(
+        user_id=owner.id,
+        resume_id=resume.id,
+        proposal_id=proposal.id,
+        version=1,
+        source_digest="a" * 64,
+        summary_encrypted="v1.synthetic-confirmed",
+        confirmed_by_user_id=owner.id,
+        confirmation_idempotency_hash="c" * 64,
+        confirmed_at=datetime.now(timezone.utc),
+    )
+    db_session.add(version)
+    await db_session.flush()
+    resume.current_summary_version_id = version.id
+    await db_session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+    vacancy = Vacancy(
+        user_id=owner.id,
+        hh_vacancy_id="summary-history-vacancy",
+        resume_id=resume.id,
+        confirmed_summary_version_id=version.id,
+        state="found",
+    )
+    db_session.add(vacancy)
+    await db_session.flush()
+
+    duplicate = version_type(
+        user_id=owner.id,
+        resume_id=resume.id,
+        proposal_id=uuid.uuid4(),
+        version=1,
+        source_digest="a" * 64,
+        summary_encrypted="v1.duplicate",
+        confirmed_by_user_id=owner.id,
+        confirmation_idempotency_hash="d" * 64,
+        confirmed_at=datetime.now(timezone.utc),
+    )
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(duplicate)
+            await db_session.flush()
+
+    wrong_confirmer = version_type(
+        user_id=owner.id,
+        resume_id=resume.id,
+        proposal_id=proposal.id,
+        version=2,
+        source_digest="a" * 64,
+        summary_encrypted="v1.wrong-confirmer",
+        confirmed_by_user_id=other.id,
+        confirmation_idempotency_hash="e" * 64,
+        confirmed_at=datetime.now(timezone.utc),
+    )
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(wrong_confirmer)
+            await db_session.flush()
+
+
+@pytest.mark.asyncio
+async def test_vacancy_rejects_cross_tenant_confirmed_summary_version(db_session):
+    proposal_type = getattr(models, "ResumeSummaryProposal", None)
+    version_type = getattr(models, "ResumeSummaryVersion", None)
+    assert proposal_type is not None
+    assert version_type is not None
+    owner = User(telegram_id=991111)
+    other = User(telegram_id=991112)
+    db_session.add_all([owner, other])
+    await db_session.flush()
+    owner_resume = Resume(
+        user_id=owner.id,
+        hh_resume_id="owner-summary",
+        title="Owner",
+        artifact_digest="1" * 64,
+    )
+    other_resume = Resume(
+        user_id=other.id,
+        hh_resume_id="other-summary",
+        title="Other",
+        artifact_digest="2" * 64,
+    )
+    db_session.add_all([owner_resume, other_resume])
+    await db_session.flush()
+    proposal = proposal_type(
+        user_id=owner.id,
+        resume_id=owner_resume.id,
+        source_digest="1" * 64,
+        state="succeeded",
+        summary_encrypted="v1.owner-proposal",
+        model_provider="ollama",
+        model_name="synthetic",
+        requested_by_user_id=owner.id,
+        idempotency_key_hash="3" * 64,
+    )
+    db_session.add(proposal)
+    await db_session.flush()
+    version = version_type(
+        user_id=owner.id,
+        resume_id=owner_resume.id,
+        proposal_id=proposal.id,
+        version=1,
+        source_digest="1" * 64,
+        summary_encrypted="v1.owner-version",
+        confirmed_by_user_id=owner.id,
+        confirmation_idempotency_hash="4" * 64,
+        confirmed_at=datetime.now(timezone.utc),
+    )
+    db_session.add(version)
+    await db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                Vacancy(
+                    user_id=other.id,
+                    hh_vacancy_id="cross-summary",
+                    resume_id=other_resume.id,
+                    confirmed_summary_version_id=version.id,
+                )
+            )
+            await db_session.flush()
 
 
 @pytest.mark.asyncio

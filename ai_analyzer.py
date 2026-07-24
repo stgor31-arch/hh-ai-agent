@@ -112,41 +112,16 @@ async def _call_ollama(prompt: str) -> str:
         raise AIServiceError("Пустой запрос к AI-сервису")
     if len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
         raise AIServiceError("Запрос к AI-сервису превышает безопасный размер")
-    payload = {"model": OLLAMA_MODEL, "prompt": prompt, "stream": False}
-    timeout = aiohttp.ClientTimeout(total=MODEL_TIMEOUT_SECONDS)
-
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(OLLAMA_URL, json=payload) as response:
-                response.raise_for_status()
-                if (
-                    response.content_length is not None
-                    and response.content_length > MAX_RESPONSE_BYTES
-                ):
-                    raise AIServiceError(
-                        "Ответ AI-сервиса превышает безопасный размер"
-                    )
-                chunks = []
-                total = 0
-                async for chunk in response.content.iter_chunked(16_384):
-                    total += len(chunk)
-                    if total > MAX_RESPONSE_BYTES:
-                        raise AIServiceError(
-                            "Ответ AI-сервиса превышает безопасный размер"
-                        )
-                    chunks.append(chunk)
-                data = json.loads(b"".join(chunks).decode("utf-8"))
-    except AIServiceError:
-        raise
+        from app.workers.ai_jobs import OllamaAdapter
+
+        return await OllamaAdapter(
+            url=OLLAMA_URL,
+            model=OLLAMA_MODEL,
+            timeout_seconds=MODEL_TIMEOUT_SECONDS,
+        ).generate(prompt)
     except Exception as exc:
         raise AIServiceError("Не удалось получить ответ от AI-сервиса") from exc
-
-    text = data.get("response") if isinstance(data, dict) else None
-    if not isinstance(text, str) or not text.strip():
-        raise AIServiceError("AI-сервис вернул пустой или некорректный ответ")
-    if len(text.encode("utf-8")) > MAX_RESPONSE_BYTES:
-        raise AIServiceError("Ответ AI-сервиса превышает безопасный размер")
-    return text.strip()
 
 
 async def _request_model(prompt: str) -> str:
@@ -174,7 +149,14 @@ async def analyze_vacancy(vacancy_title: str, vacancy_description: str) -> Vacan
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("Поле reason должно быть непустой строкой")
 
-        return VacancyAnalysis(suitable, reason.strip())
+        # Compatibility callers persist this field.  Model prose is therefore
+        # validated for protocol compatibility but deliberately discarded.
+        deterministic_reason = (
+            "Подходит по подтвержденным коммерческим критериям"
+            if suitable
+            else "Не соответствует подтвержденным коммерческим критериям"
+        )
+        return VacancyAnalysis(suitable, deterministic_reason)
     except (ValueError, KeyError, TypeError) as exc:
         raise AIServiceError("Некорректный ответ модели при анализе вакансии") from exc
 

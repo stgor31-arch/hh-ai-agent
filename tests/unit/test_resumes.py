@@ -25,6 +25,8 @@ from app.services.resumes import (
     EvidenceFragment,
     PDFInvalid,
     PDFTooLarge,
+    ProposalAlreadyClaimed,
+    ProposalClaimLost,
     ResumeNotOwned,
     ResumeService,
     SummaryNotConfirmed,
@@ -91,6 +93,26 @@ def _flate_bomb_pdf(line_ending=b"\n"):
         + line_ending
         + b"endstream\nendobj\n%%EOF"
     )
+
+
+def _writer_flate_expansion_pdf(*, indirect_filter=False, abbreviated=False):
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=612, height=792)
+    compressor = zlib.compressobj(level=9)
+    chunks = []
+    for _ in range(512):
+        chunks.append(compressor.compress(b"q " * 32_768))
+    chunks.append(compressor.flush())
+    stream = StreamObject()
+    stream._data = b"".join(chunks)
+    filter_name = NameObject("/Fl" if abbreviated else "/FlateDecode")
+    stream[NameObject("/Filter")] = (
+        writer._add_object(filter_name) if indirect_filter else filter_name
+    )
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    output = io.BytesIO()
+    writer.write(output)
+    return output.getvalue()
 
 
 def _summary():
@@ -261,8 +283,8 @@ async def test_hh_resume_listing_uses_only_owners_valid_encrypted_session(
     await service.import_hh_resume(owner_id, stored.id)
 
     artifact = await service.load_artifact(owner_id, stored.id)
-    assert artifact["source"] == "hh"
-    assert "рост 40%" in artifact["text"]
+    assert artifact["pdf"] is None
+    assert "рост 40%" in artifact["hh"]["text"]
     assert adapter.fetches == [(owner_state, "hh-synthetic-1")]
 
 
@@ -363,22 +385,97 @@ def test_parse_pdf_rejects_page_and_byte_limits_before_extraction():
         parse_pdf(b"%PDF-" + b"x" * (10 * 1024 * 1024))
 
 
-def test_flate_bomb_with_cr_line_endings_is_rejected_before_pdf_reader(
-    monkeypatch,
-):
-    reader_called = False
-
-    def reader_must_not_run(*_args, **_kwargs):
-        nonlocal reader_called
-        reader_called = True
-        raise AssertionError("preflight must reject before PdfReader")
-
-    monkeypatch.setattr(resumes_module, "PdfReader", reader_must_not_run)
-
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _writer_flate_expansion_pdf(abbreviated=True),
+        _writer_flate_expansion_pdf(indirect_filter=True),
+        _writer_flate_expansion_pdf(),
+    ],
+    ids=["filter-alias", "indirect-filter", "high-expansion"],
+)
+def test_pdf_worker_contains_filter_alias_indirection_and_high_expansion(payload):
     with pytest.raises(PDFInvalid):
-        parse_pdf(_flate_bomb_pdf(b"\r"))
+        resumes_module.parse_pdf_pages(payload)
 
-    assert reader_called is False
+
+def _write_worker(tmp_path, source):
+    path = tmp_path / "synthetic_pdf_worker.py"
+    path.write_text(source, encoding="utf-8")
+    return str(path)
+
+
+def test_pdf_worker_timeout_and_crash_fail_closed(tmp_path, monkeypatch):
+    timeout_worker = _write_worker(
+        tmp_path,
+        "import time\ntime.sleep(5)\n",
+    )
+    monkeypatch.setattr(resumes_module, "PDF_WORKER_PATH", timeout_worker)
+    monkeypatch.setattr(resumes_module, "PDF_WORKER_WALL_SECONDS", 0.1)
+    with pytest.raises(PDFInvalid, match="timed out"):
+        resumes_module.parse_pdf_pages(_synthetic_pdf())
+
+    crash_worker = _write_worker(
+        tmp_path,
+        "import os\nos._exit(17)\n",
+    )
+    monkeypatch.setattr(resumes_module, "PDF_WORKER_PATH", crash_worker)
+    with pytest.raises(PDFInvalid, match="failed safely"):
+        resumes_module.parse_pdf_pages(_synthetic_pdf())
+
+
+@pytest.mark.asyncio
+async def test_pdf_ownership_is_checked_before_worker_and_event_loop_stays_live(
+    resume_database, monkeypatch, tmp_path
+):
+    factory = resume_database
+    owner_id, other_id = uuid.uuid4(), uuid.uuid4()
+    async with factory() as session:
+        async with session.begin():
+            session.add_all(
+                [
+                    User(id=owner_id, telegram_id=7211),
+                    User(id=other_id, telegram_id=7212),
+                ]
+            )
+        async with session.begin():
+            resume = Resume(
+                user_id=owner_id,
+                hh_resume_id="worker-owner",
+                title="Synthetic",
+            )
+            session.add(resume)
+        resume_id = resume.id
+    called = False
+
+    def must_not_parse(_payload):
+        nonlocal called
+        called = True
+        raise AssertionError("ownership must be checked first")
+
+    monkeypatch.setattr(resumes_module, "parse_pdf", must_not_parse)
+    with pytest.raises(ResumeNotOwned):
+        await ResumeService(factory).attach_pdf(
+            other_id, resume_id, _synthetic_pdf(), "application/pdf"
+        )
+    assert called is False
+
+    slow_worker = _write_worker(
+        tmp_path,
+        "import sys,time\ntime.sleep(.25)\n"
+        "sys.stdout.write('{\"error\":\"invalid\"}')\n",
+    )
+    monkeypatch.setattr(resumes_module, "PDF_WORKER_PATH", slow_worker)
+    monkeypatch.setattr(resumes_module, "PDF_WORKER_WALL_SECONDS", 1.0)
+    task = __import__("asyncio").create_task(
+        ResumeService(factory).attach_pdf(
+            owner_id, resume_id, _synthetic_pdf(), "application/pdf"
+        )
+    )
+    await __import__("asyncio").sleep(0.03)
+    assert task.done() is False
+    with pytest.raises(PDFInvalid):
+        await task
 
 
 @pytest.mark.asyncio
@@ -417,8 +514,11 @@ async def test_pdf_content_type_and_encrypted_artifact_digest_are_enforced(
             purpose="resume-artifact-v1",
         )
     )
-    assert artifact["sha256"] == hashlib.sha256(pdf).hexdigest()
-    assert artifact["text"].startswith("[page:1]")
+    assert set(artifact) == {"format", "hh", "pdf"}
+    assert artifact["hh"] is None
+    assert artifact["pdf"]["sha256"] == hashlib.sha256(pdf).hexdigest()
+    assert artifact["pdf"]["pages"][0]["page"] == 1
+    assert artifact["pdf"]["pages"][0]["text"].startswith("Sales Director")
     with pytest.raises(Exception):
         security.decrypt_bytes(
             uuid.uuid4(),
@@ -462,5 +562,109 @@ async def test_only_immutable_user_confirmed_summary_can_be_loaded(
     assert loaded.version == 1
     assert loaded.summary == _summary()
     assert confirmed == loaded
-    with pytest.raises(SummaryNotConfirmed, match="immutable"):
-        await service.confirm_summary(owner_id, resume_id, proposal_id)
+    repeated = await service.confirm_summary(owner_id, resume_id, proposal_id)
+    assert repeated == confirmed
+
+
+@pytest.mark.asyncio
+async def test_summary_reproposal_preserves_history_and_confirmation_idempotency(
+    resume_database,
+):
+    factory = resume_database
+    owner_id = uuid.uuid4()
+    async with factory() as session:
+        async with session.begin():
+            session.add(User(id=owner_id, telegram_id=7302))
+        async with session.begin():
+            resume = Resume(
+                user_id=owner_id,
+                hh_resume_id="history-owner",
+                title="History",
+            )
+            session.add(resume)
+        resume_id = resume.id
+    service = ResumeService(factory)
+    await service.store_hh_text(owner_id, resume_id, "Первый источник")
+    first_proposal = await service.store_proposal(owner_id, resume_id, _summary())
+    first = await service.confirm_summary(
+        owner_id, resume_id, first_proposal, "confirm-first"
+    )
+
+    await service.store_hh_text(owner_id, resume_id, "Второй источник")
+    second_proposal = await service.store_proposal(owner_id, resume_id, _summary())
+    second = await service.confirm_summary(
+        owner_id, resume_id, second_proposal, "confirm-second"
+    )
+
+    assert first.version == 1
+    assert second.version == 2
+    assert (await service.load_confirmed_summary(owner_id, resume_id)).id == second.id
+    assert (
+        await service.load_confirmed_summary(
+            owner_id, resume_id, version_id=first.id
+        )
+    ) == first
+    assert (
+        await service.confirm_summary(
+            owner_id, resume_id, second_proposal, "confirm-second"
+        )
+    ) == second
+
+
+@pytest.mark.asyncio
+async def test_expired_proposal_claim_recovers_and_stale_worker_loses(
+    resume_database,
+):
+    factory = resume_database
+    owner_id = uuid.uuid4()
+    async with factory() as session:
+        async with session.begin():
+            session.add(User(id=owner_id, telegram_id=7303))
+        async with session.begin():
+            resume = Resume(
+                user_id=owner_id,
+                hh_resume_id="claim-owner",
+                title="Claim",
+            )
+            session.add(resume)
+        resume_id = resume.id
+    service = ResumeService(factory)
+    await service.store_hh_text(owner_id, resume_id, "Руководитель продаж")
+    first = await service.begin_proposal(
+        owner_id,
+        resume_id,
+        idempotency_key="same-request",
+        model_provider="test",
+        model_name="test",
+    )
+    with pytest.raises(ProposalAlreadyClaimed):
+        await service.begin_proposal(
+            owner_id,
+            resume_id,
+            idempotency_key="same-request",
+            model_provider="test",
+            model_name="test",
+        )
+    async with factory() as session:
+        async with session.begin():
+            from app.models import ResumeSummaryProposal
+
+            row = await session.scalar(
+                select(ResumeSummaryProposal)
+                .where(ResumeSummaryProposal.id == first.proposal_id)
+                .with_for_update()
+            )
+            row.claim_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    recovered = await service.begin_proposal(
+        owner_id,
+        resume_id,
+        idempotency_key="same-request",
+        model_provider="test",
+        model_name="test",
+    )
+    assert recovered.claim_id != first.claim_id
+    with pytest.raises(ProposalClaimLost):
+        await service.complete_proposal(owner_id, resume_id, first, _summary())
+    assert (
+        await service.complete_proposal(owner_id, resume_id, recovered, _summary())
+    ) == recovered.proposal_id

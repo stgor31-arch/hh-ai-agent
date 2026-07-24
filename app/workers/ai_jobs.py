@@ -1,22 +1,30 @@
 """Bounded, evidence-only AI jobs for summaries, matching, and letters."""
 
 import asyncio
+import html
+import ipaddress
 import json
 import re
+import socket
 import unicodedata
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Protocol
+from urllib.parse import urlsplit
 
 import aiohttp
 from sqlalchemy import func, select
 
-from app.enums import VacancyState
+from app.enums import ResumeProposalState, VacancyState
 from app.models import Vacancy
 from app.security import encrypt_bytes
 from app.services.resumes import (
     CandidateSummary,
     ConfirmedCandidateSummary,
+    ProposalAlreadyClaimed,
+    ProposalClaim,
+    ProposalClaimLost,
     ResumeNotOwned,
     ResumeService,
     SummaryNotConfirmed,
@@ -66,6 +74,14 @@ class UngroundedLetter(AIJobError, ValueError):
     """A requested letter claim is absent from confirmed evidence."""
 
 
+class AIJobAlreadyClaimed(AIJobError):
+    """Another non-expired worker owns the vacancy."""
+
+
+class AIJobClaimLost(AIJobError):
+    """The vacancy changed or the worker claim was superseded."""
+
+
 class ModelAdapter(Protocol):
     async def generate(self, prompt: str) -> str:
         ...
@@ -75,6 +91,25 @@ class ModelAdapter(Protocol):
 class RelevanceResult:
     suitable: bool
     evidence_claims: tuple
+
+
+@dataclass(frozen=True)
+class _VacancyClaim:
+    vacancy_id: uuid.UUID
+    claim_id: uuid.UUID
+    kind: str
+    source_state: VacancyState
+    summary_version_id: uuid.UUID
+    profile_version_id: Any
+    vacancy: Vacancy
+
+
+def escape_letter_for_telegram_html(letter):
+    """Render model-adjacent plain text safely in Telegram HTML mode."""
+
+    if not isinstance(letter, str):
+        raise TypeError("letter must be text")
+    return html.escape(letter, quote=True)
 
 
 class OllamaAdapter:
@@ -87,9 +122,41 @@ class OllamaAdapter:
         model: str,
         timeout_seconds: float = 30,
         session_factory=aiohttp.ClientSession,
+        allowed_hosts=(),
     ):
-        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        if not isinstance(url, str):
             raise ValueError("Ollama URL must be HTTP(S)")
+        parts = urlsplit(url)
+        if (
+            parts.scheme not in ("http", "https")
+            or parts.path != "/api/generate"
+            or parts.query
+            or parts.fragment
+            or parts.username is not None
+            or parts.password is not None
+            or parts.hostname is None
+        ):
+            raise ValueError("Ollama URL must be an exact /api/generate endpoint")
+        try:
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+        except ValueError as exc:
+            raise ValueError("Ollama URL port is invalid") from exc
+        allowed = frozenset(str(item).casefold() for item in allowed_hosts)
+        hostname = parts.hostname.casefold()
+        explicit = hostname in allowed
+        try:
+            literal = ipaddress.ip_address(hostname)
+        except ValueError:
+            literal = None
+        if (
+            not explicit
+            and hostname not in ("localhost",)
+            and not (
+                literal is not None
+                and (literal.is_loopback or literal.is_private)
+            )
+        ):
+            raise ValueError("Ollama host is not allowlisted")
         if not isinstance(model, str) or not model.strip() or len(model) > 200:
             raise ValueError("Ollama model name is invalid")
         if (
@@ -99,9 +166,49 @@ class OllamaAdapter:
         ):
             raise ValueError("Ollama timeout must be between 1 and 60 seconds")
         self._url = url
+        self._hostname = hostname
+        self._port = port
+        self._explicit_host = explicit
         self._model = model.strip()
         self._timeout_seconds = float(timeout_seconds)
         self._session_factory = session_factory
+
+    async def _pinned_connector(self):
+        loop = asyncio.get_running_loop()
+        addresses = await loop.getaddrinfo(
+            self._hostname,
+            self._port,
+            type=socket.SOCK_STREAM,
+        )
+        ips = []
+        for family, _socktype, _proto, _canonname, sockaddr in addresses:
+            ip = ipaddress.ip_address(sockaddr[0])
+            if not self._explicit_host and not (ip.is_loopback or ip.is_private):
+                raise AIModelUnavailable("Ollama DNS target is not allowed")
+            value = str(ip)
+            if (family, value) not in ips:
+                ips.append((family, value))
+        if not ips:
+            raise AIModelUnavailable("Ollama host did not resolve")
+
+        class PinnedResolver(aiohttp.abc.AbstractResolver):
+            async def resolve(self, host, port=0, family=socket.AF_INET):
+                return [
+                    {
+                        "hostname": host,
+                        "host": value,
+                        "port": port,
+                        "family": item_family,
+                        "proto": 0,
+                        "flags": 0,
+                    }
+                    for item_family, value in ips
+                ]
+
+            async def close(self):
+                return None
+
+        return aiohttp.TCPConnector(resolver=PinnedResolver())
 
     async def generate(self, prompt: str) -> str:
         encoded = prompt.encode("utf-8") if isinstance(prompt, str) else b""
@@ -109,7 +216,10 @@ class OllamaAdapter:
             raise AIModelInvalid("model prompt exceeds the safe limit")
         timeout = aiohttp.ClientTimeout(total=self._timeout_seconds)
         try:
-            async with self._session_factory(timeout=timeout) as session:
+            connector = await self._pinned_connector()
+            async with self._session_factory(
+                timeout=timeout, connector=connector
+            ) as session:
                 async with session.post(
                     self._url,
                     json={
@@ -118,7 +228,10 @@ class OllamaAdapter:
                         "stream": False,
                         "format": "json",
                     },
+                    allow_redirects=False,
                 ) as response:
+                    if 300 <= response.status < 400:
+                        raise AIModelUnavailable("model redirects are disabled")
                     response.raise_for_status()
                     content_length = response.content_length
                     if (
@@ -195,22 +308,34 @@ def _all_confirmed_claims(summary: CandidateSummary):
             yield claim
 
 
-def _validate_summary_against_source(summary: CandidateSummary, source_text: str):
+def _validate_summary_against_source(summary: CandidateSummary, artifact):
     validate_candidate_summary(summary)
     for fragment in summary.evidence_fragments:
-        if fragment.text.casefold() not in source_text.casefold():
-            raise AIModelInvalid("model evidence is absent from the resume source")
-        if fragment.page is not None:
-            marker = "[page:%d]" % fragment.page
-            marker_start = source_text.find(marker)
-            if marker_start < 0:
-                raise AIModelInvalid("model PDF evidence has invalid page provenance")
-            next_marker = source_text.find("[page:", marker_start + len(marker))
-            page_text = source_text[
-                marker_start : next_marker if next_marker >= 0 else len(source_text)
-            ]
-            if fragment.text.casefold() not in page_text.casefold():
-                raise AIModelInvalid("model PDF evidence is on a different page")
+        if fragment.source == "hh":
+            hh = artifact.get("hh")
+            if (
+                hh is None
+                or fragment.page is not None
+                or fragment.text.casefold() not in hh["text"].casefold()
+            ):
+                raise AIModelInvalid("model HH evidence is absent from the HH source")
+        else:
+            pdf = artifact.get("pdf")
+            page = (
+                pdf["pages"][fragment.page - 1]
+                if pdf is not None
+                and fragment.page is not None
+                and fragment.page <= len(pdf["pages"])
+                else None
+            )
+            if (
+                page is None
+                or page["page"] != fragment.page
+                or fragment.text.casefold() not in page["text"].casefold()
+            ):
+                raise AIModelInvalid(
+                    "model PDF evidence is absent from the declared PDF page"
+                )
 
 
 def _validate_selected_claims(claims, summary: CandidateSummary):
@@ -316,11 +441,150 @@ class AIJobService:
         except Exception as exc:
             raise AIModelInvalid("model adapter failed") from exc
 
-    async def propose_summary(self, user_id, resume_id) -> CandidateSummary:
+    @staticmethod
+    def _clear_claim(vacancy):
+        vacancy.ai_claim_id = None
+        vacancy.ai_claim_kind = None
+        vacancy.ai_claim_source_state = None
+        vacancy.ai_claim_expires_at = None
+        vacancy.ai_claim_summary_version_id = None
+        vacancy.ai_claim_profile_version_id = None
+
+    async def _claim_vacancy(self, user_id, vacancy_id, kind, summary):
+        vacancy_id = _internal_uuid(vacancy_id, "vacancy_id")
+        claim_id = uuid.uuid4()
+        now = datetime.now(timezone.utc)
+        async with self._session_factory() as session:
+            async with session.begin():
+                vacancy = await session.scalar(
+                    select(Vacancy)
+                    .where(Vacancy.id == vacancy_id, Vacancy.user_id == user_id)
+                    .with_for_update()
+                )
+                if vacancy is None:
+                    raise CrossTenantAIJob("vacancy is unavailable for this user")
+                if (
+                    vacancy.resume_id != summary.resume_id
+                    or vacancy.confirmed_summary_version_id != summary.id
+                ):
+                    raise CrossTenantAIJob(
+                        "vacancy does not reference this confirmed summary version"
+                    )
+                if vacancy.state != VacancyState.FOUND:
+                    raise AIJobClaimLost("vacancy is no longer claimable")
+                if (
+                    vacancy.ai_claim_id is not None
+                    and vacancy.ai_claim_expires_at > now
+                ):
+                    raise AIJobAlreadyClaimed("vacancy already has an active worker")
+                vacancy.ai_claim_id = claim_id
+                vacancy.ai_claim_kind = kind
+                vacancy.ai_claim_source_state = VacancyState.FOUND.value
+                vacancy.ai_claim_expires_at = now + timedelta(seconds=120)
+                vacancy.ai_claim_summary_version_id = summary.id
+                vacancy.ai_claim_profile_version_id = vacancy.profile_version_id
+                await session.flush()
+                return _VacancyClaim(
+                    vacancy_id=vacancy.id,
+                    claim_id=claim_id,
+                    kind=kind,
+                    source_state=VacancyState.FOUND,
+                    summary_version_id=summary.id,
+                    profile_version_id=vacancy.profile_version_id,
+                    vacancy=vacancy,
+                )
+
+    @staticmethod
+    def _claim_matches(vacancy, claim):
+        return (
+            vacancy.ai_claim_id == claim.claim_id
+            and vacancy.ai_claim_kind == claim.kind
+            and vacancy.ai_claim_source_state == claim.source_state.value
+            and vacancy.ai_claim_summary_version_id == claim.summary_version_id
+            and vacancy.ai_claim_profile_version_id == claim.profile_version_id
+            and vacancy.confirmed_summary_version_id == claim.summary_version_id
+            and vacancy.profile_version_id == claim.profile_version_id
+            and vacancy.state == claim.source_state
+        )
+
+    async def _complete_vacancy(
+        self, user_id, claim, *, state, evaluation=None, letter=None
+    ):
+        async with self._session_factory() as session:
+            async with session.begin():
+                vacancy = await session.scalar(
+                    select(Vacancy)
+                    .where(
+                        Vacancy.id == claim.vacancy_id,
+                        Vacancy.user_id == user_id,
+                    )
+                    .with_for_update()
+                )
+                if vacancy is None or not self._claim_matches(vacancy, claim):
+                    raise AIJobClaimLost("vacancy AI claim is stale")
+                if evaluation is not None:
+                    vacancy.evaluation_encrypted = evaluation
+                if letter is not None:
+                    vacancy.letter_text_encrypted = letter
+                self._clear_claim(vacancy)
+                vacancy.state = state
+                vacancy.failure_code = None
+                vacancy.terminal_failure_at = None
+
+    async def _fail_vacancy(self, user_id, claim, failure_code):
+        async with self._session_factory() as session:
+            async with session.begin():
+                vacancy = await session.scalar(
+                    select(Vacancy)
+                    .where(
+                        Vacancy.id == claim.vacancy_id,
+                        Vacancy.user_id == user_id,
+                    )
+                    .with_for_update()
+                )
+                if vacancy is None or not self._claim_matches(vacancy, claim):
+                    raise AIJobClaimLost("vacancy AI claim is stale")
+                self._clear_claim(vacancy)
+                vacancy.state = VacancyState.FAILED
+                vacancy.failure_code = failure_code
+                vacancy.terminal_failure_at = await session.scalar(
+                    select(func.clock_timestamp())
+                )
+
+    async def propose_summary(
+        self, user_id, resume_id, *, idempotency_key=None
+    ) -> CandidateSummary:
         user_id = internal_user_id(user_id)
         resume_id = _internal_uuid(resume_id, "resume_id")
-        source_text = await self._resume_service.load_source_text(
-            user_id, resume_id
+        try:
+            claim = await self._resume_service.begin_proposal(
+                user_id,
+                resume_id,
+                idempotency_key=idempotency_key or str(uuid.uuid4()),
+                model_provider=type(self._model).__name__,
+                model_name=getattr(self._model, "_model", type(self._model).__name__),
+            )
+        except ProposalAlreadyClaimed as exc:
+            raise AIJobAlreadyClaimed(str(exc)) from exc
+        if not isinstance(claim, ProposalClaim):
+            if claim.state == ResumeProposalState.SUCCEEDED:
+                return await self._resume_service.load_proposal_summary(
+                    user_id, resume_id, claim.id
+                )
+            if claim.failure_code == "ai_timeout":
+                raise AIModelTimeout("previous idempotent proposal timed out")
+            if claim.failure_code == "ai_unavailable":
+                raise AIModelUnavailable(
+                    "previous idempotent proposal was unavailable"
+                )
+            raise AIModelInvalid("previous idempotent proposal failed")
+        artifact = claim.artifact
+        source_text = json.dumps(
+            artifact,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
         )
         prompt = (
             "Сформируй только JSON-объект без Markdown. Верхние поля строго: "
@@ -346,12 +610,15 @@ class AIJobService:
             })
             try:
                 summary = summary_from_payload(payload)
-                _validate_summary_against_source(summary, source_text)
+                _validate_summary_against_source(summary, artifact)
             except (TypeError, ValueError) as exc:
                 raise AIModelInvalid("candidate summary is invalid") from exc
-            await self._resume_service.store_proposal(
-                user_id, resume_id, summary
-            )
+            try:
+                await self._resume_service.complete_proposal(
+                    user_id, resume_id, claim, summary
+                )
+            except ProposalClaimLost as stale:
+                raise AIJobClaimLost("proposal AI claim is stale") from stale
             return summary
         except AIJobError as exc:
             failure_code = (
@@ -361,15 +628,19 @@ class AIJobService:
                 if isinstance(exc, AIModelUnavailable)
                 else "ai_invalid"
             )
-            await self._resume_service.mark_proposal_failed(
-                user_id, resume_id, failure_code
-            )
+            try:
+                await self._resume_service.fail_proposal(
+                    user_id, resume_id, claim, failure_code
+                )
+            except ProposalClaimLost as stale:
+                raise AIJobClaimLost("proposal AI claim is stale") from stale
             raise
 
     @staticmethod
     def _require_confirmed(summary):
         if not isinstance(summary, ConfirmedCandidateSummary):
             raise TypeError("letter generation requires a confirmed summary")
+        summary_id = _internal_uuid(summary.id, "summary_version_id")
         user_id = internal_user_id(summary.user_id)
         resume_id = _internal_uuid(summary.resume_id, "resume_id")
         if (
@@ -379,20 +650,21 @@ class AIJobService:
         ):
             raise ValueError("confirmed summary version is invalid")
         validate_candidate_summary(summary.summary)
-        return user_id, resume_id
+        return user_id, resume_id, summary_id
 
     async def _durable_confirmed(self, summary):
-        user_id, resume_id = self._require_confirmed(summary)
+        user_id, resume_id, summary_id = self._require_confirmed(summary)
         try:
             durable = await self._resume_service.load_confirmed_summary(
-                user_id, resume_id
+                user_id, resume_id, version_id=summary_id
             )
         except (ResumeNotOwned, SummaryNotConfirmed, ValueError) as exc:
             raise CrossTenantAIJob(
                 "confirmed summary is unavailable for this user"
             ) from exc
         if (
-            durable.version != summary.version
+            durable.id != summary.id
+            or durable.version != summary.version
             or durable.summary != summary.summary
         ):
             raise CrossTenantAIJob(
@@ -441,9 +713,10 @@ class AIJobService:
             vacancy.id if isinstance(vacancy, Vacancy) else vacancy,
             "vacancy_id",
         )
-        owned = await self._owned_vacancy(user_id, vacancy_id)
-        if owned.resume_id != resume_id:
-            raise CrossTenantAIJob("vacancy resume does not match confirmed summary")
+        claim = await self._claim_vacancy(
+            user_id, vacancy_id, "letter", summary
+        )
+        owned = claim.vacancy
         prompt_payload = {
             "vacancy": {
                 "title": _safe_text(owned.title or "", maximum=255),
@@ -482,32 +755,16 @@ class AIJobService:
                 if isinstance(exc, UngroundedLetter)
                 else "ai_invalid"
             )
-            await self._mark_vacancy_failed(user_id, vacancy_id, failure_code)
+            await self._fail_vacancy(user_id, claim, failure_code)
             raise
         encrypted = encrypt_bytes(
             user_id,
             letter.encode("utf-8"),
             purpose=VACANCY_LETTER_PURPOSE,
         )
-        async with self._session_factory() as session:
-            async with session.begin():
-                durable = await session.scalar(
-                    select(Vacancy)
-                    .where(
-                        Vacancy.id == vacancy_id,
-                        Vacancy.user_id == user_id,
-                        Vacancy.resume_id == resume_id,
-                    )
-                    .with_for_update()
-                )
-                if durable is None:
-                    raise CrossTenantAIJob(
-                        "vacancy is unavailable for this confirmed summary"
-                    )
-                durable.letter_text_encrypted = encrypted
-                durable.state = VacancyState.PREPARED
-                durable.failure_code = None
-                durable.terminal_failure_at = None
+        await self._complete_vacancy(
+            user_id, claim, state=VacancyState.PREPARED, letter=encrypted
+        )
         return letter
 
     async def evaluate_relevance(self, summary, vacancy) -> RelevanceResult:
@@ -519,9 +776,10 @@ class AIJobService:
             vacancy.id if isinstance(vacancy, Vacancy) else vacancy,
             "vacancy_id",
         )
-        owned = await self._owned_vacancy(user_id, vacancy_id)
-        if owned.resume_id != resume_id:
-            raise CrossTenantAIJob("vacancy resume does not match confirmed summary")
+        claim = await self._claim_vacancy(
+            user_id, vacancy_id, "relevance", summary
+        )
+        owned = claim.vacancy
         prompt_payload = {
             "vacancy": {
                 "title": _safe_text(owned.title or "", maximum=255),
@@ -566,7 +824,7 @@ class AIJobService:
                 if isinstance(exc, UngroundedLetter)
                 else "ai_invalid"
             )
-            await self._mark_vacancy_failed(user_id, vacancy_id, failure_code)
+            await self._fail_vacancy(user_id, claim, failure_code)
             raise
         result = RelevanceResult(
             suitable=payload["suitable"],
@@ -587,27 +845,10 @@ class AIJobService:
             ).encode("utf-8"),
             purpose=VACANCY_EVALUATION_PURPOSE,
         )
-        async with self._session_factory() as session:
-            async with session.begin():
-                durable = await session.scalar(
-                    select(Vacancy)
-                    .where(
-                        Vacancy.id == vacancy_id,
-                        Vacancy.user_id == user_id,
-                        Vacancy.resume_id == resume_id,
-                    )
-                    .with_for_update()
-                )
-                if durable is None:
-                    raise CrossTenantAIJob(
-                        "vacancy is unavailable for this confirmed summary"
-                    )
-                durable.evaluation_encrypted = encrypted
-                durable.state = (
-                    VacancyState.FOUND
-                    if result.suitable
-                    else VacancyState.FILTERED
-                )
-                durable.failure_code = None
-                durable.terminal_failure_at = None
+        await self._complete_vacancy(
+            user_id,
+            claim,
+            state=VacancyState.FOUND if result.suitable else VacancyState.FILTERED,
+            evaluation=encrypted,
+        )
         return result

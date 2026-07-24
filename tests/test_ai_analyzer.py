@@ -65,6 +65,25 @@ async def test_analysis_rejects_extra_model_fields(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_analysis_never_persists_model_reason_prose(monkeypatch):
+    async def respond(*args, **kwargs):
+        return json.dumps(
+            {
+                "suitable": True,
+                "reason": "Телефон +79990000000\u202e SECRET " + "X" * 10_000,
+            }
+        )
+
+    monkeypatch.setattr(ai_analyzer, "_call_ollama", respond)
+
+    result = await ai_analyzer.analyze_vacancy("National KAM", "JBP")
+
+    assert result.reason == "Подходит по подтвержденным коммерческим критериям"
+    assert "+7999" not in result.reason
+    assert "\u202e" not in result.reason
+
+
+@pytest.mark.asyncio
 async def test_analysis_transport_failure_raises(monkeypatch):
     async def fail(*args, **kwargs):
         raise OSError("offline")
