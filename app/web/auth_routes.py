@@ -105,6 +105,15 @@ async def _reject_nonempty_body(request: Request) -> None:
             raise _error(400, "credential payloads are not accepted")
 
 
+async def _read_capped_body(request: Request, limit: int) -> bytes:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > limit:
+            raise _error(400, "login link unavailable")
+        body.extend(chunk)
+    return bytes(body)
+
+
 def create_auth_router(
     hh_sessions,
     *,
@@ -119,6 +128,8 @@ def create_auth_router(
         if display_public_base_url
         else None
     )
+    if display_origin is not None and display_origin == expected_origin:
+        raise ValueError("application and display origins must be distinct")
     router = APIRouter()
 
     @router.get("/hh/auth", response_class=HTMLResponse)
@@ -180,9 +191,7 @@ else {
         content_length = request.headers.get("content-length")
         if content_length and (not content_length.isdecimal() or int(content_length) > 2048):
             raise _error(400, "login link unavailable")
-        raw_body = await request.body()
-        if len(raw_body) > 2048:
-            raise _error(400, "login link unavailable")
+        raw_body = await _read_capped_body(request, 2048)
         try:
             body = json.loads(raw_body)
             raw_token = body["token"]

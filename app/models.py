@@ -162,6 +162,11 @@ class HHAuthorizationSession(UpdatedAtMixin, Base):
             "status",
             "expires_at",
         ),
+        Index(
+            "ix_hh_authorization_destroy_pending",
+            "destroy_pending",
+            "updated_at",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -182,6 +187,14 @@ class HHAuthorizationSession(UpdatedAtMixin, Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    destroy_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    destroy_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    destroy_last_error: Mapped[Optional[str]] = mapped_column(String(500))
+    destroyed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
 
 class HHAccount(UpdatedAtMixin, Base):

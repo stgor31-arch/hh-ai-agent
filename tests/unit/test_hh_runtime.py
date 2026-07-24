@@ -1,0 +1,157 @@
+import ipaddress
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from ops.hh_auth_runtime.engine import DockerRuntimeEngine, RuntimeLaunchRequest
+from ops.hh_auth_runtime.gateway_store import (
+    GatewayTokenExpired,
+    GatewayTokenReplay,
+    InMemoryGatewayRegistry,
+)
+from ops.hh_auth_runtime.orchestrator import (
+    InMemoryRuntimeEngine,
+    PrivilegedOrchestrator,
+    RuntimeLedger,
+)
+from ops.hh_auth_runtime.policy import EgressPolicy
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "::1",
+        "fe80::1",
+    ],
+)
+def test_egress_policy_rejects_private_link_local_metadata_and_host(address):
+    policy = EgressPolicy(("hh.ru", ".hh.ru", ".hhcdn.ru"))
+
+    assert policy.allows("api.hh.ru", ipaddress.ip_address(address)) is False
+
+
+def test_egress_policy_allows_only_configured_hh_public_endpoints():
+    policy = EgressPolicy(("hh.ru", ".hh.ru", ".hhcdn.ru"))
+
+    assert policy.allows("api.hh.ru", ipaddress.ip_address("93.184.216.34"))
+    assert policy.allows("cdn.hhcdn.ru", ipaddress.ip_address("93.184.216.34"))
+    assert not policy.allows("evil.example", ipaddress.ip_address("93.184.216.34"))
+    assert not policy.allows("fakehh.ru", ipaddress.ip_address("93.184.216.34"))
+
+
+@pytest.mark.asyncio
+async def test_gateway_access_token_is_single_use_expiring_and_independently_revocable():
+    registry = InMemoryGatewayRegistry()
+    now = datetime.now(timezone.utc)
+    await registry.register(
+        "runtime-1",
+        "display-access-token-with-entropy",
+        "ws://browser-runtime-1:6080/websockify?token=internal",
+        now + timedelta(minutes=15),
+    )
+
+    grant = await registry.redeem(
+        "runtime-1", "display-access-token-with-entropy", now
+    )
+    target = await registry.authorize("runtime-1", grant, now)
+    assert target.startswith("ws://browser-runtime-1:6080/")
+    with pytest.raises(GatewayTokenReplay):
+        await registry.redeem(
+            "runtime-1", "display-access-token-with-entropy", now
+        )
+
+    await registry.revoke("runtime-1")
+    with pytest.raises(GatewayTokenExpired):
+        await registry.authorize("runtime-1", grant, now)
+
+
+@pytest.mark.asyncio
+async def test_create_redeem_snapshot_destroy_and_hard_ttl_reaper_is_failure_isolated():
+    now = datetime.now(timezone.utc)
+    registry = InMemoryGatewayRegistry()
+    engine = InMemoryRuntimeEngine()
+    ledger = RuntimeLedger(":memory:")
+    orchestrator = PrivilegedOrchestrator(
+        engine,
+        registry,
+        ledger,
+        public_display_origin="https://display.example.test",
+        runtime_id_factory=iter(("runtime-1", "runtime-2")).__next__,
+        access_token_factory=lambda: "display-access-token-with-entropy",
+    )
+
+    first = await orchestrator.create(
+        authorization_session_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        user_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        generation=1,
+        expires_at=now + timedelta(seconds=1),
+        now=now,
+    )
+    grant = await registry.redeem(
+        first.runtime_id, "display-access-token-with-entropy", now
+    )
+    assert await registry.authorize(first.runtime_id, grant, now)
+    snapshot = await orchestrator.snapshot(first.runtime_id, now=now)
+    assert snapshot["current_url"] == "https://hh.ru/applicant/resumes"
+
+    second = await orchestrator.create(
+        authorization_session_id="cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        user_id="dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        generation=1,
+        expires_at=now + timedelta(seconds=1),
+        now=now,
+    )
+    engine.fail_destroy_once.add(first.runtime_id)
+    result = await orchestrator.reap(now=now + timedelta(seconds=2))
+
+    assert result == {"due": 2, "destroyed": 1, "pending": 1}
+    assert ledger.get(first.runtime_id).status == "destroy_pending"
+    assert ledger.get(second.runtime_id).status == "destroyed"
+    assert await registry.is_revoked(first.runtime_id)
+    assert await registry.is_revoked(second.runtime_id)
+
+    result = await orchestrator.reap(now=now + timedelta(seconds=3))
+    assert result == {"due": 1, "destroyed": 1, "pending": 0}
+    assert ledger.get(first.runtime_id).status == "destroyed"
+
+
+def test_docker_engine_launch_enforces_internal_network_and_hardening():
+    engine = DockerRuntimeEngine(
+        browser_image="registry.example/hh-browser@sha256:" + "a" * 64,
+        gateway_container="hh-display-gateway",
+        egress_proxy_container="hh-egress-proxy",
+    )
+    request = RuntimeLaunchRequest(
+        runtime_id="runtime-1",
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=15),
+    )
+
+    commands = engine.build_launch_commands(request)
+    rendered = [" ".join(command) for command in commands]
+
+    assert any("network create --internal hh-auth-runtime-1" in row for row in rendered)
+    run = next(row for row in rendered if " run " in " %s " % row)
+    assert "--cap-drop ALL" in run
+    assert "--security-opt no-new-privileges" in run
+    assert "--read-only" in run
+    assert "--user 10001:10001" in run
+    assert "--network hh-auth-runtime-1" in run
+    assert "HH_BROWSER_PROXY=http://egress:8080" in run
+    assert "--publish" not in run and "-p " not in run
+    assert "/var/run/docker.sock" not in run
+    connect_rows = [row for row in rendered if " network connect " in " %s " % row]
+    assert any(
+        row.endswith("hh-auth-runtime-1 hh-egress-proxy")
+        for row in connect_rows
+    )
+    assert any(
+        row.endswith("hh-auth-runtime-1 hh-display-gateway")
+        for row in connect_rows
+    )
+    compile(engine.snapshot_program(), "<snapshot-program>", "exec")

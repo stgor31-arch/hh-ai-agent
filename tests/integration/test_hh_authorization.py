@@ -226,6 +226,23 @@ async def test_authenticated_state_is_encrypted_validated_and_bound_to_owner(
             user_id,
             {"cookies": [{"name": "missing-required-cookie-fields"}], "origins": []},
         )
+    for unsafe_origin in (
+        "https://user@hh.ru",
+        "https://hh.ru:444",
+        "https://hh.ru/path",
+        "https://hh.ru?query=1",
+        "https://hh.ru#fragment",
+    ):
+        with pytest.raises(HHSessionStateInvalid):
+            await service.save_verified_storage_state(
+                user_id,
+                {
+                    "cookies": VALID_STATE["cookies"],
+                    "origins": [
+                        {"origin": unsafe_origin, "localStorage": []}
+                    ],
+                },
+            )
 
 
 @pytest.mark.asyncio
@@ -459,6 +476,8 @@ class FakeDisplayOrchestrator:
         self.snapshot_entered = asyncio.Event()
         self.snapshot_release = asyncio.Event()
         self.block_snapshot = False
+        self.fail_destroy_once = set()
+        self.fail_snapshot = False
 
     async def create(self, request):
         self.requests.append(request)
@@ -472,6 +491,8 @@ class FakeDisplayOrchestrator:
         )
 
     async def snapshot(self, runtime_id):
+        if self.fail_snapshot:
+            raise RuntimeError("injected snapshot failure")
         self.snapshot_entered.set()
         if self.block_snapshot:
             await self.snapshot_release.wait()
@@ -484,6 +505,9 @@ class FakeDisplayOrchestrator:
         )
 
     async def destroy(self, runtime_id):
+        if runtime_id in self.fail_destroy_once:
+            self.fail_destroy_once.remove(runtime_id)
+            raise RuntimeError("injected destroy failure")
         self.destroyed.append(runtime_id)
 
     async def aclose(self):
@@ -659,6 +683,110 @@ async def test_cleanup_is_bounded_and_removes_retained_tokens(
     assert token_count == 1
 
 
+@pytest.mark.asyncio
+async def test_destroy_outbox_retries_failures_without_blocking_other_runtimes(
+    hh_session_factory,
+):
+    old = datetime.now(timezone.utc) - timedelta(minutes=1)
+    async with hh_session_factory() as session:
+        async with session.begin():
+            first = User(telegram_id=61815, state=UserState.HH_PENDING)
+            second = User(telegram_id=61816, state=UserState.HH_PENDING)
+            session.add_all([first, second])
+            await session.flush()
+            rows = [
+                HHAuthorizationSession(
+                    user_id=first.id,
+                    generation=1,
+                    nonce_hash=security.hash_token("destroy-first"),
+                    runtime_id="runtime-destroy-first",
+                    status=HHAuthorizationStatus.ACTIVE,
+                    expires_at=old,
+                ),
+                HHAuthorizationSession(
+                    user_id=second.id,
+                    generation=1,
+                    nonce_hash=security.hash_token("destroy-second"),
+                    runtime_id="runtime-destroy-second",
+                    status=HHAuthorizationStatus.ACTIVE,
+                    expires_at=old,
+                ),
+            ]
+            session.add_all(rows)
+    orchestrator = FakeDisplayOrchestrator()
+    orchestrator.fail_destroy_once.add("runtime-destroy-first")
+    service = HHSessions(
+        hh_session_factory,
+        public_base_url="https://accounts.example.test",
+        display_orchestrator=orchestrator,
+    )
+
+    await service.cleanup_expired(limit=10)
+
+    async with hh_session_factory() as session:
+        first_row = await session.scalar(
+            select(HHAuthorizationSession).where(
+                HHAuthorizationSession.runtime_id == "runtime-destroy-first"
+            )
+        )
+        second_row = await session.scalar(
+            select(HHAuthorizationSession).where(
+                HHAuthorizationSession.runtime_id == "runtime-destroy-second"
+            )
+        )
+    assert first_row.destroy_pending is True
+    assert first_row.destroy_attempts == 1
+    assert first_row.destroyed_at is None
+    assert second_row.destroy_pending is False
+    assert second_row.destroyed_at is not None
+    assert orchestrator.destroyed == ["runtime-destroy-second"]
+
+    await service.cleanup_expired(limit=10)
+    async with hh_session_factory() as session:
+        first_row = await session.scalar(
+            select(HHAuthorizationSession).where(
+                HHAuthorizationSession.runtime_id == "runtime-destroy-first"
+            )
+        )
+    assert first_row.destroy_pending is False
+    assert first_row.destroyed_at is not None
+    assert orchestrator.destroyed[-1] == "runtime-destroy-first"
+
+
+@pytest.mark.asyncio
+async def test_snapshot_failure_becomes_terminal_and_queues_runtime_destruction(
+    hh_session_factory,
+):
+    async with hh_session_factory() as session:
+        async with session.begin():
+            user = User(telegram_id=61817, state=UserState.HH_PENDING)
+            session.add(user)
+        user_id = user.id
+    orchestrator = FakeDisplayOrchestrator()
+    orchestrator.fail_snapshot = True
+    service = HHSessions(
+        hh_session_factory,
+        public_base_url="https://accounts.example.test",
+        display_orchestrator=orchestrator,
+    )
+    nonce = "snapshot-failure-nonce-value"
+    handle = await service.begin_web_login(user_id, nonce)
+
+    with pytest.raises(HHAuthenticationIncomplete):
+        await service.complete_web_login(
+            user_id, nonce, handle.authorization_session_id
+        )
+
+    async with hh_session_factory() as session:
+        authorization = await session.get(
+            HHAuthorizationSession, handle.authorization_session_id
+        )
+    assert authorization.status == HHAuthorizationStatus.FAILED
+    assert authorization.destroy_pending is False
+    assert authorization.destroyed_at is not None
+    assert orchestrator.destroyed == [handle.runtime_id]
+
+
 class BlockingPage(FakePage):
     def __init__(self, entered, release):
         super().__init__()
@@ -770,6 +898,22 @@ async def test_protected_web_exchange_blocks_replay_idor_and_csrf_and_disables_c
         )
         assert wrong_origin.status_code == 403
         assert raw_login_token not in wrong_origin.text
+
+        async def oversized_exchange_chunks():
+            yield b"x" * 1500
+            yield b"x" * 600
+            raise AssertionError("exchange read beyond the 2 KiB cap")
+
+        oversized_exchange = await client.post(
+            "/hh/auth/exchange",
+            headers={
+                "Origin": "https://accounts.example.test",
+                "Content-Type": "application/json",
+            },
+            content=oversized_exchange_chunks(),
+        )
+        assert oversized_exchange.status_code == 400
+        assert sessions.consumed == []
 
         exchange = await client.post(
             "/hh/auth/exchange",

@@ -184,13 +184,20 @@ class Settings(BaseSettings):
                 )
                 from app.security import canonical_https_origin
 
-                canonical_https_origin(self.hh_display_public_base_url)
+                display_origin = canonical_https_origin(
+                    self.hh_display_public_base_url
+                )
+                application_origin = canonical_https_origin(self.public_base_url)
             except (AttributeError, TypeError, ValueError):
                 orchestrator_valid = False
             if not orchestrator_valid:
                 raise ValueError("HH display origins are not secure")
             if len(self.hh_display_orchestrator_token) < 32:
                 raise ValueError("HH display orchestrator token is too short")
+            if display_origin == application_origin:
+                raise ValueError(
+                    "application and display origins must be distinct"
+                )
         if self.hh_auth_max_sessions_per_user > self.hh_auth_max_global_sessions:
             raise ValueError("HH per-user session cap cannot exceed global cap")
         return self

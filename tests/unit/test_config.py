@@ -182,3 +182,9 @@ def test_enabled_hh_auth_rejects_public_or_credentialed_orchestrator_and_unsafe_
             hh_auth_max_global_sessions=1,
             hh_auth_max_sessions_per_user=2,
         )
+    with pytest.raises(ValidationError, match="distinct"):
+        Settings(
+            **{**common, "public_base_url": "https://same.example.test"},
+            hh_display_orchestrator_url="http://127.0.0.1:8099",
+            hh_display_public_base_url="https://same.example.test",
+        )

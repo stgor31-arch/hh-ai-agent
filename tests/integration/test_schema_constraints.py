@@ -208,6 +208,10 @@ def test_orm_sensitive_columns_are_encrypted_envelope_contracts():
         "expires_at",
         "completed_at",
         "revoked_at",
+        "destroy_pending",
+        "destroy_attempts",
+        "destroy_last_error",
+        "destroyed_at",
         "created_at",
         "updated_at",
     } == set(HHAuthorizationSession.__table__.columns.keys())
@@ -330,6 +334,10 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
         "runtime_id",
         "status",
         "expires_at",
+        "destroy_pending",
+        "destroy_attempts",
+        "destroy_last_error",
+        "destroyed_at",
     } <= columns["hh_authorization_sessions"]
     assert foreign_keys["fk_notifications_vacancy_user"]["constrained_columns"] == [
         "vacancy_id",

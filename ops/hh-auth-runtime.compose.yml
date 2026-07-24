@@ -1,0 +1,70 @@
+services:
+  gateway-store:
+    image: ${REDIS_IMAGE:?set a digest-pinned Redis image}
+    command: ["redis-server", "--save", "", "--appendonly", "yes"]
+    networks: [control]
+
+  display-gateway:
+    container_name: hh-display-gateway
+    build:
+      context: ..
+      dockerfile: ops/hh-auth-gateway/Dockerfile
+      args:
+        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:?set a digest-pinned Python image}
+    environment:
+      HH_GATEWAY_REDIS_URL: redis://gateway-store:6379/0
+      HH_DISPLAY_PUBLIC_ORIGIN: ${HH_DISPLAY_PUBLIC_ORIGIN:?set HTTPS origin}
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m"]
+    networks: [control, public-edge]
+
+  egress-proxy:
+    container_name: hh-egress-proxy
+    build:
+      context: ..
+      dockerfile: ops/hh-auth-egress/Dockerfile
+      args:
+        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:?set a digest-pinned Python image}
+    environment:
+      HH_EGRESS_ALLOWLIST: hh.ru,.hh.ru,hhcdn.ru,.hhcdn.ru,hhstatic.ru,.hhstatic.ru,hhcdn.io,.hhcdn.io
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    networks: [egress-uplink]
+
+  privileged-orchestrator:
+    container_name: hh-privileged-orchestrator
+    build:
+      context: ..
+      dockerfile: ops/hh-auth-orchestrator/Dockerfile
+      args:
+        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:?set a digest-pinned Python image}
+    environment:
+      HH_BROWSER_IMAGE: ${BROWSER_IMAGE:?set a digest-pinned browser image}
+      HH_GATEWAY_REDIS_URL: redis://gateway-store:6379/0
+      HH_DISPLAY_PUBLIC_ORIGIN: ${HH_DISPLAY_PUBLIC_ORIGIN:?set HTTPS origin}
+      HH_ORCHESTRATOR_TOKEN: ${HH_ORCHESTRATOR_TOKEN:?set at least 32 characters}
+      HH_ORCHESTRATOR_DB: /var/lib/hh/state.db
+      HH_GATEWAY_CONTAINER: hh-display-gateway
+      HH_EGRESS_CONTAINER: hh-egress-proxy
+      DOCKER_HOST: unix:///run/hh-engine/docker.sock
+    volumes:
+      - ${HH_ENGINE_SOCKET:?set dedicated HH engine socket}:/run/hh-engine/docker.sock
+      - orchestrator-state:/var/lib/hh
+    group_add:
+      - ${DOCKER_GID:?set the host Docker socket group id}
+    networks: [control]
+
+networks:
+  control:
+    internal: true
+    name: ${HH_APP_CONTROL_NETWORK:?set shared private app control network}
+  public-edge:
+    external: true
+    name: ${HH_PUBLIC_EDGE_NETWORK:?set TLS proxy network}
+  egress-uplink: {}
+
+volumes:
+  orchestrator-state: {}

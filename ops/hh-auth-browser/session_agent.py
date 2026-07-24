@@ -8,6 +8,8 @@ import os
 from aiohttp import web
 from playwright.async_api import async_playwright
 
+from hh_auth_markers import MARKER_SELECTORS
+
 
 async def _authorized(request):
     supplied = request.headers.get("Authorization", "")
@@ -19,23 +21,15 @@ async def _authorized(request):
 async def snapshot(request):
     await _authorized(request)
     page = request.app["page"]
-    marker_selectors = {
-        "captcha": (
-            '[data-qa*="captcha"], iframe[src*="captcha"], '
-            'input[name*="captcha"]'
-        ),
-        "applicant-account": (
-            '[data-qa="mainmenu_applicantProfile"], '
-            '[data-qa="applicant-profile"]'
-        ),
-        "applicant-resumes": (
-            'a[data-qa="resumes-link"], [data-qa="mainmenu_myResumes"]'
-        ),
-    }
     markers = []
-    for name, selector in marker_selectors.items():
+    for name, selectors in MARKER_SELECTORS.items():
         try:
-            if await page.locator(selector).first.is_visible():
+            if any(
+                [
+                    await page.locator(selector).first.is_visible()
+                    for selector in selectors
+                ]
+            ):
                 markers.append(name)
         except Exception:
             pass
@@ -61,6 +55,9 @@ async def main():
             "--disable-sync",
             "--no-first-run",
             "--no-default-browser-check",
+            "--proxy-server=%s" % os.environ["HH_BROWSER_PROXY"],
+            "--proxy-bypass-list=<-loopback>",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE egress",
         ],
     )
     context = await browser.new_context()
@@ -79,7 +76,7 @@ async def main():
     app.router.add_post("/snapshot", snapshot)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", 8765).start()
+    await web.TCPSite(runner, "127.0.0.1", 8765).start()
     await asyncio.Event().wait()
 
 

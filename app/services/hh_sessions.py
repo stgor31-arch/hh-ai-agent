@@ -13,6 +13,11 @@ from urllib.parse import quote
 from sqlalchemy import delete, func, or_, select, update
 
 from app.enums import HHAccountState, HHAuthorizationStatus, UserState
+from app.hh_auth_markers import (
+    AUTHENTICATED_ACCOUNT_SELECTORS,
+    AUTHENTICATED_RESUME_SELECTORS,
+    CAPTCHA_SELECTORS,
+)
 from app.models import (
     AuditEvent,
     HHAccount,
@@ -36,22 +41,6 @@ HH_HOME_URL = "https://hh.ru/"
 HH_STORAGE_PURPOSE = "hh-storage-state-v1"
 _GLOBAL_AUTH_LOCK = 0x484841555448
 
-AUTHENTICATED_ACCOUNT_SELECTORS = (
-    '[data-qa="mainmenu_applicantProfile"]',
-    '[data-qa="applicant-profile"]',
-)
-AUTHENTICATED_RESUME_SELECTORS = (
-    'a[data-qa="resumes-link"]',
-    '[data-qa="mainmenu_myResumes"]',
-)
-CAPTCHA_SELECTORS = (
-    '[data-qa*="captcha"]',
-    '[class*="captcha"]',
-    'iframe[src*="captcha"]',
-    'input[name*="captcha"]',
-    'text="Введите код с картинки"',
-    'text="Подтвердите, что вы не робот"',
-)
 HH_AUTH_ALLOWED_USER_STATES = (
     UserState.HH_PENDING,
     UserState.RESUME_PENDING,
@@ -167,14 +156,20 @@ def _serialize_storage_state(state_json: Any, *, require_resumable=False) -> byt
     for origin in origins:
         if set(origin) != {"origin", "localStorage"}:
             raise HHSessionStateInvalid("storage state origin is malformed")
-        parts = urlsplit(origin["origin"]) if isinstance(origin["origin"], str) else None
+        value = origin["origin"]
+        parts = urlsplit(value) if isinstance(value, str) else None
+        try:
+            canonical = canonical_https_origin(value)
+        except (AttributeError, TypeError, ValueError):
+            canonical = ""
+        canonical_host = urlsplit(canonical).hostname
         if (
             parts is None
-            or parts.scheme != "https"
-            or parts.hostname is None
+            or parts.path != ""
+            or canonical_host is None
             or (
-                parts.hostname.lower() != "hh.ru"
-                and not parts.hostname.lower().endswith(".hh.ru")
+                canonical_host != "hh.ru"
+                and not canonical_host.endswith(".hh.ru")
             )
             or not isinstance(origin["localStorage"], list)
             or any(
@@ -673,7 +668,21 @@ class HHSessions:
                     authorization.status = HHAuthorizationStatus.ACTIVE
                     accepted = True
         if not accepted:
-            await self._display_orchestrator.destroy(handle.runtime_id)
+            async with self._session_factory() as session:
+                async with session.begin():
+                    authorization = await session.get(
+                        HHAuthorizationSession,
+                        authorization_id,
+                        with_for_update=True,
+                    )
+                    if authorization is not None:
+                        authorization.runtime_id = handle.runtime_id
+                        authorization.status = HHAuthorizationStatus.FAILED
+                        authorization.destroy_pending = True
+                        authorization.destroy_last_error = None
+            await self._reconcile_destroy_pending(
+                limit=1, authorization_ids=(authorization_id,)
+            )
             raise HHBrowserUnavailable("interactive HH browser is unavailable")
         return DisplaySessionHandle(
             runtime_id=handle.runtime_id,
@@ -775,6 +784,8 @@ class HHSessions:
                         account.captcha_detected_at = None
                         authorization.status = HHAuthorizationStatus.COMPLETED
                         authorization.completed_at = now
+                        authorization.destroy_pending = True
+                        authorization.destroy_last_error = None
                         if user.state == UserState.HH_PENDING:
                             user.state = UserState.RESUME_PENDING
                         session.add(
@@ -810,9 +821,21 @@ class HHSessions:
                 HHAuthorizationStatus.FAILED,
             )
             raise
+        except Exception as exc:
+            await self._terminate_authorization(
+                authorization_id,
+                user_id,
+                generation,
+                HHAuthorizationStatus.FAILED,
+            )
+            raise HHAuthenticationIncomplete(
+                "interactive HH snapshot failed"
+            ) from exc
         finally:
             if runtime_id:
-                await self._display_orchestrator.destroy(runtime_id)
+                await self._reconcile_destroy_pending(
+                    limit=1, authorization_ids=(authorization_id,)
+                )
 
     async def _terminate_authorization(
         self,
@@ -850,6 +873,9 @@ class HHSessions:
                 ):
                     return False
                 authorization.status = status
+                if authorization.runtime_id:
+                    authorization.destroy_pending = True
+                    authorization.destroy_last_error = None
                 if (
                     account_state is not None
                     and account is not None
@@ -1008,7 +1034,8 @@ class HHSessions:
                     authorization.status = HHAuthorizationStatus.REVOKED
                     authorization.revoked_at = now
                     if authorization.runtime_id:
-                        runtime_ids.append(authorization.runtime_id)
+                        authorization.destroy_pending = True
+                        authorization.destroy_last_error = None
                 await session.flush()
                 session.add(
                     AuditEvent(
@@ -1019,9 +1046,7 @@ class HHSessions:
                         entity_id=account.id,
                     )
                 )
-        if self._display_orchestrator is not None:
-            for runtime_id in runtime_ids:
-                await self._display_orchestrator.destroy(runtime_id)
+        await self._reconcile_destroy_pending()
 
     async def suspend(self, user_id) -> None:
         """Suspend an owner and revoke every login generation atomically."""
@@ -1068,16 +1093,15 @@ class HHSessions:
                     authorization.status = HHAuthorizationStatus.REVOKED
                     authorization.revoked_at = now
                     if authorization.runtime_id:
-                        runtime_ids.append(authorization.runtime_id)
+                        authorization.destroy_pending = True
+                        authorization.destroy_last_error = None
                 await session.execute(
                     update(SearchProfile)
                     .where(SearchProfile.user_id == user_id)
                     .values(is_active=False, next_run_at=None)
                 )
         await self._close_interactive_logins(user_id)
-        if self._display_orchestrator is not None:
-            for runtime_id in runtime_ids:
-                await self._display_orchestrator.destroy(runtime_id)
+        await self._reconcile_destroy_pending()
 
     async def cleanup_expired(self, *, limit=100) -> int:
         """Bound token retention and destroy expired display runtimes."""
@@ -1110,7 +1134,8 @@ class HHSessions:
                     authorization.status = HHAuthorizationStatus.EXPIRED
                     authorization.revoked_at = now
                     if authorization.runtime_id:
-                        runtime_ids.append(authorization.runtime_id)
+                        authorization.destroy_pending = True
+                        authorization.destroy_last_error = None
                 cleaned += len(expired)
                 remaining = limit - cleaned
                 if remaining:
@@ -1134,9 +1159,7 @@ class HHSessions:
                             delete(HHLoginToken).where(HHLoginToken.id.in_(token_ids))
                         )
                     cleaned += len(token_ids)
-        if self._display_orchestrator is not None:
-            for runtime_id in runtime_ids:
-                await self._display_orchestrator.destroy(runtime_id)
+        await self._reconcile_destroy_pending(limit=limit)
         return cleaned
 
     async def shutdown(self) -> None:
@@ -1164,11 +1187,65 @@ class HHSessions:
                     authorization.status = HHAuthorizationStatus.REVOKED
                     authorization.revoked_at = now
                     if authorization.runtime_id:
-                        runtime_ids.append(authorization.runtime_id)
+                        authorization.destroy_pending = True
+                        authorization.destroy_last_error = None
         if self._display_orchestrator is not None:
-            for runtime_id in runtime_ids:
-                await self._display_orchestrator.destroy(runtime_id)
+            await self._reconcile_destroy_pending(limit=1000)
             await self._display_orchestrator.aclose()
+
+    async def _reconcile_destroy_pending(
+        self, *, limit=100, authorization_ids=None
+    ) -> int:
+        """Retry every durable destroy request independently until acknowledged."""
+
+        if self._display_orchestrator is None:
+            return 0
+        async with self._session_factory() as session:
+            statement = (
+                select(
+                    HHAuthorizationSession.id,
+                    HHAuthorizationSession.runtime_id,
+                )
+                .where(
+                    HHAuthorizationSession.destroy_pending.is_(True),
+                    HHAuthorizationSession.runtime_id.is_not(None),
+                )
+                .order_by(HHAuthorizationSession.updated_at)
+                .limit(limit)
+            )
+            if authorization_ids is not None:
+                statement = statement.where(
+                    HHAuthorizationSession.id.in_(authorization_ids)
+                )
+            pending = list((await session.execute(statement)).all())
+
+        acknowledged = 0
+        for authorization_id, runtime_id in pending:
+            error = None
+            try:
+                await self._display_orchestrator.destroy(runtime_id)
+            except Exception as exc:
+                error = str(exc)[:500] or exc.__class__.__name__
+            async with self._session_factory() as session:
+                async with session.begin():
+                    authorization = await session.scalar(
+                        select(HHAuthorizationSession)
+                        .where(HHAuthorizationSession.id == authorization_id)
+                        .with_for_update()
+                    )
+                    if authorization is None or not authorization.destroy_pending:
+                        continue
+                    if error is None:
+                        authorization.destroy_pending = False
+                        authorization.destroy_last_error = None
+                        authorization.destroyed_at = await session.scalar(
+                            select(func.clock_timestamp())
+                        )
+                        acknowledged += 1
+                    else:
+                        authorization.destroy_attempts += 1
+                        authorization.destroy_last_error = error
+        return acknowledged
 
     async def _close_interactive_logins(self, user_id) -> None:
         async with self._interactive_lock:
