@@ -474,6 +474,7 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
     assert "invoice_payload_hash" in columns["payments"]
     assert "invoice_payload" not in columns["payments"]
     assert "payload_encrypted" in columns["notifications"]
+    assert "claim_id" in columns["notifications"]
     assert {"payload", "telegram_chat_id"}.isdisjoint(columns["notifications"])
     assert "ix_notifications_delivery_queue" in indexes
     assert "ck_payments_invoice_payload_sha256" in checks

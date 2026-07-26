@@ -2,6 +2,7 @@ import uuid
 
 import pytest
 
+import app.bot.vacancy_handlers as vacancy_handlers
 from app.bot.vacancy_handlers import (
     VacancyController,
     parse_vacancy_callback,
@@ -147,3 +148,37 @@ async def test_other_user_error_is_not_converted_into_an_approval():
             vacancy_callback_data("approve", uuid.uuid4()),
             callback_id="telegram-callback-2",
         )
+
+
+@pytest.mark.asyncio
+async def test_replayed_callback_repairs_partial_durable_decision_ui():
+    class Message:
+        def __init__(self):
+            self.edits = 0
+            self.answers = 0
+
+        async def edit_reply_markup(self, *, reply_markup):
+            assert reply_markup is None
+            self.edits += 1
+
+        async def answer(self, text):
+            self.answers += 1
+            if self.answers == 1:
+                raise RuntimeError("synthetic status delivery failure")
+            assert text == "Отклик одобрен и поставлен в очередь"
+
+    callback = type("Callback", (), {"message": Message()})()
+    sync = getattr(vacancy_handlers, "sync_vacancy_decision_ui")
+
+    with pytest.raises(RuntimeError, match="status delivery"):
+        await sync(
+            callback,
+            ApprovalResult(accepted=True, state="approved"),
+        )
+    await sync(
+        callback,
+        ApprovalResult(accepted=False, state="approved"),
+    )
+
+    assert callback.message.edits == 2
+    assert callback.message.answers == 2

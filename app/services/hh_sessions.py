@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import secrets
 import uuid
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from sqlalchemy import delete, func, or_, select, update
 
 from app.enums import HHAccountState, HHAuthorizationStatus, UserState
 from app.hh_auth_markers import (
+    ACCOUNT_IDENTITY_ATTRIBUTES,
     AUTHENTICATED_ACCOUNT_SELECTORS,
     AUTHENTICATED_RESUME_SELECTORS,
     CAPTCHA_SELECTORS,
@@ -26,7 +28,13 @@ from app.models import (
     SearchProfile,
     User,
 )
-from app.security import canonical_https_origin, decrypt_bytes, encrypt_bytes, hash_token
+from app.security import (
+    canonical_https_origin,
+    decrypt_bytes,
+    encrypt_bytes,
+    hash_hh_account_identity,
+    hash_token,
+)
 from app.services.hh_display import (
     DisplayOrchestrator,
     DisplaySessionHandle,
@@ -221,21 +229,37 @@ def _serialize_storage_state(state_json: Any, *, require_resumable=False) -> byt
     return encoded
 
 
-def _hh_identity_hash(serialized_state: bytes) -> str:
-    """Derive a one-way account fingerprint without persisting raw HH identity."""
+_HH_ACCOUNT_IDENTITY = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
-    try:
-        state = json.loads(serialized_state.decode("utf-8"))
-        cookie = next(
-            item
-            for item in state["cookies"]
-            if item["name"].lower() == "hhtoken" and item["value"]
+
+def _normalized_hh_account_identity(value) -> str:
+    if not isinstance(value, str):
+        raise HHAuthenticationIncomplete(
+            "stable HH account identity is unavailable"
         )
-    except (KeyError, StopIteration, TypeError, UnicodeDecodeError, ValueError) as exc:
-        raise HHSessionStateInvalid(
-            "verified HH state has no account identity evidence"
-        ) from exc
-    return hash_token("hh-account-v1:" + cookie["value"])
+    normalized = value.strip()
+    if _HH_ACCOUNT_IDENTITY.fullmatch(normalized) is None:
+        raise HHAuthenticationIncomplete(
+            "stable HH account identity is unavailable"
+        )
+    return normalized
+
+
+async def _stable_hh_account_identity(page) -> str:
+    """Read only an account-scoped identifier from positive authenticated UI."""
+
+    for selector in AUTHENTICATED_ACCOUNT_SELECTORS:
+        locator = page.locator(selector).first
+        for attribute in ACCOUNT_IDENTITY_ATTRIBUTES:
+            try:
+                value = await locator.get_attribute(attribute)
+            except Exception:
+                value = None
+            if value is not None:
+                return _normalized_hh_account_identity(value)
+    raise HHAuthenticationIncomplete(
+        "stable HH account identity is unavailable"
+    )
 
 
 async def _selector_visible(page, selector: str) -> bool:
@@ -405,12 +429,20 @@ class HHSessions:
                 user_id = token.user_id
         return user_id
 
-    async def save_verified_storage_state(self, user_id, state_json) -> None:
+    async def save_verified_storage_state(
+        self, user_id, state_json, *, account_identity=None
+    ) -> None:
         """Encrypt validated Playwright state after the caller verified login."""
 
         user_id = _internal_user_id(user_id)
         serialized = _serialize_storage_state(state_json, require_resumable=True)
-        identity_hash = _hh_identity_hash(serialized)
+        identity_hash = (
+            hash_hh_account_identity(
+                _normalized_hh_account_identity(account_identity)
+            )
+            if account_identity is not None
+            else None
+        )
         encrypted = encrypt_bytes(
             user_id, serialized, purpose=HH_STORAGE_PURPOSE
         )
@@ -435,6 +467,10 @@ class HHSessions:
                         session_generation=0,
                     )
                     session.add(account)
+                if account.hh_identity_hash is None and identity_hash is None:
+                    raise HHAuthenticationIncomplete(
+                        "stable HH account identity is unavailable"
+                    )
                 account.auth_generation += 1
                 account.encrypted_session = encrypted
                 account.state = HHAccountState.CONNECTED
@@ -444,7 +480,7 @@ class HHSessions:
                 account.captcha_detected_at = None
                 account.session_generation = account.auth_generation
                 account.session_ciphertext_hash = ciphertext_hash
-                if account.hh_identity_hash is None:
+                if identity_hash is not None:
                     account.hh_identity_hash = identity_hash
                 if user.state == UserState.HH_PENDING:
                     user.state = UserState.RESUME_PENDING
@@ -564,7 +600,10 @@ class HHSessions:
             raise HHAuthenticationIncomplete(
                 "HH authenticated applicant evidence is incomplete"
             )
-        await self.save_verified_storage_state(user_id, state_json)
+        identity = await _stable_hh_account_identity(page)
+        await self.save_verified_storage_state(
+            user_id, state_json, account_identity=identity
+        )
 
     async def authorize_in_fresh_context(self, user_id, browser) -> bool:
         """Use a never-reused context for one interactive owner login."""
@@ -839,7 +878,9 @@ class HHSessions:
         try:
             snapshot = await self._display_orchestrator.snapshot(runtime_id)
             serialized = self._verified_snapshot(snapshot)
-            identity_hash = _hh_identity_hash(serialized)
+            identity_hash = hash_hh_account_identity(
+                _normalized_hh_account_identity(snapshot.account_identity)
+            )
             encrypted = encrypt_bytes(
                 user_id, serialized, purpose=HH_STORAGE_PURPOSE
             )
@@ -875,8 +916,7 @@ class HHSessions:
                         account.encrypted_session = encrypted
                         account.session_generation = generation
                         account.session_ciphertext_hash = ciphertext_hash
-                        if account.hh_identity_hash is None:
-                            account.hh_identity_hash = identity_hash
+                        account.hh_identity_hash = identity_hash
                         account.state = HHAccountState.CONNECTED
                         account.session_expires_at = now + timedelta(days=30)
                         account.last_connected_at = now

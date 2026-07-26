@@ -80,6 +80,10 @@ def upgrade():
         "vacancies",
         sa.Column("delivery_reserved_at", sa.DateTime(timezone=True)),
     )
+    op.add_column("notifications", sa.Column("claim_id", UUID))
+    op.create_unique_constraint(
+        "uq_notifications_claim", "notifications", ["claim_id"]
+    )
     op.add_column(
         "vacancies",
         sa.Column(
@@ -221,6 +225,10 @@ def downgrade():
     op.drop_column("vacancies", "telegram_message_id")
     op.drop_column("vacancies", "delivery_entitlement_kind")
     op.drop_column("vacancies", "delivery_reserved_at")
+    op.drop_constraint(
+        "uq_notifications_claim", "notifications", type_="unique"
+    )
+    op.drop_column("notifications", "claim_id")
     op.drop_table("trial_identities")
     op.execute(
         "UPDATE hh_accounts AS h SET hh_identity_hash = NULL "

@@ -12,10 +12,11 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.enums import NotificationState, VacancyState
-from app.models import Notification, User, Vacancy
+from app.models import AuditEvent, Notification, User, Vacancy
 from app.repositories.vacancies import VACANCY_EXTRACTED_PURPOSE
 from app.security import decrypt_bytes, encrypt_bytes
 from app.services.resumes import internal_user_id
+from app.services.entitlements import CardLimitReached
 from app.workers.ai_jobs import (
     TelegramHTMLLetter,
     VACANCY_EVALUATION_PURPOSE,
@@ -26,7 +27,12 @@ from app.workers.ai_jobs import (
 
 NOTIFICATION_PAYLOAD_PURPOSE = "notification-payload-v1"
 TELEGRAM_MESSAGE_LIMIT = 4096
+MAX_NOTIFICATION_ATTEMPTS = 5
 _SAFE_ENTITY = re.compile(r"&(amp|lt|gt|quot|#x27);")
+
+
+class NotificationClaimLost(RuntimeError):
+    """A reclaimed notification rejects stale worker persistence."""
 
 
 @dataclass(frozen=True)
@@ -159,45 +165,29 @@ class NotificationService:
     async def deliver_vacancy_card(self, user_id, vacancy_id):
         user_id = internal_user_id(user_id)
         vacancy_id = self._vacancy_id(vacancy_id)
-        claimed = False
-        async with self._session_factory() as session:
-            async with session.begin():
-                notification = await session.scalar(
-                    select(Notification)
-                    .where(
-                        Notification.user_id == user_id,
-                        Notification.vacancy_id == vacancy_id,
-                        Notification.kind == "vacancy_card",
-                    )
-                    .with_for_update()
-                )
-                if notification is None:
-                    raise LookupError("vacancy-card notification is unavailable")
-                if notification.status == NotificationState.SENT:
-                    return False
-                now = await session.scalar(select(func.clock_timestamp()))
-                if notification.status == NotificationState.DEAD:
-                    return False
-                if (
-                    notification.status == NotificationState.SENDING
-                    and (
-                        notification.next_attempt_at is None
-                        or notification.next_attempt_at > now
-                    )
-                ):
-                    return False
-                notification.status = NotificationState.SENDING
-                notification.attempt_count += 1
-                notification.last_error_code = None
-                notification.next_attempt_at = now + timedelta(seconds=60)
-                evidence_message_id = notification.telegram_message_id
-                claimed = True
-        if not claimed:
+        claim = await self._claim_notification(
+            user_id, vacancy_id, "vacancy_card"
+        )
+        if claim is None:
             return False
+        claim_id, evidence_message_id = claim
         if evidence_message_id is not None:
-            return await self._reconcile_delivery_evidence(
-                user_id, vacancy_id, evidence_message_id
-            )
+            try:
+                return await self._reconcile_delivery_evidence(
+                    user_id, vacancy_id, evidence_message_id, claim_id
+                )
+            except NotificationClaimLost:
+                return False
+            except Exception:
+                await self._mark_failure(
+                    user_id,
+                    vacancy_id,
+                    "vacancy_card",
+                    claim_id,
+                    "delivery_reconcile_failed",
+                    retryable=True,
+                )
+                return False
 
         reserved = False
         evidence_stored = False
@@ -206,28 +196,108 @@ class NotificationService:
                 user_id, vacancy_id
             )
             if reserved is False:
+                await self._mark_failure(
+                    user_id,
+                    vacancy_id,
+                    "vacancy_card",
+                    claim_id,
+                    "delivery_already_resolved",
+                    retryable=False,
+                )
                 return False
+        except CardLimitReached:
+            await self._mark_failure(
+                user_id,
+                vacancy_id,
+                "vacancy_card",
+                claim_id,
+                "card_limit_reached",
+                retryable=False,
+            )
+            return False
+        except Exception:
+            await self._mark_failure(
+                user_id,
+                vacancy_id,
+                "vacancy_card",
+                claim_id,
+                "entitlement_check_failed",
+                retryable=False,
+            )
+            return False
+        try:
             telegram_id, card = await self._load_card(user_id, vacancy_id)
+        except Exception:
+            if reserved:
+                await self._entitlements.release_failed_delivery(
+                    user_id, vacancy_id
+                )
+            await self._mark_failure(
+                user_id,
+                vacancy_id,
+                "vacancy_card",
+                claim_id,
+                "notification_material_invalid",
+                retryable=False,
+            )
+            return False
+        try:
+            await self._assert_claim(
+                user_id, vacancy_id, "vacancy_card", claim_id
+            )
             delivery = await self._telegram.send_vacancy_card(telegram_id, card)
+        except NotificationClaimLost:
+            return False
+        except Exception:
+            if reserved:
+                await self._entitlements.release_failed_delivery(
+                    user_id, vacancy_id
+                )
+            await self._mark_failure(
+                user_id,
+                vacancy_id,
+                "vacancy_card",
+                claim_id,
+                "telegram_transport_failed",
+                retryable=True,
+            )
+            return False
+        try:
             message_id = self._positive_message_id(delivery, telegram_id)
             await self._store_delivery_evidence(
-                user_id, vacancy_id, message_id
+                user_id, vacancy_id, message_id, claim_id=claim_id
             )
             evidence_stored = True
             await self._entitlements.record_card_delivery(
                 user_id, vacancy_id, message_id
             )
+        except NotificationClaimLost:
+            return False
         except Exception:
             if reserved and not evidence_stored:
                 await self._entitlements.release_failed_delivery(
                     user_id, vacancy_id
                 )
-            await self._mark_retry(user_id, vacancy_id, "vacancy_card")
+            await self._mark_failure(
+                user_id,
+                vacancy_id,
+                "vacancy_card",
+                claim_id,
+                (
+                    "delivery_reconcile_failed"
+                    if evidence_stored
+                    else "telegram_evidence_invalid"
+                ),
+                retryable=evidence_stored,
+            )
             return False
 
-        await self._mark_sent(
-            user_id, vacancy_id, message_id, "vacancy_card"
-        )
+        try:
+            await self._mark_sent(
+                user_id, vacancy_id, message_id, "vacancy_card", claim_id
+            )
+        except NotificationClaimLost:
+            return False
         return True
 
     async def deliver_notification(self, user_id, notification_id):
@@ -248,53 +318,35 @@ class NotificationService:
             return await self.deliver_vacancy_card(
                 user_id, notification.vacancy_id
             )
-        if notification.kind == "submission_error":
-            return await self._deliver_submission_error(
-                user_id, notification.vacancy_id
+        if notification.kind in ("submission_error", "delivery_error"):
+            return await self._deliver_text_notification(
+                user_id, notification.vacancy_id, notification.kind
             )
         raise ValueError("unsupported notification kind")
 
-    async def _deliver_submission_error(self, user_id, vacancy_id):
-        claimed = False
-        async with self._session_factory() as session:
-            async with session.begin():
-                notification = await session.scalar(
-                    select(Notification)
-                    .where(
-                        Notification.user_id == user_id,
-                        Notification.vacancy_id == vacancy_id,
-                        Notification.kind == "submission_error",
-                    )
-                    .with_for_update()
-                )
-                if notification is None:
-                    raise LookupError("submission notification is unavailable")
-                if notification.status in (
-                    NotificationState.SENT,
-                    NotificationState.DEAD,
-                ):
-                    return False
-                now = await session.scalar(select(func.clock_timestamp()))
-                if (
-                    notification.status == NotificationState.SENDING
-                    and (
-                        notification.next_attempt_at is None
-                        or notification.next_attempt_at > now
-                    )
-                ):
-                    return False
-                notification.status = NotificationState.SENDING
-                notification.attempt_count += 1
-                notification.last_error_code = None
-                notification.next_attempt_at = now + timedelta(seconds=60)
-                telegram_message_id = notification.telegram_message_id
-                claimed = True
-        if not claimed:
+    async def _deliver_text_notification(self, user_id, vacancy_id, kind):
+        claim = await self._claim_notification(user_id, vacancy_id, kind)
+        if claim is None:
             return False
+        claim_id, telegram_message_id = claim
         if telegram_message_id is None:
             try:
-                telegram_id, message = await self._load_submission_error(
-                    user_id, vacancy_id
+                telegram_id, message = await self._load_text_notification(
+                    user_id, vacancy_id, kind
+                )
+            except Exception:
+                await self._mark_failure(
+                    user_id,
+                    vacancy_id,
+                    kind,
+                    claim_id,
+                    "notification_material_invalid",
+                    retryable=False,
+                )
+                return False
+            try:
+                await self._assert_claim(
+                    user_id, vacancy_id, kind, claim_id
                 )
                 delivery = await self._telegram.send_notification(
                     telegram_id, message
@@ -306,23 +358,35 @@ class NotificationService:
                     user_id,
                     vacancy_id,
                     telegram_message_id,
-                    kind="submission_error",
+                    kind=kind,
+                    claim_id=claim_id,
                 )
+            except NotificationClaimLost:
+                return False
             except Exception:
-                await self._mark_retry(
-                    user_id, vacancy_id, "submission_error"
+                await self._mark_failure(
+                    user_id,
+                    vacancy_id,
+                    kind,
+                    claim_id,
+                    "telegram_notification_failed",
+                    retryable=True,
                 )
                 return False
-        await self._mark_sent(
-            user_id,
-            vacancy_id,
-            telegram_message_id,
-            "submission_error",
-        )
+        try:
+            await self._mark_sent(
+                user_id,
+                vacancy_id,
+                telegram_message_id,
+                kind,
+                claim_id,
+            )
+        except NotificationClaimLost:
+            return False
         return True
 
     async def _reconcile_delivery_evidence(
-        self, user_id, vacancy_id, message_id
+        self, user_id, vacancy_id, message_id, claim_id
     ):
         async with self._session_factory() as session:
             vacancy = await session.scalar(
@@ -344,7 +408,7 @@ class NotificationService:
         else:
             raise ValueError("vacancy cannot reconcile Telegram delivery")
         await self._mark_sent(
-            user_id, vacancy_id, message_id, "vacancy_card"
+            user_id, vacancy_id, message_id, "vacancy_card", claim_id
         )
         return True
 
@@ -355,6 +419,7 @@ class NotificationService:
         message_id,
         *,
         kind="vacancy_card",
+        claim_id,
     ):
         async with self._session_factory() as session:
             async with session.begin():
@@ -364,6 +429,7 @@ class NotificationService:
                         Notification.user_id == user_id,
                         Notification.vacancy_id == vacancy_id,
                         Notification.kind == kind,
+                        Notification.claim_id == claim_id,
                     )
                     .with_for_update()
                 )
@@ -371,7 +437,9 @@ class NotificationService:
                     notification is None
                     or notification.status != NotificationState.SENDING
                 ):
-                    raise RuntimeError("notification delivery claim was lost")
+                    raise NotificationClaimLost(
+                        "notification delivery claim was lost"
+                    )
                 if (
                     notification.telegram_message_id is not None
                     and notification.telegram_message_id != message_id
@@ -380,7 +448,7 @@ class NotificationService:
                 notification.telegram_message_id = message_id
 
     async def _mark_sent(
-        self, user_id, vacancy_id, message_id, kind
+        self, user_id, vacancy_id, message_id, kind, claim_id
     ):
         async with self._session_factory() as session:
             async with session.begin():
@@ -390,13 +458,18 @@ class NotificationService:
                         Notification.user_id == user_id,
                         Notification.vacancy_id == vacancy_id,
                         Notification.kind == kind,
+                        Notification.claim_id == claim_id,
                     )
                     .with_for_update()
                 )
                 if notification is None:
-                    raise RuntimeError("notification disappeared after delivery")
+                    raise NotificationClaimLost(
+                        "notification disappeared after delivery"
+                    )
                 if notification.status != NotificationState.SENDING:
-                    raise RuntimeError("notification delivery claim was lost")
+                    raise NotificationClaimLost(
+                        "notification delivery claim was lost"
+                    )
                 if notification.telegram_message_id != message_id:
                     raise ValueError("Telegram delivery evidence was not persisted")
                 now = await session.scalar(select(func.clock_timestamp()))
@@ -404,8 +477,9 @@ class NotificationService:
                 notification.sent_at = now
                 notification.last_error_code = None
                 notification.next_attempt_at = None
+                notification.claim_id = None
 
-    async def _load_submission_error(self, user_id, vacancy_id):
+    async def _load_text_notification(self, user_id, vacancy_id, kind):
         async with self._session_factory() as session:
             row = (
                 await session.execute(
@@ -420,7 +494,7 @@ class NotificationService:
                         Notification.user_id == User.id,
                         Notification.vacancy_id == vacancy_id,
                         Notification.vacancy_id == Vacancy.id,
-                        Notification.kind == "submission_error",
+                        Notification.kind == kind,
                     )
                 )
             ).first()
@@ -435,17 +509,22 @@ class NotificationService:
             )
         )
         if (
-            payload.get("kind") != "submission_error"
+            payload.get("kind") != kind
             or payload.get("vacancy_id") != str(vacancy_id)
             or not isinstance(payload.get("failure_code"), str)
         ):
             raise ValueError("submission notification payload is invalid")
-        return (
-            telegram_id,
-            "❌ Не удалось подтвердить отправку отклика: <b>%s</b>. "
-            "Откройте /status и при необходимости переподключите HH.ru."
-            % html.escape(title or "Вакансия", quote=True),
-        )
+        if kind == "submission_error":
+            text = (
+                "❌ Не удалось подтвердить отправку отклика: <b>%s</b>. "
+                "Откройте /status и при необходимости переподключите HH.ru."
+            )
+        else:
+            text = (
+                "⚠️ Не удалось подготовить карточку вакансии: <b>%s</b>. "
+                "Подробности доступны в /status."
+            )
+        return telegram_id, text % html.escape(title or "Вакансия", quote=True)
 
     async def _load_card(self, user_id, vacancy_id):
         async with self._session_factory() as session:
@@ -550,7 +629,7 @@ class NotificationService:
         except Exception:
             return fallback
 
-    async def _mark_retry(self, user_id, vacancy_id, kind):
+    async def _claim_notification(self, user_id, vacancy_id, kind):
         async with self._session_factory() as session:
             async with session.begin():
                 notification = await session.scalar(
@@ -562,11 +641,131 @@ class NotificationService:
                     )
                     .with_for_update()
                 )
-                if notification is not None and notification.status == NotificationState.SENDING:
-                    now = await session.scalar(select(func.clock_timestamp()))
+                if notification is None:
+                    raise LookupError("notification is unavailable")
+                if notification.status in (
+                    NotificationState.SENT,
+                    NotificationState.DEAD,
+                ):
+                    return None
+                now = await session.scalar(select(func.clock_timestamp()))
+                if (
+                    notification.status == NotificationState.SENDING
+                    and (
+                        notification.next_attempt_at is None
+                        or notification.next_attempt_at > now
+                    )
+                ):
+                    return None
+                claim_id = uuid.uuid4()
+                notification.status = NotificationState.SENDING
+                notification.claim_id = claim_id
+                notification.attempt_count += 1
+                notification.last_error_code = None
+                notification.next_attempt_at = now + timedelta(seconds=60)
+                return claim_id, notification.telegram_message_id
+
+    async def _assert_claim(self, user_id, vacancy_id, kind, claim_id):
+        async with self._session_factory() as session:
+            owned = await session.scalar(
+                select(Notification.id).where(
+                    Notification.user_id == user_id,
+                    Notification.vacancy_id == vacancy_id,
+                    Notification.kind == kind,
+                    Notification.status == NotificationState.SENDING,
+                    Notification.claim_id == claim_id,
+                    Notification.next_attempt_at > func.clock_timestamp(),
+                )
+            )
+        if owned is None:
+            raise NotificationClaimLost("notification claim is stale")
+        return True
+
+    async def _mark_failure(
+        self,
+        user_id,
+        vacancy_id,
+        kind,
+        claim_id,
+        error_code,
+        *,
+        retryable,
+    ):
+        async with self._session_factory() as session:
+            async with session.begin():
+                notification = await session.scalar(
+                    select(Notification)
+                    .where(
+                        Notification.user_id == user_id,
+                        Notification.vacancy_id == vacancy_id,
+                        Notification.kind == kind,
+                        Notification.claim_id == claim_id,
+                    )
+                    .with_for_update()
+                )
+                if (
+                    notification is None
+                    or notification.status != NotificationState.SENDING
+                ):
+                    return False
+                now = await session.scalar(select(func.clock_timestamp()))
+                terminal = (
+                    not retryable
+                    or notification.attempt_count >= MAX_NOTIFICATION_ATTEMPTS
+                )
+                notification.last_error_code = error_code
+                notification.claim_id = None
+                if not terminal:
                     notification.status = NotificationState.PENDING
-                    notification.last_error_code = "telegram_delivery_failed"
                     notification.next_attempt_at = now + timedelta(seconds=30)
+                    return True
+                notification.status = NotificationState.DEAD
+                notification.next_attempt_at = None
+                session.add(
+                    AuditEvent(
+                        user_id=user_id,
+                        actor_user_id=None,
+                        event_type="notification_dead",
+                        entity_type="notification",
+                        entity_id=notification.id,
+                        details={
+                            "kind": kind,
+                            "failure_code": error_code,
+                        },
+                    )
+                )
+                if kind != "delivery_error":
+                    payload = encrypt_bytes(
+                        user_id,
+                        json.dumps(
+                            {
+                                "kind": "delivery_error",
+                                "vacancy_id": str(vacancy_id),
+                                "failure_code": error_code,
+                            },
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ).encode("utf-8"),
+                        purpose=NOTIFICATION_PAYLOAD_PURPOSE,
+                    )
+                    await session.execute(
+                        insert(Notification)
+                        .values(
+                            id=uuid.uuid4(),
+                            user_id=user_id,
+                            vacancy_id=vacancy_id,
+                            kind="delivery_error",
+                            deduplication_key="delivery-error:%s" % vacancy_id,
+                            payload_encrypted=payload,
+                            status=NotificationState.PENDING,
+                        )
+                        .on_conflict_do_nothing(
+                            index_elements=(
+                                Notification.deduplication_key,
+                            )
+                        )
+                    )
+                return True
 
     @staticmethod
     def _positive_message_id(delivery, expected_telegram_id):

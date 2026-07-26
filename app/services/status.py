@@ -25,6 +25,7 @@ from app.models import (
     User,
     Vacancy,
 )
+from app.services.entitlements import EntitlementService
 
 
 class SearchCondition(str, Enum):
@@ -181,11 +182,15 @@ class StatusService:
         worker_health=None,
         max_active_profiles: int = 3,
         trial_card_limit: int = 3,
+        entitlement_service=None,
     ):
         self._session_factory = session_factory
         self._worker_health = worker_health or NullWorkerHealth()
         self._max_active_profiles = max_active_profiles
         self._trial_card_limit = trial_card_limit
+        self._entitlements = entitlement_service or EntitlementService(
+            session_factory, trial_card_limit=trial_card_limit
+        )
 
     async def build_user_status(self, user_id, now_utc: datetime) -> UserStatus:
         """Build one user's status; every database query is scoped by ``user_id``."""
@@ -252,12 +257,18 @@ class StatusService:
                 ends_at=subscription.ends_at,
                 kind=kind,
             )
-        remaining = max(0, self._trial_card_limit - user.trial_cards_delivered)
-        if remaining:
+        trial = await self._entitlements.trial_status(user.id)
+        if trial.remaining_cards:
             return EntitlementStatus(
                 blocked=False,
                 label="Пробный период: осталось %s из %s карточек"
-                % (remaining, self._trial_card_limit),
+                % (trial.remaining_cards, self._trial_card_limit),
+                kind="trial",
+            )
+        if trial.reason == "identity_unavailable":
+            return EntitlementStatus(
+                blocked=True,
+                label="Пробный период недоступен для этой связки Telegram / HH.ru",
                 kind="trial",
             )
         return EntitlementStatus(

@@ -37,6 +37,7 @@ class DisplaySnapshot:
     current_url: str
     visible_markers: FrozenSet[str]
     storage_state: Dict[str, Any]
+    account_identity: str
 
 
 class DisplayOrchestrator(Protocol):
@@ -133,17 +134,20 @@ class HTTPDisplayOrchestrator:
         payload = response.json()
         markers = payload.get("visible_markers")
         state = payload.get("storage_state")
+        account_identity = payload.get("account_identity")
         if (
             not isinstance(payload.get("current_url"), str)
             or not isinstance(markers, list)
             or any(not isinstance(marker, str) for marker in markers)
             or not isinstance(state, dict)
+            or not isinstance(account_identity, str)
         ):
             raise ValueError("orchestrator returned an invalid browser snapshot")
         return DisplaySnapshot(
             current_url=payload["current_url"],
             visible_markers=frozenset(markers),
             storage_state=state,
+            account_identity=account_identity,
         )
 
     async def destroy(self, runtime_id: str) -> None:

@@ -8,7 +8,11 @@ import os
 from aiohttp import web
 from playwright.async_api import async_playwright
 
-from hh_auth_markers import MARKER_SELECTORS
+from hh_auth_markers import (
+    ACCOUNT_IDENTITY_ATTRIBUTES,
+    AUTHENTICATED_ACCOUNT_SELECTORS,
+    MARKER_SELECTORS,
+)
 
 
 async def _authorized(request):
@@ -16,6 +20,26 @@ async def _authorized(request):
     expected = "Bearer " + request.app["control_token"]
     if not hmac.compare_digest(supplied, expected):
         raise web.HTTPUnauthorized()
+
+
+async def _account_identity(page):
+    """Return an account-scoped UI identifier without touching session tokens."""
+
+    for selector in AUTHENTICATED_ACCOUNT_SELECTORS:
+        locator = page.locator(selector).first
+        try:
+            if not await locator.is_visible():
+                continue
+        except Exception:
+            continue
+        for attribute in ACCOUNT_IDENTITY_ATTRIBUTES:
+            try:
+                value = await locator.get_attribute(attribute)
+            except Exception:
+                value = None
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    raise web.HTTPConflict(text="stable HH account identity is unavailable")
 
 
 async def snapshot(request):
@@ -33,11 +57,13 @@ async def snapshot(request):
                 markers.append(name)
         except Exception:
             pass
+    account_identity = await _account_identity(page)
     return web.json_response(
         {
             "current_url": page.url,
             "visible_markers": markers,
             "storage_state": await request.app["context"].storage_state(),
+            "account_identity": account_identity,
         }
     )
 

@@ -1,4 +1,5 @@
 import base64
+import asyncio
 import json
 import os
 import uuid
@@ -11,13 +12,16 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.security as security
 from app.enums import (
+    EntitlementKind,
     HHAccountState,
     NotificationState,
     SubmissionState,
+    SubscriptionState,
     UserState,
     VacancyState,
 )
 from app.models import (
+    AuditEvent,
     Base,
     HHAccount,
     Notification,
@@ -27,13 +31,14 @@ from app.models import (
     SearchProfile,
     SearchProfileVersion,
     SubmissionAttempt,
+    Subscription,
     User,
     Vacancy,
     VacancyEvent,
 )
 from app.security import encrypt_bytes, hash_token
 from app.services.entitlements import EntitlementService
-from app.services.hh_sessions import HH_STORAGE_PURPOSE, HHSessions
+from app.services.hh_sessions import HH_STORAGE_PURPOSE, HHStorageSnapshot, HHSessions
 from app.services.notifications import NotificationService
 from app.services.submissions import (
     HHSubmissionEvidence,
@@ -545,6 +550,116 @@ async def test_positive_captcha_pauses_only_claim_owner_with_session_cas(
 
 
 @pytest.mark.asyncio
+async def test_paid_entitlement_expiry_is_rechecked_before_submit_once(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 18)
+    now = datetime.now(timezone.utc)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.delivery_entitlement_kind = EntitlementKind.PAID
+            session.add(
+                Subscription(
+                    user_id=user_id,
+                    kind=EntitlementKind.PAID,
+                    state=SubscriptionState.ACTIVE,
+                    starts_at=now - timedelta(days=1),
+                    ends_at=now + timedelta(days=1),
+                )
+            )
+    service = SubmissionService(submission_database)
+    await service.approve_vacancy(user_id, vacancy_id)
+
+    class ExpiringAdapter(FakeHHSubmission):
+        async def recheck_available(self, material):
+            async with submission_database() as session:
+                async with session.begin():
+                    subscription = await session.scalar(
+                        select(Subscription).where(
+                            Subscription.user_id == user_id
+                        )
+                    )
+                    subscription.ends_at = (
+                        datetime.now(timezone.utc) - timedelta(seconds=1)
+                    )
+            return True
+
+    adapter = ExpiringAdapter(
+        HHSubmissionEvidence(
+            evidence_type="success_marker",
+            marker="vacancy-response-success",
+        )
+    )
+    ctx = {
+        "submission_service": service,
+        "submission_hh_sessions": HHSessions(
+            submission_database, public_base_url="https://service.example"
+        ),
+        "submission_browser": FakeBrowser(),
+        "submission_adapter_factory": lambda context: adapter,
+        "submission_claim_seconds": 60,
+    }
+
+    assert await run_approved_submission(ctx, user_id, vacancy_id) is False
+    assert adapter.submit_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_stale_captcha_after_reconnect_defers_without_terminal_failure(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 19)
+    service = SubmissionService(submission_database)
+    await service.approve_vacancy(user_id, vacancy_id)
+
+    class StaleHHSessions:
+        async def load_storage_snapshot(self, owner_id):
+            assert owner_id == user_id
+            return HHStorageSnapshot(
+                storage_state=VALID_STATE,
+                session_generation=7,
+                session_ciphertext_hash="old-session-hash",
+            )
+
+        async def pause_owner(self, *args, **kwargs):
+            return False
+
+    class CaptchaAdapter(FakeHHSubmission):
+        async def recheck_available(self, material):
+            raise HHSubmissionAuthRequired("captcha")
+
+    ctx = {
+        "submission_service": service,
+        "submission_hh_sessions": StaleHHSessions(),
+        "submission_browser": FakeBrowser(),
+        "submission_adapter_factory": lambda context: CaptchaAdapter(),
+        "submission_claim_seconds": 60,
+    }
+
+    assert await run_approved_submission(ctx, user_id, vacancy_id) is False
+
+    async with submission_database() as session:
+        attempt = await session.scalar(
+            select(SubmissionAttempt).where(
+                SubmissionAttempt.vacancy_id == vacancy_id
+            )
+        )
+        vacancy = await session.get(Vacancy, vacancy_id)
+        error_notice = await session.scalar(
+            select(Notification.id).where(
+                Notification.vacancy_id == vacancy_id,
+                Notification.kind == "submission_error",
+            )
+        )
+    assert attempt.state == SubmissionState.APPROVED
+    assert attempt.retry_classification == "safe_retry"
+    assert attempt.terminal_failure_at is None
+    assert vacancy.state == VacancyState.APPROVED
+    assert error_notice is None
+
+
+@pytest.mark.asyncio
 async def test_notification_scanner_moves_prepared_card_to_real_delivery(
     submission_database,
 ):
@@ -700,6 +815,132 @@ async def test_notification_retry_consumes_trial_only_after_positive_delivery(
         )
     assert vacancy.telegram_message_id == 999
     assert notice.telegram_message_id == 999
+    assert notice.status == NotificationState.SENT
+
+
+@pytest.mark.asyncio
+async def test_reclaimed_notification_rejects_stale_worker_evidence(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 20)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.state = VacancyState.PREPARED
+            vacancy.delivered_at = None
+            vacancy.telegram_message_id = None
+            vacancy.delivery_entitlement_kind = None
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 0
+
+    class RacingTelegram:
+        def __init__(self):
+            self.calls = 0
+            self.started = [asyncio.Event(), asyncio.Event()]
+            self.release = [asyncio.Event(), asyncio.Event()]
+
+        async def send_vacancy_card(self, telegram_id, card):
+            index = self.calls
+            self.calls += 1
+            self.started[index].set()
+            await self.release[index].wait()
+            return type(
+                "Message",
+                (),
+                {
+                    "message_id": 1001 + index,
+                    "chat": type("Chat", (), {"id": telegram_id})(),
+                },
+            )()
+
+    telegram = RacingTelegram()
+    notifications = NotificationService(
+        submission_database,
+        EntitlementService(submission_database),
+        telegram,
+    )
+    await notifications.queue_vacancy_card(user_id, vacancy_id)
+
+    stale = asyncio.create_task(
+        notifications.deliver_vacancy_card(user_id, vacancy_id)
+    )
+    await telegram.started[0].wait()
+    async with submission_database() as session:
+        async with session.begin():
+            notice = await session.scalar(
+                select(Notification).where(Notification.vacancy_id == vacancy_id)
+            )
+            notice.next_attempt_at = (
+                datetime.now(timezone.utc) - timedelta(seconds=1)
+            )
+    current = asyncio.create_task(
+        notifications.deliver_vacancy_card(user_id, vacancy_id)
+    )
+    await telegram.started[1].wait()
+    telegram.release[0].set()
+    await stale
+    telegram.release[1].set()
+
+    assert await current is True
+    async with submission_database() as session:
+        vacancy = await session.get(Vacancy, vacancy_id)
+        notice = await session.scalar(
+            select(Notification).where(Notification.vacancy_id == vacancy_id)
+        )
+    assert vacancy.telegram_message_id == 1002
+    assert notice.telegram_message_id == 1002
+    assert notice.status == NotificationState.SENT
+
+
+@pytest.mark.asyncio
+async def test_corrupt_card_material_becomes_dead_and_queues_visible_error(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 21)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.state = VacancyState.PREPARED
+            vacancy.delivered_at = None
+            vacancy.telegram_message_id = None
+            vacancy.delivery_entitlement_kind = None
+            vacancy.letter_text_encrypted = "corrupt-ciphertext"
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 0
+    telegram = RecordingTelegram()
+    notifications = NotificationService(
+        submission_database,
+        EntitlementService(submission_database),
+        telegram,
+    )
+    await notifications.queue_vacancy_card(user_id, vacancy_id)
+
+    assert await notifications.deliver_vacancy_card(user_id, vacancy_id) is False
+
+    async with submission_database() as session:
+        original = await session.scalar(
+            select(Notification).where(
+                Notification.vacancy_id == vacancy_id,
+                Notification.kind == "vacancy_card",
+            )
+        )
+        visible_error = await session.scalar(
+            select(Notification).where(
+                Notification.vacancy_id == vacancy_id,
+                Notification.kind == "delivery_error",
+            )
+        )
+        dead_event = await session.scalar(
+            select(AuditEvent.id).where(
+                AuditEvent.user_id == user_id,
+                AuditEvent.event_type == "notification_dead",
+            )
+        )
+    assert original.status == NotificationState.DEAD
+    assert original.last_error_code == "notification_material_invalid"
+    assert visible_error.status == NotificationState.PENDING
+    assert dead_event is not None
+    assert telegram.cards == []
 
 
 class CrashAfterTelegramEvidence:

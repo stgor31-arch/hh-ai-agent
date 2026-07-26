@@ -349,6 +349,33 @@ class SubmissionService:
             letter_text=letter,
         )
 
+    async def recheck_claim_entitlement(self, claim):
+        """Use PostgreSQL time immediately before the irreversible HH action."""
+
+        async with self._session_factory() as session:
+            async with session.begin():
+                _, vacancy, now = await self._claimed_rows(session, claim)
+                return await self._vacancy_entitled(
+                    session, vacancy, claim.user_id, now
+                )
+
+    async def defer_submission(self, claim, reason):
+        """Release a stale-session claim for safe recovery without terminal state."""
+
+        if not isinstance(reason, str) or not _FAILURE_CODE.fullmatch(reason):
+            raise ValueError("defer reason is invalid")
+        async with self._session_factory() as session:
+            async with session.begin():
+                attempt, vacancy, _ = await self._claimed_rows(session, claim)
+                attempt.state = SubmissionState.APPROVED
+                attempt.claim_id = None
+                attempt.claim_expires_at = None
+                attempt.error_class = reason
+                attempt.error_detail = "submission evidence belonged to a stale session"
+                attempt.retry_classification = "safe_retry"
+                vacancy.state = VacancyState.APPROVED
+        return True
+
     async def complete_submission(self, claim, evidence):
         payload = self._positive_evidence(evidence)
         async with self._session_factory() as session:
@@ -490,10 +517,22 @@ class SubmissionService:
             raise SubmissionClaimLost("submission claim is stale")
         return attempt, vacancy, now
 
-    @staticmethod
-    async def _vacancy_entitled(session, vacancy, user_id, now):
+    async def _vacancy_entitled(self, session, vacancy, user_id, now):
         if vacancy.delivery_entitlement_kind == EntitlementKind.TRIAL:
-            return vacancy.delivered_at is not None
+            if vacancy.delivered_at is None:
+                return False
+            user = await session.scalar(
+                select(User).where(User.id == user_id).with_for_update()
+            )
+            if user is None:
+                return False
+            identity = await EntitlementService(
+                self._session_factory
+            )._bind_trial_identity(session, user_id, user=user)
+            return (
+                identity is not None
+                and identity.responses_submitted < 3
+            )
         if vacancy.delivery_entitlement_kind != EntitlementKind.PAID:
             return False
         return (

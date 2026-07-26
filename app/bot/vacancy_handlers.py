@@ -55,6 +55,22 @@ class VacancyController:
         )
 
 
+async def sync_vacancy_decision_ui(callback, result):
+    """Idempotently render the durable decision even for callback replays."""
+
+    if callback.message is None:
+        return
+    await callback.message.edit_reply_markup(reply_markup=None)
+    status = (
+        "Отклик одобрен и поставлен в очередь"
+        if result.state in ("approved", "submitting", "submitted")
+        else "Вакансия пропущена"
+        if result.state == "rejected"
+        else "Решение уже обработано"
+    )
+    await callback.message.answer(status)
+
+
 def register_vacancy_handlers(router: Router, controller: VacancyController):
     @router.callback_query(F.data.startswith("vacancy:"))
     async def vacancy_decision(callback: CallbackQuery, user_id):
@@ -73,15 +89,8 @@ def register_vacancy_handlers(router: Router, controller: VacancyController):
         except (VacancyNotOwned, ValueError):
             await callback.answer("Вакансия недоступна", show_alert=True)
             return
-        if not result.accepted:
+        await sync_vacancy_decision_ui(callback, result)
+        if result.accepted:
+            await callback.answer()
+        else:
             await callback.answer("Решение уже обработано", show_alert=True)
-            return
-        if callback.message is not None:
-            await callback.message.edit_reply_markup(reply_markup=None)
-            status = (
-                "Отклик одобрен и поставлен в очередь"
-                if result.state == "approved"
-                else "Вакансия пропущена"
-            )
-            await callback.message.answer(status)
-        await callback.answer()

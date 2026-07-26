@@ -23,6 +23,7 @@ from app.models import (
     SearchProfile,
     SubmissionAttempt,
     Subscription,
+    TrialIdentity,
     User,
     Vacancy,
 )
@@ -265,6 +266,44 @@ async def test_status_counts_immutable_failure_operations_after_mutable_retry(st
     assert discovery.id != submission.id
     assert status.all_time.errors == 2
     assert status.today.errors == 2
+
+
+@pytest.mark.asyncio
+async def test_status_uses_anti_abuse_trial_identity_as_authoritative_source(
+    status_service,
+):
+    service, factory, user_id, _ = status_service
+    now = datetime(2026, 7, 23, 9, tzinfo=timezone.utc)
+    identity_hash = "c" * 64
+    async with factory() as session:
+        async with session.begin():
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 0
+            session.add(
+                HHAccount(
+                    user_id=user_id,
+                    state=HHAccountState.CONNECTED,
+                    hh_identity_hash=identity_hash,
+                    encrypted_session="sealed",
+                    session_expires_at=now + timedelta(days=1),
+                    session_generation=1,
+                    session_ciphertext_hash="d" * 64,
+                )
+            )
+            session.add(
+                TrialIdentity(
+                    user_id=user_id,
+                    telegram_id=user.telegram_id,
+                    hh_identity_hash=identity_hash,
+                    cards_delivered=3,
+                    responses_submitted=0,
+                )
+            )
+
+    status = await service.build_user_status(user_id, now)
+
+    assert status.entitlement.blocked is True
+    assert status.entitlement.label == "Пробный период исчерпан"
 
 
 @pytest.mark.asyncio

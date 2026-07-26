@@ -82,6 +82,13 @@ async def run_approved_submission(ctx, user_id, vacancy_id):
                     retry_classification="terminal",
                 )
                 return False
+            if not await service.recheck_claim_entitlement(claim):
+                await service.fail_submission(
+                    claim,
+                    "entitlement_expired",
+                    retry_classification="terminal",
+                )
+                return False
             evidence = await adapter.submit_once(material)
             if evidence is None:
                 await service.fail_submission(
@@ -99,12 +106,17 @@ async def run_approved_submission(ctx, user_id, vacancy_id):
         if isinstance(exc, SubmissionClaimLost):
             raise
         if isinstance(exc, HHSubmissionAuthRequired) and snapshot is not None:
-            await ctx["submission_hh_sessions"].pause_owner(
+            paused = await ctx["submission_hh_sessions"].pause_owner(
                 claim.user_id,
                 exc.reason,
                 expected_generation=snapshot.session_generation,
                 expected_ciphertext_hash=snapshot.session_ciphertext_hash,
             )
+            if not paused:
+                await service.defer_submission(
+                    claim, "stale_hh_auth_evidence"
+                )
+                return False
             code = (
                 "hh_captcha"
                 if exc.reason == "captcha"

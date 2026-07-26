@@ -192,3 +192,11 @@ def test_browser_processes_are_supervised_and_have_readiness_probe():
     for process in ("Xvfb", "x11vnc", "websockify", "session_agent.py"):
         assert process in supervisor
     assert "/run/hh/ready" in supervisor
+
+
+def test_browser_snapshot_exports_only_stable_account_identity():
+    agent = (ROOT / "ops/hh-auth-browser/session_agent.py").read_text()
+
+    assert '"account_identity": account_identity' in agent
+    assert "ACCOUNT_IDENTITY_ATTRIBUTES" in agent
+    assert "hhtoken" not in agent

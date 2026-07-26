@@ -1,6 +1,7 @@
 """Atomic paid/trial entitlement checks for Telegram vacancy-card delivery."""
 
 import uuid
+from dataclasses import dataclass
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
@@ -28,6 +29,13 @@ class CardLimitReached(PermissionError):
 
 class CardNotOwned(LookupError):
     """The vacancy is absent from the supplied internal tenant."""
+
+
+@dataclass(frozen=True)
+class TrialStatus:
+    eligible: bool
+    remaining_cards: int
+    reason: str
 
 
 def _internal_vacancy_id(value):
@@ -76,6 +84,30 @@ class EntitlementService:
                     self._trial_card_limit
                     - identity.cards_delivered
                     - reserved,
+                )
+
+    async def trial_status(self, user_id):
+        user_id = internal_user_id(user_id)
+        async with self._session_factory() as session:
+            async with session.begin():
+                identity = await self._bind_trial_identity(session, user_id)
+                if identity is None:
+                    return TrialStatus(
+                        eligible=False,
+                        remaining_cards=0,
+                        reason="identity_unavailable",
+                    )
+                reserved = await self._reserved_trial_count(session, user_id)
+                remaining = max(
+                    0,
+                    self._trial_card_limit
+                    - identity.cards_delivered
+                    - reserved,
+                )
+                return TrialStatus(
+                    eligible=remaining > 0,
+                    remaining_cards=remaining,
+                    reason="available" if remaining else "exhausted",
                 )
 
     async def reserve_trial_card(self, user_id, vacancy_id):

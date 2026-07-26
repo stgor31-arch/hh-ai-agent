@@ -198,6 +198,7 @@ class _SmokeEngine:
             "current_url": "https://hh.ru/applicant/resumes",
             "visible_markers": ["applicant-account", "applicant-resumes"],
             "storage_state": {"cookies": [], "origins": []},
+            "account_identity": "synthetic-applicant",
         }
 
     async def destroy(self, runtime_id):

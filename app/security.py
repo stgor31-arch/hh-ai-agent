@@ -8,6 +8,7 @@ envelopes during rotation; list order has no security meaning.
 import base64
 import binascii
 import hashlib
+import hmac
 import os
 import uuid
 from typing import Dict, Tuple
@@ -129,6 +130,17 @@ def hash_token(token: str) -> str:
     """Return the SHA-256 hex digest used instead of storing a raw token."""
 
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def hash_hh_account_identity(identity: str) -> str:
+    """HMAC a normalized HH account identifier under a dedicated domain."""
+
+    if not isinstance(identity, str) or not identity:
+        raise ValueError("HH account identity is unavailable")
+    active_version, keys = _load_keys()
+    key = keys[active_version]
+    payload = b"hh-account-identity-v1\x00" + identity.encode("ascii")
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()
 
 
 def canonical_https_origin(value: str, *, approved_ports=(443,)) -> str:

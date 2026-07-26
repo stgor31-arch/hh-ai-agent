@@ -5,6 +5,11 @@ AUTHENTICATED_ACCOUNT_SELECTORS = (
     '[data-qa="mainmenu_applicantProfile"]',
     '[data-qa="applicant-profile"]',
 )
+ACCOUNT_IDENTITY_ATTRIBUTES = (
+    "data-hh-account-id",
+    "data-account-id",
+    "data-user-id",
+)
 AUTHENTICATED_RESUME_SELECTORS = (
     'a[data-qa="resumes-link"]',
     '[data-qa="mainmenu_myResumes"]',

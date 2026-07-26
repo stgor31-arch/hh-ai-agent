@@ -983,6 +983,7 @@ class Notification(UpdatedAtMixin, Base):
     __tablename__ = "notifications"
     __table_args__ = (
         UniqueConstraint("deduplication_key", name="uq_notifications_deduplication_key"),
+        UniqueConstraint("claim_id", name="uq_notifications_claim"),
         ForeignKeyConstraint(
             ["vacancy_id", "user_id"],
             ["vacancies.id", "vacancies.user_id"],
@@ -1002,6 +1003,7 @@ class Notification(UpdatedAtMixin, Base):
     kind: Mapped[str] = mapped_column(String(64), nullable=False)
     deduplication_key: Mapped[str] = mapped_column(String(255), nullable=False)
     telegram_message_id: Mapped[Optional[int]] = mapped_column(BigInteger)
+    claim_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True))
     payload_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[NotificationState] = mapped_column(
         _enum_type(NotificationState, "notification_state"),

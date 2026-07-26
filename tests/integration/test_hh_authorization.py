@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.security as security
 from app.enums import HHAccountState, HHAuthorizationStatus, UserState
+from app.hh_auth_markers import AUTHENTICATED_ACCOUNT_SELECTORS
 from app.models import (
     AuditEvent,
     Base,
@@ -117,22 +118,38 @@ async def hh_sessions(hh_session_factory):
 
 
 class FakeLocator:
-    def __init__(self, visible=False):
+    def __init__(self, visible=False, attributes=None):
         self._visible = visible
+        self._attributes = attributes or {}
         self.first = self
 
     async def is_visible(self):
         return self._visible
 
+    async def get_attribute(self, name):
+        return self._attributes.get(name)
+
 
 class FakePage:
-    def __init__(self, visible_selectors=(), url="https://hh.ru/"):
+    def __init__(
+        self,
+        visible_selectors=(),
+        url="https://hh.ru/",
+        account_identity="applicant-test-account",
+    ):
         self.visible_selectors = set(visible_selectors)
         self.url = url
         self.urls = []
+        self.account_identity = account_identity
 
     def locator(self, selector):
-        return FakeLocator(selector in self.visible_selectors)
+        attributes = {}
+        if (
+            selector in AUTHENTICATED_ACCOUNT_SELECTORS
+            and self.account_identity is not None
+        ):
+            attributes["data-hh-account-id"] = self.account_identity
+        return FakeLocator(selector in self.visible_selectors, attributes)
 
     async def goto(self, url, **_kwargs):
         self.urls.append(url)
@@ -259,6 +276,61 @@ async def test_authenticated_state_is_encrypted_validated_and_bound_to_owner(
                     ],
                 },
             )
+
+
+@pytest.mark.asyncio
+async def test_rotated_hh_session_token_keeps_same_stable_account_fingerprint(
+    hh_sessions, hh_session_factory
+):
+    service, first_user_id, second_user_id = hh_sessions
+    rotated_state = {
+        **VALID_STATE,
+        "cookies": [{**VALID_STATE["cookies"][0], "value": "rotated-token"}],
+    }
+
+    await service.complete_login(
+        first_user_id,
+        FakePage(AUTH_SELECTORS, account_identity="stable-applicant-42"),
+        VALID_STATE,
+    )
+    await service.complete_login(
+        second_user_id,
+        FakePage(AUTH_SELECTORS, account_identity="stable-applicant-42"),
+        rotated_state,
+    )
+
+    async with hh_session_factory() as session:
+        accounts = list(
+            await session.scalars(
+                select(HHAccount).where(
+                    HHAccount.user_id.in_((first_user_id, second_user_id))
+                )
+            )
+        )
+    assert len(accounts) == 2
+    assert accounts[0].hh_identity_hash == accounts[1].hh_identity_hash
+    assert "stable-applicant-42" not in accounts[0].hh_identity_hash
+    assert "rotated-token" not in accounts[0].hh_identity_hash
+
+
+@pytest.mark.asyncio
+async def test_authenticated_login_without_stable_account_identity_fails_closed(
+    hh_sessions, hh_session_factory
+):
+    service, user_id, _ = hh_sessions
+
+    with pytest.raises(HHAuthenticationIncomplete):
+        await service.complete_login(
+            user_id,
+            FakePage(AUTH_SELECTORS, account_identity=None),
+            VALID_STATE,
+        )
+
+    async with hh_session_factory() as session:
+        account = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+    assert account is None or account.encrypted_session is None
 
 
 @pytest.mark.asyncio
@@ -518,6 +590,7 @@ class FakeDisplayOrchestrator:
                 {"applicant-account", "applicant-resumes"}
             ),
             storage_state=VALID_STATE,
+            account_identity="applicant-test-account",
         )
 
     async def destroy(self, runtime_id):
