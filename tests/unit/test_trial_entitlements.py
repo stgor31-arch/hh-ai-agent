@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import os
 import uuid
 from datetime import datetime, timezone
@@ -8,6 +9,7 @@ import pytest_asyncio
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+import app.security as security
 from app.enums import HHAccountState, UserState, VacancyState
 from app.models import (
     Base,
@@ -29,7 +31,7 @@ def _test_database_url():
 
 
 @pytest_asyncio.fixture
-async def entitlement_database():
+async def entitlement_database(monkeypatch):
     schema = "task9_entitlements_%s" % uuid.uuid4().hex
     bootstrap = create_async_engine(_test_database_url())
     async with bootstrap.begin() as connection:
@@ -41,6 +43,19 @@ async def entitlement_database():
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, expire_on_commit=False)
+    identity_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
+    monkeypatch.setattr(
+        security,
+        "get_settings",
+        lambda: type(
+            "Settings",
+            (),
+            {
+                "hh_identity_hmac_keys": "v1:%s" % identity_key,
+                "hh_identity_hmac_active_version": "v1",
+            },
+        )(),
+    )
     try:
         yield factory
     finally:
@@ -97,6 +112,7 @@ async def _seed_prepared_vacancies(factory, count=4):
                     user_id=user_id,
                     state=HHAccountState.CONNECTED,
                     hh_identity_hash=("a" + user_id.hex)[:64].ljust(64, "0"),
+                    hh_identity_version="v1",
                     encrypted_session="synthetic",
                     session_expires_at=datetime(2030, 1, 1, tzinfo=timezone.utc),
                     session_generation=1,
@@ -229,3 +245,27 @@ async def test_same_hh_identity_on_another_telegram_cannot_reset_trial(
         await service.reserve_trial_card(
             second_user_id, second_vacancies[0].id
         )
+
+
+@pytest.mark.asyncio
+async def test_unknown_identity_key_version_fails_closed_only_for_affected_user(
+    entitlement_database,
+):
+    unknown_user_id, _ = await _seed_prepared_vacancies(
+        entitlement_database, 1
+    )
+    configured_user_id, _ = await _seed_prepared_vacancies(
+        entitlement_database, 1
+    )
+    async with entitlement_database() as session:
+        async with session.begin():
+            unknown_account = await session.scalar(
+                select(HHAccount)
+                .where(HHAccount.user_id == unknown_user_id)
+                .with_for_update()
+            )
+            unknown_account.hh_identity_version = "v2"
+
+    service = EntitlementService(entitlement_database, trial_card_limit=3)
+    assert await service.remaining_trial_cards(unknown_user_id) == 0
+    assert await service.remaining_trial_cards(configured_user_id) == 3

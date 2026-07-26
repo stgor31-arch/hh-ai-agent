@@ -45,12 +45,15 @@ async def hh_session_factory(monkeypatch):
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     key = base64.urlsafe_b64encode(b"t" * 32).decode().rstrip("=")
+    identity_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
     monkeypatch.setattr(
         security,
         "get_settings",
         lambda: SimpleNamespace(
             session_encryption_keys="v1:%s" % key,
             session_encryption_active_version="v1",
+            hh_identity_hmac_keys="v1:%s" % identity_key,
+            hh_identity_hmac_active_version="v1",
         ),
     )
     factory = async_sessionmaker(engine, expire_on_commit=False)

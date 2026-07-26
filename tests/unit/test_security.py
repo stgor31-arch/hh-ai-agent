@@ -13,9 +13,12 @@ import app.security as security
 def encryption_keys(monkeypatch):
     key_v1 = base64.urlsafe_b64encode(b"a" * 32).decode().rstrip("=")
     key_v2 = base64.urlsafe_b64encode(b"b" * 32).decode().rstrip("=")
+    identity_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
     settings = SimpleNamespace(
         session_encryption_keys="v1:%s,v2:%s" % (key_v1, key_v2),
         session_encryption_active_version="v1",
+        hh_identity_hmac_keys="v1:%s" % identity_key,
+        hh_identity_hmac_active_version="v1",
     )
     monkeypatch.setattr(security, "get_settings", lambda: settings)
 
@@ -83,6 +86,36 @@ def test_hash_token_is_sha256_hex_digest():
 
     assert security.hash_token(token) == hashlib.sha256(token.encode()).hexdigest()
     assert len(security.hash_token(token)) == 64
+
+
+def test_hh_identity_fingerprint_is_versioned_and_ignores_encryption_rotation(
+    monkeypatch,
+):
+    encryption_v1 = base64.urlsafe_b64encode(b"a" * 32).decode().rstrip("=")
+    encryption_v2 = base64.urlsafe_b64encode(b"b" * 32).decode().rstrip("=")
+    identity_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
+    first = SimpleNamespace(
+        session_encryption_keys="v1:%s,v2:%s"
+        % (encryption_v1, encryption_v2),
+        session_encryption_active_version="v1",
+        hh_identity_hmac_keys="v1:%s" % identity_key,
+        hh_identity_hmac_active_version="v1",
+    )
+    monkeypatch.setattr(security, "get_settings", lambda: first)
+    before = security.hash_hh_account_identity("applicant-42")
+
+    rotated = SimpleNamespace(
+        session_encryption_keys=first.session_encryption_keys,
+        session_encryption_active_version="v2",
+        hh_identity_hmac_keys=first.hh_identity_hmac_keys,
+        hh_identity_hmac_active_version="v1",
+    )
+    monkeypatch.setattr(security, "get_settings", lambda: rotated)
+    after = security.hash_hh_account_identity("applicant-42")
+
+    assert after == before
+    assert after.version == "v1"
+    assert len(after.digest) == 64
 
 
 def test_encryption_rejects_non_32_byte_key(monkeypatch):

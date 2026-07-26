@@ -203,6 +203,12 @@ class HHAccount(UpdatedAtMixin, Base):
     __tablename__ = "hh_accounts"
     __table_args__ = (
         UniqueConstraint("user_id", name="uq_hh_accounts_user"),
+        CheckConstraint(
+            "(hh_identity_hash IS NULL AND hh_identity_version IS NULL) OR "
+            "(hh_identity_hash ~ '^[0-9a-f]{64}$' "
+            "AND hh_identity_version ~ '^v[1-9][0-9]*$')",
+            name="ck_hh_accounts_identity_fingerprint",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -218,6 +224,7 @@ class HHAccount(UpdatedAtMixin, Base):
         server_default=HHAccountState.PENDING.value,
     )
     hh_identity_hash: Mapped[Optional[str]] = mapped_column(String(64))
+    hh_identity_version: Mapped[Optional[str]] = mapped_column(String(16))
     encrypted_session: Mapped[Optional[str]] = mapped_column(Text)
     session_expires_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True)
@@ -244,10 +251,16 @@ class TrialIdentity(UpdatedAtMixin, Base):
     __tablename__ = "trial_identities"
     __table_args__ = (
         UniqueConstraint("telegram_id", name="uq_trial_identities_telegram"),
-        UniqueConstraint("hh_identity_hash", name="uq_trial_identities_hh"),
+        UniqueConstraint(
+            "hh_identity_version",
+            "hh_identity_hash",
+            name="uq_trial_identities_hh",
+        ),
         CheckConstraint(
-            "hh_identity_hash ~ '^[0-9a-f]{64}$'",
-            name="ck_trial_identities_hh_sha256",
+            "(hh_identity_hash IS NULL AND hh_identity_version IS NULL) OR "
+            "(hh_identity_hash ~ '^[0-9a-f]{64}$' "
+            "AND hh_identity_version ~ '^v[1-9][0-9]*$')",
+            name="ck_trial_identities_hh_fingerprint",
         ),
         CheckConstraint(
             "cards_delivered BETWEEN 0 AND 3",
@@ -266,7 +279,8 @@ class TrialIdentity(UpdatedAtMixin, Base):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
     telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    hh_identity_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    hh_identity_hash: Mapped[Optional[str]] = mapped_column(String(64))
+    hh_identity_version: Mapped[Optional[str]] = mapped_column(String(16))
     cards_delivered: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )

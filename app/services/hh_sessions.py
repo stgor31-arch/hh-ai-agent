@@ -26,13 +26,14 @@ from app.models import (
     HHAuthorizationSession,
     HHLoginToken,
     SearchProfile,
+    TrialIdentity,
     User,
 )
 from app.security import (
     canonical_https_origin,
     decrypt_bytes,
     encrypt_bytes,
-    hash_hh_account_identity,
+    hh_account_identity_fingerprints,
     hash_token,
 )
 from app.services.hh_display import (
@@ -429,6 +430,104 @@ class HHSessions:
                 user_id = token.user_id
         return user_id
 
+    @staticmethod
+    async def _select_identity_fingerprint(session, user, account, identity):
+        """Pin known ledgers to their version and attach legacy Telegram rows."""
+
+        fingerprints = hh_account_identity_fingerprints(identity)
+        by_pair = {
+            (fingerprint.version, fingerprint.digest): fingerprint
+            for fingerprint in fingerprints
+        }
+        account_pair = (
+            account.hh_identity_version,
+            account.hh_identity_hash,
+        )
+        pinned = by_pair.get(account_pair)
+        if pinned is not None:
+            return pinned
+        if (
+            account.hh_identity_version is not None
+            and account.hh_identity_version
+            not in {fingerprint.version for fingerprint in fingerprints}
+        ):
+            raise HHAuthenticationIncomplete(
+                "stable HH account identity key version is unavailable"
+            )
+        fingerprint_conditions = [
+            (
+                TrialIdentity.hh_identity_version == fingerprint.version
+            )
+            & (TrialIdentity.hh_identity_hash == fingerprint.digest)
+            for fingerprint in fingerprints
+        ]
+        rows = list(
+            await session.scalars(
+                select(TrialIdentity)
+                .where(
+                    or_(
+                        TrialIdentity.telegram_id == user.telegram_id,
+                        *fingerprint_conditions,
+                    )
+                )
+                .with_for_update()
+            )
+        )
+        telegram_row = next(
+            (
+                row
+                for row in rows
+                if row.telegram_id == user.telegram_id
+            ),
+            None,
+        )
+        hh_rows = [
+            row
+            for row in rows
+            if (
+                row.hh_identity_version,
+                row.hh_identity_hash,
+            )
+            in by_pair
+        ]
+        if telegram_row is not None:
+            if (
+                telegram_row.hh_identity_hash is None
+                and telegram_row.hh_identity_version is None
+            ):
+                # A pre-0009 Telegram-only ledger may be attached only when
+                # this HH identity is not already owned by another ledger.
+                # Returning that existing fingerprint lets entitlement binding
+                # reject the cross-Telegram collision without violating the
+                # unique index or resetting either user's counters.
+                if len(hh_rows) == 1:
+                    return by_pair[
+                        (
+                            hh_rows[0].hh_identity_version,
+                            hh_rows[0].hh_identity_hash,
+                        )
+                    ]
+                active = fingerprints[0]
+                telegram_row.hh_identity_hash = active.digest
+                telegram_row.hh_identity_version = active.version
+                return active
+            existing = by_pair.get(
+                (
+                    telegram_row.hh_identity_version,
+                    telegram_row.hh_identity_hash,
+                )
+            )
+            if existing is not None:
+                return existing
+        if len(hh_rows) == 1:
+            return by_pair[
+                (
+                    hh_rows[0].hh_identity_version,
+                    hh_rows[0].hh_identity_hash,
+                )
+            ]
+        return fingerprints[0]
+
     async def save_verified_storage_state(
         self, user_id, state_json, *, account_identity=None
     ) -> None:
@@ -436,10 +535,8 @@ class HHSessions:
 
         user_id = _internal_user_id(user_id)
         serialized = _serialize_storage_state(state_json, require_resumable=True)
-        identity_hash = (
-            hash_hh_account_identity(
-                _normalized_hh_account_identity(account_identity)
-            )
+        normalized_identity = (
+            _normalized_hh_account_identity(account_identity)
             if account_identity is not None
             else None
         )
@@ -467,7 +564,16 @@ class HHSessions:
                         session_generation=0,
                     )
                     session.add(account)
-                if account.hh_identity_hash is None and identity_hash is None:
+                if normalized_identity is not None:
+                    fingerprint = await self._select_identity_fingerprint(
+                        session, user, account, normalized_identity
+                    )
+                    account.hh_identity_hash = fingerprint.digest
+                    account.hh_identity_version = fingerprint.version
+                if (
+                    account.hh_identity_hash is None
+                    or account.hh_identity_version is None
+                ):
                     raise HHAuthenticationIncomplete(
                         "stable HH account identity is unavailable"
                     )
@@ -480,8 +586,6 @@ class HHSessions:
                 account.captcha_detected_at = None
                 account.session_generation = account.auth_generation
                 account.session_ciphertext_hash = ciphertext_hash
-                if identity_hash is not None:
-                    account.hh_identity_hash = identity_hash
                 if user.state == UserState.HH_PENDING:
                     user.state = UserState.RESUME_PENDING
                 await session.flush()
@@ -878,8 +982,8 @@ class HHSessions:
         try:
             snapshot = await self._display_orchestrator.snapshot(runtime_id)
             serialized = self._verified_snapshot(snapshot)
-            identity_hash = hash_hh_account_identity(
-                _normalized_hh_account_identity(snapshot.account_identity)
+            normalized_identity = _normalized_hh_account_identity(
+                snapshot.account_identity
             )
             encrypted = encrypt_bytes(
                 user_id, serialized, purpose=HH_STORAGE_PURPOSE
@@ -916,7 +1020,11 @@ class HHSessions:
                         account.encrypted_session = encrypted
                         account.session_generation = generation
                         account.session_ciphertext_hash = ciphertext_hash
-                        account.hh_identity_hash = identity_hash
+                        fingerprint = await self._select_identity_fingerprint(
+                            session, user, account, normalized_identity
+                        )
+                        account.hh_identity_hash = fingerprint.digest
+                        account.hh_identity_version = fingerprint.version
                         account.state = HHAccountState.CONNECTED
                         account.session_expires_at = now + timedelta(days=30)
                         account.last_connected_at = now

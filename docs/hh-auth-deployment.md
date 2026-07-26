@@ -164,6 +164,8 @@ HH_AUTH_MAX_GLOBAL_SESSIONS=4
 HH_AUTH_MAX_SESSIONS_PER_USER=1
 HH_LOGIN_TOKEN_RETENTION_SECONDS=86400
 HH_AUTH_CLEANUP_INTERVAL_SECONDS=60
+HH_IDENTITY_HMAC_KEYS=v1:<base64url-encoded-32-byte-secret>
+HH_IDENTITY_HMAC_ACTIVE_VERSION=v1
 ```
 
 Keep `HH_AUTH_ENABLED=false` through all machine and human gates. Runtime
@@ -171,6 +173,23 @@ cleanup attempts bounded Redis revocation and Docker destruction independently:
 a Redis stall leaves the durable outbox pending but cannot prevent browser and
 network destruction. SQLite WAL uses an exclusive single-worker lock and
 `WEB_CONCURRENCY=1`.
+
+`HH_IDENTITY_HMAC_KEYS` is a dedicated pseudonymization keyring and must not
+reuse `SESSION_ENCRYPTION_KEYS`. Encryption-key rotation therefore cannot
+change HH account fingerprints. Fingerprints persist their HMAC version:
+adding a new identity key and making it active affects only previously unseen
+identities, while an existing trial ledger remains pinned to any matching
+configured version. Never remove an identity key version while
+`hh_accounts.hh_identity_version` or `trial_identities.hh_identity_version`
+references it; the service deliberately disables trial eligibility when it
+detects such an unknown version. Removing a version requires a separate,
+reviewed re-pseudonymization migration with authenticated HH evidence.
+
+Migration `0009_trial_approval` treats all pre-0009 HH hashes as legacy
+session-token derivatives: it clears them, preserves trial counters in a
+Telegram-bound ledger, and attaches the stable versioned fingerprint on the
+next positive authenticated HH login. Do not log either the raw HH account
+identifier or any HMAC key.
 
 ## Local machine-verifiable gates
 

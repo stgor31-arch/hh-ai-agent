@@ -251,6 +251,11 @@ async def enqueue_due_notifications(ctx):
                                 Notification.next_attempt_at
                                 <= sql_func.clock_timestamp(),
                             ),
+                            and_(
+                                Notification.status
+                                == NotificationState.DELIVERY_UNCERTAIN,
+                                Notification.telegram_message_id.is_not(None),
+                            ),
                         )
                     )
                     .order_by(Notification.created_at, Notification.id)

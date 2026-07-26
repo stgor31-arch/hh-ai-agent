@@ -1,3 +1,4 @@
+import base64
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -8,6 +9,7 @@ import pytest_asyncio
 from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+import app.security as security
 from app.enums import (
     HHAccountState,
     NotificationState,
@@ -45,7 +47,7 @@ def _test_database_url():
 
 
 @pytest_asyncio.fixture
-async def status_service():
+async def status_service(monkeypatch):
     schema = "task5_%s" % uuid.uuid4().hex
     bootstrap = create_async_engine(_test_database_url())
     async with bootstrap.begin() as connection:
@@ -58,6 +60,15 @@ async def status_service():
             lambda sync_connection: Base.metadata.create_all(sync_connection, checkfirst=False)
         )
     factory = async_sessionmaker(engine, expire_on_commit=False)
+    identity_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
+    monkeypatch.setattr(
+        security,
+        "get_settings",
+        lambda: SimpleNamespace(
+            hh_identity_hmac_keys="v1:%s" % identity_key,
+            hh_identity_hmac_active_version="v1",
+        ),
+    )
     async with factory() as session:
         async with session.begin():
             user = User(telegram_id=5001, timezone="Europe/Moscow")
@@ -284,6 +295,7 @@ async def test_status_uses_anti_abuse_trial_identity_as_authoritative_source(
                     user_id=user_id,
                     state=HHAccountState.CONNECTED,
                     hh_identity_hash=identity_hash,
+                    hh_identity_version="v1",
                     encrypted_session="sealed",
                     session_expires_at=now + timedelta(days=1),
                     session_generation=1,
@@ -295,6 +307,7 @@ async def test_status_uses_anti_abuse_trial_identity_as_authoritative_source(
                     user_id=user_id,
                     telegram_id=user.telegram_id,
                     hh_identity_hash=identity_hash,
+                    hh_identity_version="v1",
                     cards_delivered=3,
                     responses_submitted=0,
                 )

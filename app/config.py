@@ -15,14 +15,31 @@ _VERSIONED_KEY = re.compile(r"v[1-9][0-9]*:[A-Za-z0-9_-]+$")
 _KEY_BYTES = 32
 
 
-def _decode_base64url(value: str) -> bytes:
+def _decode_base64url(value: str, setting_name="SESSION_ENCRYPTION_KEYS") -> bytes:
     padding = "=" * (-len(value) % 4)
     try:
         return base64.b64decode(
             (value + padding).encode("ascii"), altchars=b"-_", validate=True
         )
     except (ValueError, UnicodeEncodeError, binascii.Error) as exc:
-        raise ValueError("SESSION_ENCRYPTION_KEYS contains invalid base64url") from exc
+        raise ValueError("%s contains invalid base64url" % setting_name) from exc
+
+
+def _validated_key_versions(value, active_version, setting_name):
+    entries = value.split(",")
+    if not value or any(_VERSIONED_KEY.fullmatch(entry) is None for entry in entries):
+        raise ValueError("%s must contain versioned keys" % setting_name)
+    versions = set()
+    for entry in entries:
+        version, encoded_key = entry.split(":", 1)
+        if version in versions:
+            raise ValueError("%s versions must be unique" % setting_name)
+        versions.add(version)
+        if len(_decode_base64url(encoded_key, setting_name)) != _KEY_BYTES:
+            raise ValueError("%s must decode to exactly 32 bytes" % setting_name)
+    if active_version not in versions:
+        raise ValueError("%s active version is not configured" % setting_name)
+    return versions
 
 
 class Settings(BaseSettings):
@@ -39,6 +56,12 @@ class Settings(BaseSettings):
     session_encryption_keys: str = Field(validation_alias="SESSION_ENCRYPTION_KEYS")
     session_encryption_active_version: str = Field(
         validation_alias="SESSION_ENCRYPTION_ACTIVE_VERSION"
+    )
+    hh_identity_hmac_keys: str = Field(
+        validation_alias="HH_IDENTITY_HMAC_KEYS"
+    )
+    hh_identity_hmac_active_version: str = Field(
+        validation_alias="HH_IDENTITY_HMAC_ACTIVE_VERSION"
     )
     search_interval_seconds: int = Field(
         1800, validation_alias="SEARCH_INTERVAL_SECONDS"
@@ -87,6 +110,10 @@ class Settings(BaseSettings):
             "session_encryption_keys": "SESSION_ENCRYPTION_KEYS",
             "session_encryption_active_version": (
                 "SESSION_ENCRYPTION_ACTIVE_VERSION"
+            ),
+            "hh_identity_hmac_keys": "HH_IDENTITY_HMAC_KEYS",
+            "hh_identity_hmac_active_version": (
+                "HH_IDENTITY_HMAC_ACTIVE_VERSION"
             ),
             "search_interval_seconds": "SEARCH_INTERVAL_SECONDS",
             "default_timezone": "DEFAULT_TIMEZONE",
@@ -146,27 +173,16 @@ class Settings(BaseSettings):
     def validate_versioned_session_keys(self):
         """Validate the complete keyring and its explicit encryption key."""
 
-        entries = self.session_encryption_keys.split(",")
-        if not self.session_encryption_keys or any(
-            _VERSIONED_KEY.fullmatch(entry) is None for entry in entries
-        ):
-            raise ValueError("SESSION_ENCRYPTION_KEYS must contain versioned keys")
-
-        versions = set()
-        for entry in entries:
-            version, encoded_key = entry.split(":", 1)
-            if version in versions:
-                raise ValueError("SESSION_ENCRYPTION_KEYS versions must be unique")
-            versions.add(version)
-            if len(_decode_base64url(encoded_key)) != _KEY_BYTES:
-                raise ValueError(
-                    "SESSION_ENCRYPTION_KEYS must decode to exactly 32 bytes"
-                )
-
-        if self.session_encryption_active_version not in versions:
-            raise ValueError(
-                "SESSION_ENCRYPTION_ACTIVE_VERSION must name an active configured key"
-            )
+        _validated_key_versions(
+            self.session_encryption_keys,
+            self.session_encryption_active_version,
+            "SESSION_ENCRYPTION_KEYS",
+        )
+        _validated_key_versions(
+            self.hh_identity_hmac_keys,
+            self.hh_identity_hmac_active_version,
+            "HH_IDENTITY_HMAC_KEYS",
+        )
         if self.hh_auth_enabled:
             try:
                 orchestrator = urlsplit(self.hh_display_orchestrator_url)

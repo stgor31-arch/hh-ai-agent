@@ -11,6 +11,10 @@ os.environ.setdefault(
     "SESSION_ENCRYPTION_KEYS", "v1:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE"
 )
 os.environ.setdefault("SESSION_ENCRYPTION_ACTIVE_VERSION", "v1")
+os.environ.setdefault(
+    "HH_IDENTITY_HMAC_KEYS", "v1:aWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWk"
+)
+os.environ.setdefault("HH_IDENTITY_HMAC_ACTIVE_VERSION", "v1")
 
 import app.bot.factory as bot_factory
 from app.services.profile_editor import HHAreaResolver

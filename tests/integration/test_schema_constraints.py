@@ -35,7 +35,10 @@ from app.models import (
     Vacancy,
     VacancyEvent,
     SubmissionAttempt,
+    TrialIdentity,
 )
+from app.services.entitlements import EntitlementService
+from app.services.hh_sessions import HHSessions
 
 
 EXPECTED_TABLES = {
@@ -228,6 +231,7 @@ def test_orm_sensitive_columns_are_encrypted_envelope_contracts():
         "auth_generation",
         "session_generation",
         "session_ciphertext_hash",
+        "hh_identity_version",
     } <= set(HHAccount.__table__.columns.keys())
     proposal = getattr(models, "ResumeSummaryProposal", None)
     version = getattr(models, "ResumeSummaryVersion", None)
@@ -482,6 +486,7 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
         "auth_generation",
         "session_generation",
         "session_ciphertext_hash",
+        "hh_identity_version",
     } <= columns["hh_accounts"]
     assert {
         "generation",
@@ -542,6 +547,145 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
     assert foreign_keys["fk_vacancy_events_vacancy_user"][
         "constrained_columns"
     ] == ["vacancy_id", "user_id"]
+
+
+def test_legacy_trial_migration_rebinds_stable_identity_without_reset(
+    monkeypatch,
+):
+    database_url = _test_database_url()
+    schema = "task9_legacy_%s" % uuid.uuid4().hex
+    config = _alembic_config(database_url, schema)
+    user_id = uuid.uuid4()
+    second_user_id = uuid.uuid4()
+    identity_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
+    encryption_key = base64.urlsafe_b64encode(b"e" * 32).decode().rstrip("=")
+    monkeypatch.setattr(
+        security,
+        "get_settings",
+        lambda: SimpleNamespace(
+            session_encryption_keys="v1:%s" % encryption_key,
+            session_encryption_active_version="v1",
+            hh_identity_hmac_keys="v1:%s" % identity_key,
+            hh_identity_hmac_active_version="v1",
+        ),
+    )
+
+    async def seed_legacy():
+        engine = create_async_engine(
+            database_url,
+            connect_args={"server_settings": {"search_path": schema}},
+        )
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "INSERT INTO users "
+                        "(id, telegram_id, state, trial_cards_delivered, "
+                        "trial_responses_submitted) "
+                        "VALUES (:id, 991901, 'ready', 3, 2), "
+                        "(:second_id, 991902, 'ready', 0, 0)"
+                    ),
+                    {"id": user_id, "second_id": second_user_id},
+                )
+                await connection.execute(
+                    text(
+                        "INSERT INTO hh_accounts "
+                        "(id, user_id, state, hh_identity_hash) "
+                        "VALUES (:id, :user_id, 'pending', :legacy_hash)"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "user_id": user_id,
+                        "legacy_hash": "a" * 64,
+                    },
+                )
+        finally:
+            await engine.dispose()
+
+    async def reconnect_and_verify():
+        engine = create_async_engine(
+            database_url,
+            connect_args={"server_settings": {"search_path": schema}},
+        )
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        state = {
+            "cookies": [
+                {
+                    "name": "hhtoken",
+                    "value": "legacy-session",
+                    "domain": ".hh.ru",
+                    "path": "/",
+                    "expires": -1,
+                    "httpOnly": True,
+                    "secure": True,
+                    "sameSite": "Lax",
+                }
+            ],
+            "origins": [],
+        }
+        try:
+            async with factory() as session:
+                legacy = await session.scalar(
+                    select(TrialIdentity).where(
+                        TrialIdentity.telegram_id == 991901
+                    )
+                )
+                account = await session.scalar(
+                    select(HHAccount).where(HHAccount.user_id == user_id)
+                )
+            assert legacy.cards_delivered == 3
+            assert legacy.responses_submitted == 2
+            assert legacy.hh_identity_hash is None
+            assert legacy.hh_identity_version is None
+            assert account.hh_identity_hash is None
+            assert account.hh_identity_version is None
+
+            sessions = HHSessions(
+                factory, public_base_url="https://service.example"
+            )
+            await sessions.save_verified_storage_state(
+                user_id,
+                state,
+                account_identity="stable-applicant-legacy",
+            )
+            first_status = await EntitlementService(factory).trial_status(
+                user_id
+            )
+            assert first_status.remaining_cards == 0
+
+            await sessions.save_verified_storage_state(
+                second_user_id,
+                state,
+                account_identity="stable-applicant-legacy",
+            )
+            second_status = await EntitlementService(factory).trial_status(
+                second_user_id
+            )
+            assert second_status.remaining_cards == 0
+
+            async with factory() as session:
+                rebound = await session.scalar(
+                    select(TrialIdentity).where(
+                        TrialIdentity.telegram_id == 991901
+                    )
+                )
+            assert rebound.cards_delivered == 3
+            assert rebound.responses_submitted == 2
+            assert rebound.hh_identity_hash is not None
+            assert rebound.hh_identity_version == "v1"
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_create_schema(database_url, schema))
+    try:
+        command.upgrade(config, "0008_search_discovery")
+        asyncio.run(seed_legacy())
+        command.upgrade(config, "head")
+        asyncio.run(reconnect_and_verify())
+    finally:
+        if asyncio.run(_schema_tables(database_url, schema)):
+            command.downgrade(config, "base")
+        asyncio.run(_drop_schema(database_url, schema))
 
 
 @pytest.mark.asyncio

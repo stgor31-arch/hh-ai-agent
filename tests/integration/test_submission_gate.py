@@ -94,6 +94,7 @@ async def submission_database(monkeypatch):
         await connection.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     key = base64.urlsafe_b64encode(b"t" * 32).decode().rstrip("=")
+    identity_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
     monkeypatch.setattr(
         security,
         "get_settings",
@@ -103,6 +104,8 @@ async def submission_database(monkeypatch):
             {
                 "session_encryption_keys": "v1:%s" % key,
                 "session_encryption_active_version": "v1",
+                "hh_identity_hmac_keys": "v1:%s" % identity_key,
+                "hh_identity_hmac_active_version": "v1",
             },
         )(),
     )
@@ -198,6 +201,7 @@ async def _seed_delivered(factory, suffix=1):
                     user_id=user_id,
                     state=HHAccountState.CONNECTED,
                     hh_identity_hash=("%064x" % (suffix + 500))[-64:],
+                    hh_identity_version="v1",
                     encrypted_session=session_ciphertext,
                     session_expires_at=now + timedelta(days=30),
                     session_generation=7,
@@ -783,7 +787,7 @@ class FlakyTelegram:
 
 
 @pytest.mark.asyncio
-async def test_notification_retry_consumes_trial_only_after_positive_delivery(
+async def test_ambiguous_telegram_failure_is_never_automatically_resent(
     submission_database,
 ):
     user_id, delivered_id = await _seed_delivered(submission_database, 7)
@@ -804,18 +808,46 @@ async def test_notification_retry_consumes_trial_only_after_positive_delivery(
 
     await notifications.queue_vacancy_card(user_id, delivered_id)
     assert await notifications.deliver_vacancy_card(user_id, delivered_id) is False
-    assert await entitlements.remaining_trial_cards(user_id) == 3
-    assert await notifications.deliver_vacancy_card(user_id, delivered_id) is True
+    assert await entitlements.remaining_trial_cards(user_id) == 2
+    async with submission_database() as session:
+        async with session.begin():
+            notice = await session.scalar(
+                select(Notification).where(
+                    Notification.vacancy_id == delivered_id
+                )
+            )
+            notice.next_attempt_at = (
+                datetime.now(timezone.utc) - timedelta(seconds=1)
+            )
+    class Redis:
+        async def enqueue_job(self, *args, **kwargs):
+            return object()
 
+    assert (
+        await enqueue_due_notifications(
+            {
+                "submission_session_factory": submission_database,
+                "notification_service": notifications,
+                "redis": Redis(),
+            }
+        )
+        == 0
+    )
+    assert await notifications.deliver_vacancy_card(user_id, delivered_id) is False
+    assert telegram.calls == 1
     assert await entitlements.remaining_trial_cards(user_id) == 2
     async with submission_database() as session:
         vacancy = await session.get(Vacancy, delivered_id)
+        user = await session.get(User, user_id)
         notice = await session.scalar(
             select(Notification).where(Notification.vacancy_id == delivered_id)
         )
-    assert vacancy.telegram_message_id == 999
-    assert notice.telegram_message_id == 999
-    assert notice.status == NotificationState.SENT
+    assert vacancy.telegram_message_id is None
+    assert vacancy.delivery_reserved_at is not None
+    assert notice.telegram_message_id is None
+    assert notice.status == NotificationState.DELIVERY_UNCERTAIN
+    assert notice.last_error_code == "delivery_uncertain"
+    assert user.trial_cards_delivered == 0
 
 
 @pytest.mark.asyncio
@@ -876,20 +908,104 @@ async def test_reclaimed_notification_rejects_stale_worker_evidence(
     current = asyncio.create_task(
         notifications.deliver_vacancy_card(user_id, vacancy_id)
     )
-    await telegram.started[1].wait()
+    await asyncio.sleep(0.05)
+    assert current.done()
+    assert await current is False
+    assert telegram.calls == 1
     telegram.release[0].set()
-    await stale
-    telegram.release[1].set()
-
-    assert await current is True
+    assert await stale is True
     async with submission_database() as session:
         vacancy = await session.get(Vacancy, vacancy_id)
         notice = await session.scalar(
             select(Notification).where(Notification.vacancy_id == vacancy_id)
         )
-    assert vacancy.telegram_message_id == 1002
-    assert notice.telegram_message_id == 1002
+    assert vacancy.telegram_message_id == 1001
+    assert notice.telegram_message_id == 1001
     assert notice.status == NotificationState.SENT
+
+
+@pytest.mark.asyncio
+async def test_transient_entitlement_failure_is_bounded_retry_not_dead(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 22)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.state = VacancyState.PREPARED
+            vacancy.delivered_at = None
+            vacancy.telegram_message_id = None
+            vacancy.delivery_entitlement_kind = None
+
+    class UnavailableEntitlements:
+        async def reserve_trial_card(self, *args):
+            raise ConnectionError("synthetic database pool outage")
+
+    notifications = NotificationService(
+        submission_database,
+        UnavailableEntitlements(),
+        RecordingTelegram(),
+    )
+    await notifications.queue_vacancy_card(user_id, vacancy_id)
+
+    assert await notifications.deliver_vacancy_card(user_id, vacancy_id) is False
+
+    async with submission_database() as session:
+        notice = await session.scalar(
+            select(Notification).where(
+                Notification.vacancy_id == vacancy_id,
+                Notification.kind == "vacancy_card",
+            )
+        )
+        visible_error = await session.scalar(
+            select(Notification.id).where(
+                Notification.vacancy_id == vacancy_id,
+                Notification.kind == "delivery_error",
+            )
+        )
+    assert notice.status == NotificationState.PENDING
+    assert notice.last_error_code == "entitlement_check_failed"
+    assert notice.attempt_count == 1
+    assert visible_error is None
+
+
+@pytest.mark.asyncio
+async def test_transient_card_storage_failure_is_bounded_retry_not_dead(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 23)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.state = VacancyState.PREPARED
+            vacancy.delivered_at = None
+            vacancy.telegram_message_id = None
+            vacancy.delivery_entitlement_kind = None
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 0
+    notifications = NotificationService(
+        submission_database,
+        EntitlementService(submission_database),
+        RecordingTelegram(),
+    )
+    await notifications.queue_vacancy_card(user_id, vacancy_id)
+
+    async def unavailable_card(*args):
+        raise ConnectionError("synthetic storage outage")
+
+    notifications._load_card = unavailable_card
+    assert await notifications.deliver_vacancy_card(user_id, vacancy_id) is False
+
+    async with submission_database() as session:
+        notice = await session.scalar(
+            select(Notification).where(
+                Notification.vacancy_id == vacancy_id,
+                Notification.kind == "vacancy_card",
+            )
+        )
+    assert notice.status == NotificationState.PENDING
+    assert notice.last_error_code == "notification_material_load_failed"
+    assert notice.attempt_count == 1
 
 
 @pytest.mark.asyncio
@@ -941,6 +1057,45 @@ async def test_corrupt_card_material_becomes_dead_and_queues_visible_error(
     assert visible_error.status == NotificationState.PENDING
     assert dead_event is not None
     assert telegram.cards == []
+
+
+@pytest.mark.asyncio
+async def test_missing_card_material_is_known_permanent_not_retried(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 24)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.state = VacancyState.PREPARED
+            vacancy.delivered_at = None
+            vacancy.telegram_message_id = None
+            vacancy.delivery_entitlement_kind = None
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 0
+    notifications = NotificationService(
+        submission_database,
+        EntitlementService(submission_database),
+        RecordingTelegram(),
+    )
+    await notifications.queue_vacancy_card(user_id, vacancy_id)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.letter_text_encrypted = None
+
+    assert await notifications.deliver_vacancy_card(user_id, vacancy_id) is False
+
+    async with submission_database() as session:
+        notice = await session.scalar(
+            select(Notification).where(
+                Notification.vacancy_id == vacancy_id,
+                Notification.kind == "vacancy_card",
+            )
+        )
+    assert notice.status == NotificationState.DEAD
+    assert notice.last_error_code == "notification_material_invalid"
+    assert notice.attempt_count == 1
 
 
 class CrashAfterTelegramEvidence:

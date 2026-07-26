@@ -81,12 +81,15 @@ async def hh_session_factory(monkeypatch):
         await connection.run_sync(Base.metadata.create_all)
 
     key = base64.urlsafe_b64encode(b"h" * 32).decode().rstrip("=")
+    identity_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
     monkeypatch.setattr(
         security,
         "get_settings",
         lambda: SimpleNamespace(
             session_encryption_keys="v1:%s" % key,
             session_encryption_active_version="v1",
+            hh_identity_hmac_keys="v1:%s" % identity_key,
+            hh_identity_hmac_active_version="v1",
         ),
     )
     factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -311,6 +314,76 @@ async def test_rotated_hh_session_token_keeps_same_stable_account_fingerprint(
     assert accounts[0].hh_identity_hash == accounts[1].hh_identity_hash
     assert "stable-applicant-42" not in accounts[0].hh_identity_hash
     assert "rotated-token" not in accounts[0].hh_identity_hash
+
+
+@pytest.mark.asyncio
+async def test_identity_key_rotation_pins_existing_version_and_fails_closed(
+    hh_sessions, hh_session_factory, monkeypatch
+):
+    service, user_id, _ = hh_sessions
+    await service.complete_login(
+        user_id,
+        FakePage(AUTH_SELECTORS, account_identity="stable-applicant-rotation"),
+        VALID_STATE,
+    )
+    async with hh_session_factory() as session:
+        original = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+        original_hash = original.hh_identity_hash
+        assert original.hh_identity_version == "v1"
+
+    encryption_key = base64.urlsafe_b64encode(b"h" * 32).decode().rstrip("=")
+    v1_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
+    v2_key = base64.urlsafe_b64encode(b"j" * 32).decode().rstrip("=")
+    monkeypatch.setattr(
+        security,
+        "get_settings",
+        lambda: SimpleNamespace(
+            session_encryption_keys="v1:%s" % encryption_key,
+            session_encryption_active_version="v1",
+            hh_identity_hmac_keys="v1:%s,v2:%s" % (v1_key, v2_key),
+            hh_identity_hmac_active_version="v2",
+        ),
+    )
+    await service.complete_login(
+        user_id,
+        FakePage(AUTH_SELECTORS, account_identity="stable-applicant-rotation"),
+        VALID_STATE,
+    )
+    async with hh_session_factory() as session:
+        pinned = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+        assert pinned.hh_identity_version == "v1"
+        assert pinned.hh_identity_hash == original_hash
+
+    monkeypatch.setattr(
+        security,
+        "get_settings",
+        lambda: SimpleNamespace(
+            session_encryption_keys="v1:%s" % encryption_key,
+            session_encryption_active_version="v1",
+            hh_identity_hmac_keys="v2:%s" % v2_key,
+            hh_identity_hmac_active_version="v2",
+        ),
+    )
+    with pytest.raises(HHAuthenticationIncomplete):
+        await service.complete_login(
+            user_id,
+            FakePage(
+                AUTH_SELECTORS,
+                account_identity="stable-applicant-rotation",
+            ),
+            VALID_STATE,
+        )
+
+    async with hh_session_factory() as session:
+        still_pinned = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+    assert still_pinned.hh_identity_version == "v1"
+    assert still_pinned.hh_identity_hash == original_hash
 
 
 @pytest.mark.asyncio
@@ -1007,12 +1080,15 @@ async def test_protected_web_exchange_blocks_replay_idor_and_csrf_and_disables_c
     monkeypatch,
 ):
     key = base64.urlsafe_b64encode(b"r" * 32).decode().rstrip("=")
+    identity_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
     monkeypatch.setattr(
         security,
         "get_settings",
         lambda: SimpleNamespace(
             session_encryption_keys="v1:%s" % key,
             session_encryption_active_version="v1",
+            hh_identity_hmac_keys="v1:%s" % identity_key,
+            hh_identity_hmac_active_version="v1",
         ),
     )
     user_id = uuid.uuid4()

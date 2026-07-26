@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import os
 import uuid
+from dataclasses import dataclass
 from typing import Dict, Tuple
 from urllib.parse import urlsplit
 
@@ -27,6 +28,14 @@ _KEY_BYTES = 32
 
 class EncryptionConfigurationError(ValueError):
     """Raised when the configured encryption keyring is unusable."""
+
+
+@dataclass(frozen=True)
+class HHIdentityFingerprint:
+    """A versioned pseudonymous identity safe for durable persistence."""
+
+    version: str
+    digest: str
 
 
 def _decode_base64url(value: str) -> bytes:
@@ -71,6 +80,30 @@ def _load_keys() -> Tuple[str, Dict[str, bytes]]:
     if active_version not in keys:
         raise EncryptionConfigurationError(
             "active session encryption key version is not configured"
+        )
+    return active_version, keys
+
+
+def _load_identity_keys() -> Tuple[str, Dict[str, bytes]]:
+    keys = {}
+    settings = get_settings()
+    for entry in settings.hh_identity_hmac_keys.split(","):
+        try:
+            version, encoded_key = entry.split(":", 1)
+            key = _decode_base64url(encoded_key)
+        except ValueError as exc:
+            raise EncryptionConfigurationError(
+                "invalid versioned HH identity HMAC key"
+            ) from exc
+        if not version or len(key) != _KEY_BYTES or version in keys:
+            raise EncryptionConfigurationError(
+                "HH identity HMAC keys must be unique versioned 32-byte keys"
+            )
+        keys[version] = key
+    active_version = settings.hh_identity_hmac_active_version
+    if active_version not in keys:
+        raise EncryptionConfigurationError(
+            "active HH identity HMAC key version is not configured"
         )
     return active_version, keys
 
@@ -132,15 +165,39 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def hash_hh_account_identity(identity: str) -> str:
-    """HMAC a normalized HH account identifier under a dedicated domain."""
+def hh_account_identity_fingerprints(identity: str):
+    """Return active-first fingerprints for safe keyring rotation matching."""
 
     if not isinstance(identity, str) or not identity:
         raise ValueError("HH account identity is unavailable")
-    active_version, keys = _load_keys()
-    key = keys[active_version]
-    payload = b"hh-account-identity-v1\x00" + identity.encode("ascii")
-    return hmac.new(key, payload, hashlib.sha256).hexdigest()
+    active_version, keys = _load_identity_keys()
+    versions = (active_version,) + tuple(
+        sorted(version for version in keys if version != active_version)
+    )
+    return tuple(
+        HHIdentityFingerprint(
+            version=version,
+            digest=hmac.new(
+                keys[version],
+                b"hh-account-identity-v1\x00" + identity.encode("ascii"),
+                hashlib.sha256,
+            ).hexdigest(),
+        )
+        for version in versions
+    )
+
+
+def hash_hh_account_identity(identity: str) -> HHIdentityFingerprint:
+    """HMAC a normalized HH account identifier under a dedicated domain."""
+
+    return hh_account_identity_fingerprints(identity)[0]
+
+
+def configured_hh_identity_versions():
+    """Return configured versions; stored unknown versions force trial closed."""
+
+    _, keys = _load_identity_keys()
+    return frozenset(keys)
 
 
 def canonical_https_origin(value: str, *, approved_ports=(443,)) -> str:

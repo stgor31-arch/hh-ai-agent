@@ -59,6 +59,7 @@ async def search_database(monkeypatch):
         await connection.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     key = base64.urlsafe_b64encode(b"s" * 32).decode().rstrip("=")
+    identity_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
     monkeypatch.setattr(
         security,
         "get_settings",
@@ -68,6 +69,8 @@ async def search_database(monkeypatch):
             {
                 "session_encryption_keys": "v1:%s" % key,
                 "session_encryption_active_version": "v1",
+                "hh_identity_hmac_keys": "v1:%s" % identity_key,
+                "hh_identity_hmac_active_version": "v1",
             },
         )(),
     )

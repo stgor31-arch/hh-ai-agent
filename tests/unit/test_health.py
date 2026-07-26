@@ -10,6 +10,11 @@ os.environ.setdefault(
     "v1:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE",
 )
 os.environ.setdefault("SESSION_ENCRYPTION_ACTIVE_VERSION", "v1")
+os.environ.setdefault(
+    "HH_IDENTITY_HMAC_KEYS",
+    "v1:aWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWk",
+)
+os.environ.setdefault("HH_IDENTITY_HMAC_ACTIVE_VERSION", "v1")
 
 from fastapi.testclient import TestClient
 

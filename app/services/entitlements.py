@@ -20,6 +20,7 @@ from app.models import (
     Vacancy,
     VacancyEvent,
 )
+from app.security import configured_hh_identity_versions
 from app.services.resumes import internal_user_id
 
 
@@ -282,6 +283,7 @@ class EntitlementService:
     async def _bind_trial_identity(self, session, user_id, *, user=None):
         """Bind once across both identifiers; historical rows survive deletion."""
 
+        configured_versions = configured_hh_identity_versions()
         if user is None:
             user = await session.scalar(
                 select(User).where(User.id == user_id).with_for_update()
@@ -292,10 +294,13 @@ class EntitlementService:
                 HHAccount.user_id == user_id,
                 HHAccount.state == HHAccountState.CONNECTED,
                 HHAccount.hh_identity_hash.is_not(None),
+                HHAccount.hh_identity_version.is_not(None),
             )
             .with_for_update()
         )
         if user is None or account is None:
+            return None
+        if account.hh_identity_version not in configured_versions:
             return None
         lock_keys = sorted(
             (
@@ -312,8 +317,14 @@ class EntitlementService:
                 .where(
                     or_(
                         TrialIdentity.telegram_id == user.telegram_id,
-                        TrialIdentity.hh_identity_hash
-                        == account.hh_identity_hash,
+                        (
+                            TrialIdentity.hh_identity_version
+                            == account.hh_identity_version
+                        )
+                        & (
+                            TrialIdentity.hh_identity_hash
+                            == account.hh_identity_hash
+                        ),
                     )
                 )
                 .with_for_update()
@@ -325,6 +336,7 @@ class EntitlementService:
                 user_id=user_id,
                 telegram_id=user.telegram_id,
                 hh_identity_hash=account.hh_identity_hash,
+                hh_identity_version=account.hh_identity_version,
                 cards_delivered=user.trial_cards_delivered,
                 responses_submitted=user.trial_responses_submitted,
             )
@@ -335,8 +347,21 @@ class EntitlementService:
             return None
         identity = matches[0]
         if (
+            identity.hh_identity_version is not None
+            and identity.hh_identity_version not in configured_versions
+        ):
+            return None
+        if (
+            identity.telegram_id == user.telegram_id
+            and identity.hh_identity_hash is None
+            and identity.hh_identity_version is None
+        ):
+            identity.hh_identity_hash = account.hh_identity_hash
+            identity.hh_identity_version = account.hh_identity_version
+        if (
             identity.telegram_id != user.telegram_id
             or identity.hh_identity_hash != account.hh_identity_hash
+            or identity.hh_identity_version != account.hh_identity_version
         ):
             return None
         if identity.user_id is None:

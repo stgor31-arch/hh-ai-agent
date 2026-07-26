@@ -102,6 +102,7 @@ class PaymentState(StringEnum):
 class NotificationState(StringEnum):
     PENDING = "pending"
     SENDING = "sending"
+    DELIVERY_UNCERTAIN = "delivery_uncertain"
     SENT = "sent"
     FAILED = "failed"
     DEAD = "dead"
