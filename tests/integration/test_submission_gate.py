@@ -1,0 +1,789 @@
+import base64
+import json
+import os
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import func, select, text, update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+import app.security as security
+from app.enums import (
+    HHAccountState,
+    NotificationState,
+    SubmissionState,
+    UserState,
+    VacancyState,
+)
+from app.models import (
+    Base,
+    HHAccount,
+    Notification,
+    Resume,
+    ResumeSummaryProposal,
+    ResumeSummaryVersion,
+    SearchProfile,
+    SearchProfileVersion,
+    SubmissionAttempt,
+    User,
+    Vacancy,
+    VacancyEvent,
+)
+from app.security import encrypt_bytes, hash_token
+from app.services.entitlements import EntitlementService
+from app.services.hh_sessions import HH_STORAGE_PURPOSE, HHSessions
+from app.services.notifications import NotificationService
+from app.services.submissions import (
+    HHSubmissionEvidence,
+    SubmissionDeferred,
+    SubmissionService,
+    VacancyNotOwned,
+)
+from app.workers.ai_jobs import VACANCY_LETTER_PURPOSE, TelegramHTMLLetter
+from app.workers.submission_jobs import (
+    HHSubmissionAuthRequired,
+    enqueue_approved_submissions,
+    enqueue_due_notifications,
+    run_notification_delivery,
+    run_approved_submission,
+)
+
+
+VALID_STATE = {
+    "cookies": [
+        {
+            "name": "hhtoken",
+            "value": "synthetic-private-cookie",
+            "domain": ".hh.ru",
+            "path": "/",
+            "expires": -1,
+            "httpOnly": True,
+            "secure": True,
+            "sameSite": "Lax",
+        }
+    ],
+    "origins": [],
+}
+
+
+def _test_database_url():
+    value = os.environ.get("TEST_DATABASE_URL")
+    if not value:
+        pytest.skip("TEST_DATABASE_URL is required for submission gate tests")
+    return value
+
+
+@pytest_asyncio.fixture
+async def submission_database(monkeypatch):
+    schema = "task9_submission_%s" % uuid.uuid4().hex
+    bootstrap = create_async_engine(_test_database_url())
+    async with bootstrap.begin() as connection:
+        await connection.execute(text('CREATE SCHEMA "%s"' % schema))
+    engine = create_async_engine(
+        _test_database_url(),
+        connect_args={"server_settings": {"search_path": schema}},
+    )
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    key = base64.urlsafe_b64encode(b"t" * 32).decode().rstrip("=")
+    monkeypatch.setattr(
+        security,
+        "get_settings",
+        lambda: type(
+            "Settings",
+            (),
+            {
+                "session_encryption_keys": "v1:%s" % key,
+                "session_encryption_active_version": "v1",
+            },
+        )(),
+    )
+    try:
+        yield factory
+    finally:
+        await engine.dispose()
+        async with bootstrap.begin() as connection:
+            await connection.execute(text('DROP SCHEMA "%s" CASCADE' % schema))
+        await bootstrap.dispose()
+
+
+async def _seed_delivered(factory, suffix=1):
+    user_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+    session_plaintext = json.dumps(
+        VALID_STATE, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    session_ciphertext = encrypt_bytes(
+        user_id, session_plaintext, purpose=HH_STORAGE_PURPOSE
+    )
+    async with factory() as session:
+        async with session.begin():
+            user = User(
+                id=user_id,
+                telegram_id=920_000 + suffix,
+                state=UserState.READY,
+                trial_cards_delivered=1,
+            )
+            session.add(user)
+            await session.flush()
+            resume = Resume(
+                id=uuid.uuid4(),
+                user_id=user_id,
+                hh_resume_id="resume-%s" % suffix,
+                title="Synthetic resume",
+            )
+            session.add(resume)
+            await session.flush()
+            proposal = ResumeSummaryProposal(
+                id=uuid.uuid4(),
+                user_id=user_id,
+                resume_id=resume.id,
+                source_digest="a" * 64,
+                state="succeeded",
+                summary_encrypted="v1.synthetic-proposal",
+                model_provider="test",
+                model_name="test",
+                requested_by_user_id=user_id,
+                idempotency_key_hash=("%064x" % suffix)[-64:],
+            )
+            session.add(proposal)
+            await session.flush()
+            summary = ResumeSummaryVersion(
+                id=uuid.uuid4(),
+                user_id=user_id,
+                resume_id=resume.id,
+                proposal_id=proposal.id,
+                version=1,
+                source_digest="a" * 64,
+                summary_encrypted="v1.synthetic-summary",
+                confirmed_by_user_id=user_id,
+                confirmation_idempotency_hash=("%064x" % (suffix + 100))[-64:],
+                confirmed_at=now,
+            )
+            session.add(summary)
+            await session.flush()
+            resume.current_summary_version_id = summary.id
+            resume.summary_confirmed_at = now
+            profile = SearchProfile(
+                id=uuid.uuid4(), user_id=user_id, name="Synthetic profile"
+            )
+            session.add(profile)
+            await session.flush()
+            version = SearchProfileVersion(
+                id=uuid.uuid4(),
+                user_id=user_id,
+                profile_id=profile.id,
+                version=1,
+                queries=["product manager"],
+                target_titles=["Product manager"],
+                hh_area_id="1",
+                hh_area_name="Москва",
+                include_without_salary=True,
+                work_formats=[],
+                resume_id=resume.id,
+            )
+            session.add(version)
+            await session.flush()
+            profile.current_version_id = version.id
+            session.add(
+                HHAccount(
+                    user_id=user_id,
+                    state=HHAccountState.CONNECTED,
+                    hh_identity_hash=("%064x" % (suffix + 500))[-64:],
+                    encrypted_session=session_ciphertext,
+                    session_expires_at=now + timedelta(days=30),
+                    session_generation=7,
+                    session_ciphertext_hash=hash_token(session_ciphertext),
+                )
+            )
+            vacancy = Vacancy(
+                id=uuid.uuid4(),
+                user_id=user_id,
+                hh_vacancy_id=str(880_000 + suffix),
+                resume_id=resume.id,
+                profile_version_id=version.id,
+                confirmed_summary_version_id=summary.id,
+                state=VacancyState.DELIVERED,
+                title="Senior Product Manager",
+                employer_name="Synthetic employer",
+                hh_url="https://hh.ru/vacancy/%s" % (880_000 + suffix),
+                letter_text_encrypted=encrypt_bytes(
+                    user_id,
+                    "Подтверждённое сопроводительное письмо".encode("utf-8"),
+                    purpose=VACANCY_LETTER_PURPOSE,
+                ),
+                delivered_at=now,
+                telegram_message_id=700 + suffix,
+                delivery_entitlement_kind="trial",
+            )
+            session.add(vacancy)
+    return user_id, vacancy.id
+
+
+@pytest.mark.asyncio
+async def test_other_user_cannot_approve_vacancy(submission_database):
+    owner_id, vacancy_id = await _seed_delivered(submission_database, 1)
+    other_id, _ = await _seed_delivered(submission_database, 2)
+    service = SubmissionService(submission_database)
+
+    with pytest.raises(VacancyNotOwned):
+        await service.approve_vacancy(other_id, vacancy_id)
+
+    async with submission_database() as session:
+        vacancy = await session.get(Vacancy, vacancy_id)
+        attempts = list(await session.scalars(select(SubmissionAttempt)))
+    assert vacancy.user_id == owner_id
+    assert vacancy.state == VacancyState.DELIVERED
+    assert attempts == []
+
+
+@pytest.mark.asyncio
+async def test_repeated_approval_and_concurrent_workers_produce_one_claim(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 3)
+    service = SubmissionService(submission_database)
+
+    first = await service.approve_vacancy(user_id, vacancy_id, "callback-1")
+    repeated = await service.approve_vacancy(user_id, vacancy_id, "callback-2")
+    claims = await __import__("asyncio").gather(
+        service.claim_approved_submission(user_id, vacancy_id),
+        service.claim_approved_submission(user_id, vacancy_id),
+    )
+
+    assert first.accepted is True
+    assert repeated.accepted is False
+    assert sum(claim is not None for claim in claims) == 1
+    async with submission_database() as session:
+        attempt = await session.scalar(
+            select(SubmissionAttempt).where(
+                SubmissionAttempt.user_id == user_id,
+                SubmissionAttempt.vacancy_id == vacancy_id,
+            )
+        )
+        vacancy = await session.get(Vacancy, vacancy_id)
+    assert attempt.state == SubmissionState.SUBMITTING
+    assert attempt.attempt_count == 1
+    assert vacancy.state == VacancyState.SUBMITTING
+
+
+@pytest.mark.asyncio
+async def test_same_owner_concurrent_vacancies_allow_only_one_live_hh_worker(
+    submission_database,
+):
+    user_id, first_id = await _seed_delivered(submission_database, 31)
+    async with submission_database() as session:
+        async with session.begin():
+            first = await session.get(Vacancy, first_id)
+            second = Vacancy(
+                id=uuid.uuid4(),
+                user_id=user_id,
+                hh_vacancy_id="889031",
+                resume_id=first.resume_id,
+                profile_version_id=first.profile_version_id,
+                confirmed_summary_version_id=first.confirmed_summary_version_id,
+                state=VacancyState.DELIVERED,
+                title="Second approved vacancy",
+                employer_name="Synthetic employer",
+                hh_url="https://hh.ru/vacancy/889031",
+                letter_text_encrypted=first.letter_text_encrypted,
+                delivered_at=first.delivered_at,
+                telegram_message_id=1_031,
+                delivery_entitlement_kind="trial",
+            )
+            session.add(second)
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 2
+    service = SubmissionService(submission_database)
+    await service.approve_vacancy(user_id, first_id)
+    await service.approve_vacancy(user_id, second.id)
+
+    claims = await __import__("asyncio").gather(
+        service.claim_approved_submission(user_id, first_id),
+        service.claim_approved_submission(user_id, second.id),
+    )
+
+    assert sum(
+        claim is not None and not isinstance(claim, SubmissionDeferred)
+        for claim in claims
+    ) == 1
+    assert sum(isinstance(claim, SubmissionDeferred) for claim in claims) == 1
+
+
+class FakeContext:
+    def __init__(self):
+        self.closed = False
+
+    async def close(self):
+        self.closed = True
+
+
+class FakeBrowser:
+    def __init__(self):
+        self.states = []
+        self.contexts = []
+
+    async def new_context(self, *, storage_state):
+        self.states.append(storage_state)
+        context = FakeContext()
+        self.contexts.append(context)
+        return context
+
+
+class FakeHHSubmission:
+    def __init__(self, evidence=None, fail=None):
+        self.evidence = evidence
+        self.fail = fail
+        self.submit_calls = 0
+        self.evidence_checks = 0
+        self.available_checks = 0
+        self.letters = []
+
+    async def recheck_available(self, material):
+        self.available_checks += 1
+        return True
+
+    async def check_success_evidence(self, material):
+        self.evidence_checks += 1
+        return self.evidence if self.submit_calls == 0 else None
+
+    async def submit_once(self, material):
+        self.submit_calls += 1
+        self.letters.append(material.letter_text)
+        if self.fail is not None:
+            raise self.fail
+        return self.evidence
+
+
+class RecordingTelegram:
+    def __init__(self):
+        self.cards = []
+        self.notifications = []
+
+    async def send_vacancy_card(self, telegram_id, card):
+        self.cards.append((telegram_id, card))
+        return type(
+            "Message",
+            (),
+            {
+                "message_id": 811,
+                "chat": type("Chat", (), {"id": telegram_id})(),
+            },
+        )()
+
+    async def send_notification(self, telegram_id, text_html):
+        self.notifications.append((telegram_id, text_html))
+        return type(
+            "Message",
+            (),
+            {
+                "message_id": 812,
+                "chat": type("Chat", (), {"id": telegram_id})(),
+            },
+        )()
+
+
+@pytest.mark.asyncio
+async def test_only_positive_hh_evidence_writes_submitted_and_uses_owner_session(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 4)
+    service = SubmissionService(submission_database)
+    await service.approve_vacancy(user_id, vacancy_id)
+    browser = FakeBrowser()
+    adapter = FakeHHSubmission(
+        HHSubmissionEvidence(
+            evidence_type="success_marker",
+            marker="vacancy-response-success",
+            response_id="synthetic-response-1",
+        )
+    )
+    ctx = {
+        "submission_service": service,
+        "submission_hh_sessions": HHSessions(
+            submission_database, public_base_url="https://service.example"
+        ),
+        "submission_browser": browser,
+        "submission_adapter_factory": lambda context: adapter,
+        "submission_claim_seconds": 60,
+    }
+
+    result = await run_approved_submission(ctx, user_id, vacancy_id)
+
+    assert result is True
+    assert adapter.submit_calls == 1
+    assert adapter.letters == ["Подтверждённое сопроводительное письмо"]
+    assert browser.states == [VALID_STATE]
+    assert all(context.closed for context in browser.contexts)
+    async with submission_database() as session:
+        attempt = await session.scalar(
+            select(SubmissionAttempt).where(
+                SubmissionAttempt.vacancy_id == vacancy_id
+            )
+        )
+        vacancy = await session.get(Vacancy, vacancy_id)
+    assert attempt.state == SubmissionState.SUBMITTED
+    assert attempt.hh_evidence == {
+        "evidence_type": "success_marker",
+        "marker": "vacancy-response-success",
+        "response_id": "synthetic-response-1",
+    }
+    assert vacancy.state == VacancyState.SUBMITTED
+
+
+@pytest.mark.asyncio
+async def test_click_without_positive_evidence_fails_terminal_once(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 5)
+    service = SubmissionService(submission_database)
+    await service.approve_vacancy(user_id, vacancy_id)
+    adapter = FakeHHSubmission(None)
+    ctx = {
+        "submission_service": service,
+        "submission_hh_sessions": HHSessions(
+            submission_database, public_base_url="https://service.example"
+        ),
+        "submission_browser": FakeBrowser(),
+        "submission_adapter_factory": lambda context: adapter,
+        "submission_claim_seconds": 60,
+    }
+
+    assert await run_approved_submission(ctx, user_id, vacancy_id) is False
+    assert await run_approved_submission(ctx, user_id, vacancy_id) is None
+
+    async with submission_database() as session:
+        attempt = await session.scalar(
+            select(SubmissionAttempt).where(
+                SubmissionAttempt.vacancy_id == vacancy_id
+            )
+        )
+        events = list(
+            await session.scalars(
+                select(VacancyEvent).where(
+                    VacancyEvent.vacancy_id == vacancy_id,
+                    VacancyEvent.event_type == "submission_failure",
+                )
+            )
+        )
+        notices = list(
+            await session.scalars(
+                select(Notification).where(
+                    Notification.vacancy_id == vacancy_id,
+                    Notification.kind == "submission_error",
+                )
+            )
+        )
+    assert attempt.state == SubmissionState.FAILED
+    assert attempt.retry_classification == "manual_review"
+    assert attempt.hh_evidence is None
+    assert len(events) == 1
+    assert len(notices) == 1
+
+    telegram = RecordingTelegram()
+    notifications = NotificationService(
+        submission_database,
+        EntitlementService(submission_database),
+        telegram,
+    )
+    assert (
+        await notifications.deliver_notification(user_id, notices[0].id)
+        is True
+    )
+    async with submission_database() as session:
+        delivered_notice = await session.get(Notification, notices[0].id)
+    assert delivered_notice.status == NotificationState.SENT
+    assert delivered_notice.telegram_message_id == 812
+    assert telegram.notifications
+
+
+@pytest.mark.asyncio
+async def test_positive_captcha_pauses_only_claim_owner_with_session_cas(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 15)
+    other_user_id, _ = await _seed_delivered(submission_database, 16)
+    service = SubmissionService(submission_database)
+    await service.approve_vacancy(user_id, vacancy_id)
+
+    class CaptchaAdapter(FakeHHSubmission):
+        async def recheck_available(self, material):
+            raise HHSubmissionAuthRequired("captcha")
+
+    hh_sessions = HHSessions(
+        submission_database, public_base_url="https://service.example"
+    )
+    ctx = {
+        "submission_service": service,
+        "submission_hh_sessions": hh_sessions,
+        "submission_browser": FakeBrowser(),
+        "submission_adapter_factory": lambda context: CaptchaAdapter(),
+        "submission_claim_seconds": 60,
+    }
+
+    assert await run_approved_submission(ctx, user_id, vacancy_id) is False
+
+    async with submission_database() as session:
+        owner = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+        other = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == other_user_id)
+        )
+        attempt = await session.scalar(
+            select(SubmissionAttempt).where(
+                SubmissionAttempt.vacancy_id == vacancy_id
+            )
+        )
+    assert owner.state == HHAccountState.CAPTCHA
+    assert owner.last_error_code == "captcha"
+    assert other.state == HHAccountState.CONNECTED
+    assert attempt.error_class == "hh_captcha"
+
+
+@pytest.mark.asyncio
+async def test_notification_scanner_moves_prepared_card_to_real_delivery(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 17)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.state = VacancyState.PREPARED
+            vacancy.delivered_at = None
+            vacancy.telegram_message_id = None
+            vacancy.delivery_entitlement_kind = None
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 0
+    telegram = RecordingTelegram()
+    notifications = NotificationService(
+        submission_database,
+        EntitlementService(submission_database),
+        telegram,
+    )
+
+    class Redis:
+        def __init__(self):
+            self.calls = []
+
+        async def enqueue_job(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+            return object()
+
+    redis = Redis()
+    ctx = {
+        "submission_session_factory": submission_database,
+        "notification_service": notifications,
+        "redis": redis,
+    }
+    assert await enqueue_due_notifications(ctx) == 1
+    _, notification_id = redis.calls[0][0][1:]
+
+    assert (
+        await run_notification_delivery(ctx, user_id, notification_id)
+        is True
+    )
+    async with submission_database() as session:
+        vacancy = await session.get(Vacancy, vacancy_id)
+    assert vacancy.state == VacancyState.DELIVERED
+    assert vacancy.telegram_message_id == 811
+    assert len(telegram.cards) == 1
+
+
+@pytest.mark.asyncio
+async def test_expired_claim_restart_reconciles_evidence_without_second_submit(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 6)
+    service = SubmissionService(submission_database)
+    await service.approve_vacancy(user_id, vacancy_id)
+    original = await service.claim_approved_submission(
+        user_id, vacancy_id, lease_seconds=60
+    )
+    assert original is not None
+    async with submission_database() as session:
+        async with session.begin():
+            await session.execute(
+                update(SubmissionAttempt)
+                .where(SubmissionAttempt.vacancy_id == vacancy_id)
+                .values(claim_expires_at=func.clock_timestamp() - text("interval '1 second'"))
+            )
+    class CapturingRedis:
+        def __init__(self):
+            self.calls = []
+
+        async def enqueue_job(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+            return object()
+
+    redis = CapturingRedis()
+    assert (
+        await enqueue_approved_submissions(
+            {
+                "submission_session_factory": submission_database,
+                "redis": redis,
+            }
+        )
+        == 1
+    )
+    assert redis.calls[0][0][1:] == (str(user_id), str(vacancy_id))
+    adapter = FakeHHSubmission(
+        HHSubmissionEvidence(
+            evidence_type="success_marker",
+            marker="vacancy-response-success",
+            response_id="synthetic-recovered-response",
+        )
+    )
+    ctx = {
+        "submission_service": service,
+        "submission_hh_sessions": HHSessions(
+            submission_database, public_base_url="https://service.example"
+        ),
+        "submission_browser": FakeBrowser(),
+        "submission_adapter_factory": lambda context: adapter,
+        "submission_claim_seconds": 60,
+    }
+
+    assert await run_approved_submission(ctx, user_id, vacancy_id) is True
+
+    assert adapter.evidence_checks == 1
+    assert adapter.submit_calls == 0
+
+
+class FlakyTelegram:
+    def __init__(self):
+        self.calls = 0
+        self.cards = []
+
+    async def send_vacancy_card(self, telegram_id, card):
+        self.calls += 1
+        self.cards.append((telegram_id, card))
+        assert isinstance(card.letter, TelegramHTMLLetter)
+        if self.calls == 1:
+            raise RuntimeError("synthetic Telegram outage")
+        return 999
+
+
+@pytest.mark.asyncio
+async def test_notification_retry_consumes_trial_only_after_positive_delivery(
+    submission_database,
+):
+    user_id, delivered_id = await _seed_delivered(submission_database, 7)
+    async with submission_database() as session:
+        async with session.begin():
+            delivered = await session.get(Vacancy, delivered_id)
+            delivered.state = VacancyState.PREPARED
+            delivered.delivered_at = None
+            delivered.telegram_message_id = None
+            delivered.delivery_entitlement_kind = None
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 0
+    entitlements = EntitlementService(submission_database, trial_card_limit=3)
+    telegram = FlakyTelegram()
+    notifications = NotificationService(
+        submission_database, entitlements, telegram
+    )
+
+    await notifications.queue_vacancy_card(user_id, delivered_id)
+    assert await notifications.deliver_vacancy_card(user_id, delivered_id) is False
+    assert await entitlements.remaining_trial_cards(user_id) == 3
+    assert await notifications.deliver_vacancy_card(user_id, delivered_id) is True
+
+    assert await entitlements.remaining_trial_cards(user_id) == 2
+    async with submission_database() as session:
+        vacancy = await session.get(Vacancy, delivered_id)
+        notice = await session.scalar(
+            select(Notification).where(Notification.vacancy_id == delivered_id)
+        )
+    assert vacancy.telegram_message_id == 999
+    assert notice.telegram_message_id == 999
+
+
+class CrashAfterTelegramEvidence:
+    def __init__(self, real):
+        self.real = real
+        self.failed = False
+
+    async def reserve_trial_card(self, *args):
+        return await self.real.reserve_trial_card(*args)
+
+    async def release_failed_delivery(self, *args):
+        return await self.real.release_failed_delivery(*args)
+
+    async def record_card_delivery(self, *args):
+        if not self.failed:
+            self.failed = True
+            raise RuntimeError("synthetic crash after Telegram evidence")
+        return await self.real.record_card_delivery(*args)
+
+
+@pytest.mark.asyncio
+async def test_retry_reconciles_stored_telegram_evidence_without_duplicate_message(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 8)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.state = VacancyState.PREPARED
+            vacancy.delivered_at = None
+            vacancy.telegram_message_id = None
+            vacancy.delivery_entitlement_kind = None
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 0
+    real = EntitlementService(submission_database, trial_card_limit=3)
+    crash_once = CrashAfterTelegramEvidence(real)
+    telegram = FlakyTelegram()
+    telegram.calls = 1  # The next call succeeds and returns message id 999.
+    notifications = NotificationService(
+        submission_database, crash_once, telegram
+    )
+    await notifications.queue_vacancy_card(user_id, vacancy_id)
+
+    assert await notifications.deliver_vacancy_card(user_id, vacancy_id) is False
+    assert telegram.calls == 2
+    assert await notifications.deliver_vacancy_card(user_id, vacancy_id) is True
+
+    assert telegram.calls == 2
+    async with submission_database() as session:
+        vacancy = await session.get(Vacancy, vacancy_id)
+        user = await session.get(User, user_id)
+    assert vacancy.telegram_message_id == 999
+    assert user.trial_cards_delivered == 1
+
+
+@pytest.mark.asyncio
+async def test_positive_telegram_evidence_keeps_trial_reservation_until_reconciled(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 9)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.state = VacancyState.PREPARED
+            vacancy.delivered_at = None
+            vacancy.telegram_message_id = None
+            vacancy.delivery_entitlement_kind = None
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 0
+    real = EntitlementService(submission_database, trial_card_limit=3)
+    notifications = NotificationService(
+        submission_database,
+        CrashAfterTelegramEvidence(real),
+        FlakyTelegram(),
+    )
+    notifications._telegram.calls = 1
+    await notifications.queue_vacancy_card(user_id, vacancy_id)
+
+    assert await notifications.deliver_vacancy_card(user_id, vacancy_id) is False
+
+    async with submission_database() as session:
+        vacancy = await session.get(Vacancy, vacancy_id)
+        notice = await session.scalar(
+            select(Notification).where(Notification.vacancy_id == vacancy_id)
+        )
+    assert notice.telegram_message_id == 999
+    assert vacancy.delivery_reserved_at is not None

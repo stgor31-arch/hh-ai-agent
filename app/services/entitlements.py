@@ -1,0 +1,344 @@
+"""Atomic paid/trial entitlement checks for Telegram vacancy-card delivery."""
+
+import uuid
+
+from sqlalchemy import func, or_, select
+from sqlalchemy.dialects.postgresql import insert
+
+from app.enums import (
+    EntitlementKind,
+    HHAccountState,
+    SubscriptionState,
+    VacancyState,
+)
+from app.models import (
+    HHAccount,
+    Subscription,
+    TrialIdentity,
+    User,
+    Vacancy,
+    VacancyEvent,
+)
+from app.services.resumes import internal_user_id
+
+
+class CardLimitReached(PermissionError):
+    """No paid entitlement or unreserved trial card remains."""
+
+
+class CardNotOwned(LookupError):
+    """The vacancy is absent from the supplied internal tenant."""
+
+
+def _internal_vacancy_id(value):
+    try:
+        return value if isinstance(value, uuid.UUID) else uuid.UUID(value)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError("vacancy_id must be an internal UUID") from exc
+
+
+class EntitlementService:
+    """Reserve delivery capacity under the owner's PostgreSQL row lock."""
+
+    def __init__(self, session_factory, *, trial_card_limit=3):
+        if (
+            isinstance(trial_card_limit, bool)
+            or not isinstance(trial_card_limit, int)
+            or trial_card_limit != 3
+        ):
+            raise ValueError("trial_card_limit must be exactly 3")
+        self._session_factory = session_factory
+        self._trial_card_limit = trial_card_limit
+
+    async def can_deliver_card(self, user_id):
+        user_id = internal_user_id(user_id)
+        async with self._session_factory() as session:
+            async with session.begin():
+                now = await session.scalar(select(func.clock_timestamp()))
+                if await self._has_paid(session, user_id, now):
+                    return True
+                identity = await self._bind_trial_identity(session, user_id)
+                if identity is None:
+                    return False
+                reserved = await self._reserved_trial_count(session, user_id)
+                return identity.cards_delivered + reserved < self._trial_card_limit
+
+    async def remaining_trial_cards(self, user_id):
+        user_id = internal_user_id(user_id)
+        async with self._session_factory() as session:
+            async with session.begin():
+                identity = await self._bind_trial_identity(session, user_id)
+                if identity is None:
+                    return 0
+                reserved = await self._reserved_trial_count(session, user_id)
+                return max(
+                    0,
+                    self._trial_card_limit
+                    - identity.cards_delivered
+                    - reserved,
+                )
+
+    async def reserve_trial_card(self, user_id, vacancy_id):
+        """Reserve a paid or trial delivery slot; the name is the plan contract."""
+
+        user_id = internal_user_id(user_id)
+        vacancy_id = _internal_vacancy_id(vacancy_id)
+        async with self._session_factory() as session:
+            async with session.begin():
+                user = await session.scalar(
+                    select(User).where(User.id == user_id).with_for_update()
+                )
+                if user is None:
+                    raise LookupError("user is unavailable")
+                vacancy = await session.scalar(
+                    select(Vacancy)
+                    .where(
+                        Vacancy.id == vacancy_id,
+                        Vacancy.user_id == user_id,
+                    )
+                    .with_for_update()
+                )
+                if vacancy is None:
+                    raise CardNotOwned("vacancy is unavailable for this owner")
+                if vacancy.state != VacancyState.PREPARED:
+                    if (
+                        vacancy.state == VacancyState.DELIVERED
+                        and vacancy.telegram_message_id is not None
+                    ):
+                        return False
+                    raise ValueError("vacancy is not prepared for delivery")
+                if vacancy.delivery_reserved_at is not None:
+                    return True
+                now = await session.scalar(select(func.clock_timestamp()))
+                if await self._has_paid(session, user_id, now):
+                    kind = EntitlementKind.PAID
+                else:
+                    identity = await self._bind_trial_identity(
+                        session, user_id, user=user
+                    )
+                    if identity is None:
+                        raise CardLimitReached(
+                            "verified Telegram and HH trial identity is unavailable"
+                        )
+                    reserved = await self._reserved_trial_count(session, user_id)
+                    if (
+                        identity.cards_delivered + reserved
+                        >= self._trial_card_limit
+                    ):
+                        raise CardLimitReached("three-card trial is exhausted")
+                    kind = EntitlementKind.TRIAL
+                vacancy.delivery_reserved_at = now
+                vacancy.delivery_entitlement_kind = kind
+                return True
+
+    async def release_failed_delivery(self, user_id, vacancy_id):
+        user_id = internal_user_id(user_id)
+        vacancy_id = _internal_vacancy_id(vacancy_id)
+        async with self._session_factory() as session:
+            async with session.begin():
+                vacancy = await session.scalar(
+                    select(Vacancy)
+                    .where(
+                        Vacancy.id == vacancy_id,
+                        Vacancy.user_id == user_id,
+                    )
+                    .with_for_update()
+                )
+                if vacancy is None:
+                    raise CardNotOwned("vacancy is unavailable for this owner")
+                if (
+                    vacancy.state != VacancyState.PREPARED
+                    or vacancy.telegram_message_id is not None
+                    or vacancy.delivery_reserved_at is None
+                ):
+                    return False
+                vacancy.delivery_reserved_at = None
+                vacancy.delivery_entitlement_kind = None
+                return True
+
+    async def record_card_delivery(self, user_id, vacancy_id, telegram_message_id):
+        """Consume a trial card only with a positive Telegram message identifier."""
+
+        user_id = internal_user_id(user_id)
+        vacancy_id = _internal_vacancy_id(vacancy_id)
+        if (
+            isinstance(telegram_message_id, bool)
+            or not isinstance(telegram_message_id, int)
+            or telegram_message_id <= 0
+        ):
+            raise ValueError("telegram_message_id must be a positive integer")
+        async with self._session_factory() as session:
+            async with session.begin():
+                user = await session.scalar(
+                    select(User).where(User.id == user_id).with_for_update()
+                )
+                vacancy = await session.scalar(
+                    select(Vacancy)
+                    .where(
+                        Vacancy.id == vacancy_id,
+                        Vacancy.user_id == user_id,
+                    )
+                    .with_for_update()
+                )
+                if user is None or vacancy is None:
+                    raise CardNotOwned("vacancy is unavailable for this owner")
+                if vacancy.state == VacancyState.DELIVERED:
+                    if vacancy.telegram_message_id != telegram_message_id:
+                        raise ValueError(
+                            "delivered vacancy has different Telegram evidence"
+                        )
+                    return False
+                if (
+                    vacancy.state != VacancyState.PREPARED
+                    or vacancy.delivery_reserved_at is None
+                    or vacancy.delivery_entitlement_kind is None
+                ):
+                    raise ValueError("vacancy has no active delivery reservation")
+                now = await session.scalar(select(func.clock_timestamp()))
+                if vacancy.delivery_entitlement_kind == EntitlementKind.TRIAL:
+                    identity = await self._bind_trial_identity(
+                        session, user_id, user=user
+                    )
+                    if identity is None:
+                        raise CardLimitReached(
+                            "verified trial identity is unavailable"
+                        )
+                    if identity.cards_delivered >= self._trial_card_limit:
+                        raise CardLimitReached("three-card trial is exhausted")
+                    identity.cards_delivered += 1
+                    user.trial_cards_delivered += 1
+                vacancy.state = VacancyState.DELIVERED
+                vacancy.delivered_at = now
+                vacancy.telegram_message_id = telegram_message_id
+                vacancy.delivery_reserved_at = None
+                if vacancy.profile_version_id is not None:
+                    await session.execute(
+                        insert(VacancyEvent)
+                        .values(
+                            user_id=user_id,
+                            vacancy_id=vacancy_id,
+                            profile_version_id=vacancy.profile_version_id,
+                            event_type="delivered",
+                            occurred_at=now,
+                        )
+                        .on_conflict_do_nothing(
+                            index_elements=(
+                                VacancyEvent.vacancy_id,
+                                VacancyEvent.event_type,
+                            )
+                        )
+                    )
+                return True
+
+    @staticmethod
+    async def _has_paid(session, user_id, now):
+        return (
+            await session.scalar(
+                select(Subscription.id)
+                .where(
+                    Subscription.user_id == user_id,
+                    Subscription.kind == EntitlementKind.PAID,
+                    Subscription.state == SubscriptionState.ACTIVE,
+                    Subscription.starts_at <= now,
+                    Subscription.ends_at > now,
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
+    async def _bind_trial_identity(self, session, user_id, *, user=None):
+        """Bind once across both identifiers; historical rows survive deletion."""
+
+        if user is None:
+            user = await session.scalar(
+                select(User).where(User.id == user_id).with_for_update()
+            )
+        account = await session.scalar(
+            select(HHAccount)
+            .where(
+                HHAccount.user_id == user_id,
+                HHAccount.state == HHAccountState.CONNECTED,
+                HHAccount.hh_identity_hash.is_not(None),
+            )
+            .with_for_update()
+        )
+        if user is None or account is None:
+            return None
+        lock_keys = sorted(
+            (
+                int(user.telegram_id),
+                int(account.hh_identity_hash[:16], 16),
+            )
+        )
+        for key in lock_keys:
+            signed = key if key < 2**63 else key - 2**64
+            await session.execute(select(func.pg_advisory_xact_lock(signed)))
+        matches = list(
+            await session.scalars(
+                select(TrialIdentity)
+                .where(
+                    or_(
+                        TrialIdentity.telegram_id == user.telegram_id,
+                        TrialIdentity.hh_identity_hash
+                        == account.hh_identity_hash,
+                    )
+                )
+                .with_for_update()
+            )
+        )
+        if not matches:
+            identity = TrialIdentity(
+                id=uuid.uuid4(),
+                user_id=user_id,
+                telegram_id=user.telegram_id,
+                hh_identity_hash=account.hh_identity_hash,
+                cards_delivered=user.trial_cards_delivered,
+                responses_submitted=user.trial_responses_submitted,
+            )
+            session.add(identity)
+            await session.flush()
+            return identity
+        if len(matches) != 1:
+            return None
+        identity = matches[0]
+        if (
+            identity.telegram_id != user.telegram_id
+            or identity.hh_identity_hash != account.hh_identity_hash
+        ):
+            return None
+        if identity.user_id is None:
+            identity.user_id = user_id
+        user.trial_cards_delivered = max(
+            user.trial_cards_delivered, identity.cards_delivered
+        )
+        user.trial_responses_submitted = max(
+            user.trial_responses_submitted, identity.responses_submitted
+        )
+        return identity
+
+    @staticmethod
+    async def _reserved_trial_count(session, user_id):
+        return int(
+            await session.scalar(
+                select(func.count(Vacancy.id)).where(
+                    Vacancy.user_id == user_id,
+                    Vacancy.state == VacancyState.PREPARED,
+                    Vacancy.delivery_reserved_at.is_not(None),
+                    Vacancy.delivery_entitlement_kind == EntitlementKind.TRIAL,
+                )
+            )
+            or 0
+        )
+
+
+async def can_deliver_card(user_id, *, service):
+    return await service.can_deliver_card(user_id)
+
+
+async def record_card_delivery(
+    user_id, vacancy_id, telegram_message_id, *, service
+):
+    return await service.record_card_delivery(
+        user_id, vacancy_id, telegram_message_id
+    )

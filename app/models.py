@@ -203,7 +203,6 @@ class HHAccount(UpdatedAtMixin, Base):
     __tablename__ = "hh_accounts"
     __table_args__ = (
         UniqueConstraint("user_id", name="uq_hh_accounts_user"),
-        UniqueConstraint("hh_identity_hash", name="uq_hh_accounts_identity_hash"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -237,6 +236,43 @@ class HHAccount(UpdatedAtMixin, Base):
         Integer, nullable=False, default=0, server_default="0"
     )
     session_ciphertext_hash: Mapped[Optional[str]] = mapped_column(String(64))
+
+
+class TrialIdentity(UpdatedAtMixin, Base):
+    """Permanent anti-abuse binding for one Telegram and one HH identity."""
+
+    __tablename__ = "trial_identities"
+    __table_args__ = (
+        UniqueConstraint("telegram_id", name="uq_trial_identities_telegram"),
+        UniqueConstraint("hh_identity_hash", name="uq_trial_identities_hh"),
+        CheckConstraint(
+            "hh_identity_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_trial_identities_hh_sha256",
+        ),
+        CheckConstraint(
+            "cards_delivered BETWEEN 0 AND 3",
+            name="ck_trial_identities_cards",
+        ),
+        CheckConstraint(
+            "responses_submitted BETWEEN 0 AND 3",
+            name="ck_trial_identities_responses",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    hh_identity_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    cards_delivered: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    responses_submitted: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
 
 
 class Resume(UpdatedAtMixin, Base):
@@ -720,6 +756,13 @@ class Vacancy(UpdatedAtMixin, Base):
     )
     filtered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    delivery_reserved_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    delivery_entitlement_kind: Mapped[Optional[EntitlementKind]] = mapped_column(
+        _enum_type(EntitlementKind, "vacancy_delivery_entitlement_kind")
+    )
+    telegram_message_id: Mapped[Optional[int]] = mapped_column(BigInteger)
     decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     decision_callback_id: Mapped[Optional[str]] = mapped_column(String(128))
     failure_code: Mapped[Optional[str]] = mapped_column(String(64))
@@ -759,7 +802,10 @@ class VacancyEvent(CreatedAtMixin, Base):
             ondelete="RESTRICT",
         ),
         CheckConstraint(
-            "event_type IN ('found', 'filtered', 'delivered', 'failure')",
+            "event_type IN ("
+            "'found', 'filtered', 'delivered', 'approved', 'rejected', "
+            "'submitting', 'submitted', 'failure', 'submission_failure'"
+            ")",
             name="ck_vacancy_events_type",
         ),
         Index("ix_vacancy_events_user_time", "user_id", "occurred_at"),
@@ -788,6 +834,7 @@ class SubmissionAttempt(UpdatedAtMixin, Base):
         UniqueConstraint(
             "user_id", "vacancy_id", name="uq_submission_attempts_user_vacancy"
         ),
+        UniqueConstraint("claim_id", name="uq_submission_attempts_claim"),
         ForeignKeyConstraint(
             ["vacancy_id", "user_id"],
             ["vacancies.id", "vacancies.user_id"],
@@ -810,8 +857,9 @@ class SubmissionAttempt(UpdatedAtMixin, Base):
         server_default=SubmissionState.CLAIMED.value,
     )
     approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    claimed_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now()
+    claim_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True))
+    claimed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
     )
     claim_expires_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True)
@@ -820,6 +868,7 @@ class SubmissionAttempt(UpdatedAtMixin, Base):
     hh_evidence: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
     error_class: Mapped[Optional[str]] = mapped_column(String(128))
     error_detail: Mapped[Optional[str]] = mapped_column(Text)
+    retry_classification: Mapped[Optional[str]] = mapped_column(String(64))
     terminal_failure_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     attempt_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"

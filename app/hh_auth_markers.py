@@ -17,6 +17,12 @@ CAPTCHA_SELECTORS = (
     'text="Введите код с картинки"',
     'text="Подтвердите, что вы не робот"',
 )
+REAUTH_SELECTORS = (
+    'form[data-qa="login-form"]',
+    '[data-qa="account-login"]',
+    '[data-qa="login"]',
+    'input[name="username"]',
+)
 MARKER_SELECTORS = {
     "captcha": CAPTCHA_SELECTORS,
     "applicant-account": AUTHENTICATED_ACCOUNT_SELECTORS,

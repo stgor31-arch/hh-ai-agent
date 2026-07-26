@@ -225,6 +225,8 @@ async def test_authenticated_state_is_encrypted_validated_and_bound_to_owner(
         )
         user = await session.get(User, user_id)
     assert account.state == HHAccountState.CONNECTED
+    assert account.hh_identity_hash is not None
+    assert len(account.hh_identity_hash) == 64
     assert "private-cookie" not in account.encrypted_session
     assert user.state == UserState.RESUME_PENDING
     with pytest.raises(InvalidToken):
@@ -572,6 +574,7 @@ async def test_orchestrated_login_is_durable_hashed_and_destroyed_after_completi
     assert account.session_ciphertext_hash == security.hash_token(
         account.encrypted_session
     )
+    assert account.hh_identity_hash is not None
 
 
 @pytest.mark.asyncio

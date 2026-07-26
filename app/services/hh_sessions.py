@@ -221,6 +221,23 @@ def _serialize_storage_state(state_json: Any, *, require_resumable=False) -> byt
     return encoded
 
 
+def _hh_identity_hash(serialized_state: bytes) -> str:
+    """Derive a one-way account fingerprint without persisting raw HH identity."""
+
+    try:
+        state = json.loads(serialized_state.decode("utf-8"))
+        cookie = next(
+            item
+            for item in state["cookies"]
+            if item["name"].lower() == "hhtoken" and item["value"]
+        )
+    except (KeyError, StopIteration, TypeError, UnicodeDecodeError, ValueError) as exc:
+        raise HHSessionStateInvalid(
+            "verified HH state has no account identity evidence"
+        ) from exc
+    return hash_token("hh-account-v1:" + cookie["value"])
+
+
 async def _selector_visible(page, selector: str) -> bool:
     try:
         return await page.locator(selector).first.is_visible()
@@ -393,6 +410,7 @@ class HHSessions:
 
         user_id = _internal_user_id(user_id)
         serialized = _serialize_storage_state(state_json, require_resumable=True)
+        identity_hash = _hh_identity_hash(serialized)
         encrypted = encrypt_bytes(
             user_id, serialized, purpose=HH_STORAGE_PURPOSE
         )
@@ -426,6 +444,8 @@ class HHSessions:
                 account.captcha_detected_at = None
                 account.session_generation = account.auth_generation
                 account.session_ciphertext_hash = ciphertext_hash
+                if account.hh_identity_hash is None:
+                    account.hh_identity_hash = identity_hash
                 if user.state == UserState.HH_PENDING:
                     user.state = UserState.RESUME_PENDING
                 await session.flush()
@@ -819,6 +839,7 @@ class HHSessions:
         try:
             snapshot = await self._display_orchestrator.snapshot(runtime_id)
             serialized = self._verified_snapshot(snapshot)
+            identity_hash = _hh_identity_hash(serialized)
             encrypted = encrypt_bytes(
                 user_id, serialized, purpose=HH_STORAGE_PURPOSE
             )
@@ -854,6 +875,8 @@ class HHSessions:
                         account.encrypted_session = encrypted
                         account.session_generation = generation
                         account.session_ciphertext_hash = ciphertext_hash
+                        if account.hh_identity_hash is None:
+                            account.hh_identity_hash = identity_hash
                         account.state = HHAccountState.CONNECTED
                         account.session_expires_at = now + timedelta(days=30)
                         account.last_connected_at = now

@@ -13,6 +13,8 @@ from app.services.profile_editor import HHAreaResolver, ProfileEditor
 from app.services.hh_sessions import HHSessions
 from app.services.status import StatusService
 from app.bot.status_handlers import StatusController, register_status_handlers
+from app.bot.vacancy_handlers import VacancyController, register_vacancy_handlers
+from app.services.submissions import SubmissionService
 
 
 def create_bot() -> Bot:
@@ -60,6 +62,9 @@ def create_dispatcher(
                 trial_card_limit=getattr(settings, "trial_card_limit", 3),
             )
         ),
+    )
+    register_vacancy_handlers(
+        router, VacancyController(SubmissionService(async_session_factory))
     )
     register_settings_handlers(
         router,

@@ -49,6 +49,7 @@ class VacancyState(StringEnum):
     PREPARED = "prepared"
     DELIVERED = "delivered"
     APPROVED = "approved"
+    SUBMITTING = "submitting"
     REJECTED = "rejected"
     SUBMITTED = "submitted"
     SKIPPED = "skipped"
@@ -64,6 +65,9 @@ class SearchJobState(StringEnum):
 
 
 class SubmissionState(StringEnum):
+    APPROVED = "approved"
+    SUBMITTING = "submitting"
+    # Compatibility value for rows written before approval and claim were split.
     CLAIMED = "claimed"
     SUBMITTED = "submitted"
     FAILED = "failed"
