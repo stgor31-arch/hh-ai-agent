@@ -1,5 +1,6 @@
 import base64
 import asyncio
+import contextvars
 import json
 import os
 import uuid
@@ -15,7 +16,12 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.security as security
-from app.enums import HHAccountState, HHAuthorizationStatus, UserState
+from app.enums import (
+    HHAccountState,
+    HHAuthorizationStatus,
+    UserState,
+    VacancyState,
+)
 from app.hh_auth_markers import AUTHENTICATED_ACCOUNT_SELECTORS
 from app.models import (
     AuditEvent,
@@ -23,9 +29,14 @@ from app.models import (
     HHAccount,
     HHAuthorizationSession,
     HHLoginToken,
+    Resume,
     SearchProfile,
+    SearchProfileVersion,
+    TrialIdentity,
     User,
+    Vacancy,
 )
+from app.services.entitlements import EntitlementService
 from app.services.hh_display import DisplaySessionHandle, DisplaySnapshot
 from app.services.hh_sessions import (
     HHAuthenticationIncomplete,
@@ -384,6 +395,324 @@ async def test_identity_key_rotation_pins_existing_version_and_fails_closed(
         )
     assert still_pinned.hh_identity_version == "v1"
     assert still_pinned.hh_identity_hash == original_hash
+
+
+@pytest.mark.asyncio
+async def test_preledger_cross_version_login_reuses_one_trial_identity(
+    hh_sessions, hh_session_factory, monkeypatch
+):
+    service, first_user_id, second_user_id = hh_sessions
+    raw_identity = "stable-applicant-preledger"
+    await service.complete_login(
+        first_user_id,
+        FakePage(AUTH_SELECTORS, account_identity=raw_identity),
+        VALID_STATE,
+    )
+    async with hh_session_factory() as session:
+        assert (
+            await session.scalar(
+                select(func.count(TrialIdentity.id))
+            )
+            == 0
+        )
+
+    encryption_key = base64.urlsafe_b64encode(b"h" * 32).decode().rstrip("=")
+    v1_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
+    v2_key = base64.urlsafe_b64encode(b"j" * 32).decode().rstrip("=")
+    monkeypatch.setattr(
+        security,
+        "get_settings",
+        lambda: SimpleNamespace(
+            session_encryption_keys="v1:%s" % encryption_key,
+            session_encryption_active_version="v1",
+            hh_identity_hmac_keys="v1:%s,v2:%s" % (v1_key, v2_key),
+            hh_identity_hmac_active_version="v2",
+        ),
+    )
+    await service.complete_login(
+        second_user_id,
+        FakePage(AUTH_SELECTORS, account_identity=raw_identity),
+        VALID_STATE,
+    )
+
+    async with hh_session_factory() as session:
+        accounts = list(
+            await session.scalars(
+                select(HHAccount).where(
+                    HHAccount.user_id.in_(
+                        (first_user_id, second_user_id)
+                    )
+                )
+            )
+        )
+        assert len(accounts) == 2
+        assert {account.hh_identity_version for account in accounts} == {"v1"}
+        assert len({account.hh_identity_hash for account in accounts}) == 1
+        await session.rollback()
+        async with session.begin():
+            resume = Resume(
+                user_id=first_user_id,
+                hh_resume_id="preledger-resume",
+                title="Pre-ledger resume",
+            )
+            session.add(resume)
+            await session.flush()
+            profile = SearchProfile(
+                user_id=first_user_id,
+                name="Pre-ledger profile",
+            )
+            session.add(profile)
+            await session.flush()
+            profile_version = SearchProfileVersion(
+                user_id=first_user_id,
+                profile_id=profile.id,
+                version=1,
+                queries=["product manager"],
+                target_titles=["Product manager"],
+                hh_area_id="1",
+                hh_area_name="Москва",
+                include_without_salary=True,
+                work_formats=[],
+                resume_id=resume.id,
+            )
+            session.add(profile_version)
+            await session.flush()
+            profile.current_version_id = profile_version.id
+            vacancies = [
+                Vacancy(
+                    user_id=first_user_id,
+                    hh_vacancy_id="preledger-%s" % index,
+                    resume_id=resume.id,
+                    profile_version_id=profile_version.id,
+                    state=VacancyState.PREPARED,
+                    title="Pre-ledger vacancy",
+                )
+                for index in range(3)
+            ]
+            session.add_all(vacancies)
+
+    entitlements = EntitlementService(hh_session_factory)
+    for index, vacancy in enumerate(vacancies, start=1):
+        assert await entitlements.reserve_trial_card(
+            first_user_id, vacancy.id
+        )
+        assert await entitlements.record_card_delivery(
+            first_user_id, vacancy.id, 8000 + index
+        )
+    assert await entitlements.remaining_trial_cards(first_user_id) == 0
+    assert await entitlements.remaining_trial_cards(second_user_id) == 0
+
+    async with hh_session_factory() as session:
+        ledgers = list(await session.scalars(select(TrialIdentity)))
+    assert len(ledgers) == 1
+    assert ledgers[0].cards_delivered == 3
+    assert raw_identity not in ledgers[0].hh_identity_hash
+
+
+@pytest.mark.asyncio
+async def test_conflicting_cross_version_identity_matches_fail_closed(
+    hh_sessions, hh_session_factory, monkeypatch
+):
+    service, first_user_id, second_user_id = hh_sessions
+    raw_identity = "stable-applicant-conflict"
+    await service.complete_login(
+        first_user_id,
+        FakePage(AUTH_SELECTORS, account_identity=raw_identity),
+        VALID_STATE,
+    )
+
+    encryption_key = base64.urlsafe_b64encode(b"h" * 32).decode().rstrip("=")
+    v1_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
+    v2_key = base64.urlsafe_b64encode(b"j" * 32).decode().rstrip("=")
+    monkeypatch.setattr(
+        security,
+        "get_settings",
+        lambda: SimpleNamespace(
+            session_encryption_keys="v1:%s" % encryption_key,
+            session_encryption_active_version="v1",
+            hh_identity_hmac_keys="v1:%s,v2:%s" % (v1_key, v2_key),
+            hh_identity_hmac_active_version="v2",
+        ),
+    )
+    v2_fingerprint = security.hh_account_identity_fingerprints(raw_identity)[0]
+    third_user_id = uuid.uuid4()
+    async with hh_session_factory() as session:
+        async with session.begin():
+            session.add(
+                HHAccount(
+                    user_id=second_user_id,
+                    state=HHAccountState.CONNECTED,
+                    hh_identity_version=v2_fingerprint.version,
+                    hh_identity_hash=v2_fingerprint.digest,
+                )
+            )
+            session.add(
+                User(
+                    id=third_user_id,
+                    telegram_id=61003,
+                    state=UserState.READY,
+                )
+            )
+
+    with pytest.raises(
+        HHAuthenticationIncomplete,
+        match="manual identity review is required",
+    ):
+        await service.complete_login(
+            third_user_id,
+            FakePage(AUTH_SELECTORS, account_identity=raw_identity),
+            VALID_STATE,
+        )
+
+    async with hh_session_factory() as session:
+        assert (
+            await session.scalar(
+                select(HHAccount).where(HHAccount.user_id == third_user_id)
+            )
+            is None
+        )
+
+
+@pytest.mark.asyncio
+async def test_removed_referenced_identity_version_blocks_new_binding(
+    hh_sessions, monkeypatch
+):
+    service, first_user_id, second_user_id = hh_sessions
+    raw_identity = "stable-applicant-removed-version"
+    await service.complete_login(
+        first_user_id,
+        FakePage(AUTH_SELECTORS, account_identity=raw_identity),
+        VALID_STATE,
+    )
+
+    encryption_key = base64.urlsafe_b64encode(b"h" * 32).decode().rstrip("=")
+    v2_key = base64.urlsafe_b64encode(b"j" * 32).decode().rstrip("=")
+    monkeypatch.setattr(
+        security,
+        "get_settings",
+        lambda: SimpleNamespace(
+            session_encryption_keys="v1:%s" % encryption_key,
+            session_encryption_active_version="v1",
+            hh_identity_hmac_keys="v2:%s" % v2_key,
+            hh_identity_hmac_active_version="v2",
+        ),
+    )
+
+    with pytest.raises(
+        HHAuthenticationIncomplete,
+        match="key version is unavailable",
+    ):
+        await service.complete_login(
+            second_user_id,
+            FakePage(AUTH_SELECTORS, account_identity=raw_identity),
+            VALID_STATE,
+        )
+
+
+@pytest.mark.asyncio
+async def test_identity_candidate_locks_serialize_cross_version_bindings(
+    hh_sessions, hh_session_factory, monkeypatch
+):
+    service, first_user_id, second_user_id = hh_sessions
+    raw_identity = "stable-applicant-concurrent-rotation"
+    v1_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
+    v2_key = base64.urlsafe_b64encode(b"j" * 32).decode().rstrip("=")
+    v1_settings = SimpleNamespace(
+        hh_identity_hmac_keys="v1:%s,v2:%s" % (v1_key, v2_key),
+        hh_identity_hmac_active_version="v1",
+    )
+    v2_settings = SimpleNamespace(
+        hh_identity_hmac_keys="v1:%s,v2:%s" % (v1_key, v2_key),
+        hh_identity_hmac_active_version="v2",
+    )
+    task_settings = contextvars.ContextVar(
+        "hh_identity_test_settings", default=v2_settings
+    )
+    monkeypatch.setattr(
+        security, "get_settings", lambda: task_settings.get()
+    )
+
+    first_session = hh_session_factory()
+    await first_session.begin()
+    second_started = asyncio.Event()
+    second_task = None
+    try:
+        first_user = await first_session.scalar(
+            select(User)
+            .where(User.id == first_user_id)
+            .with_for_update()
+        )
+        first_token = task_settings.set(v1_settings)
+        try:
+            first_account, first_fingerprint = (
+                await service._select_identity_fingerprint(
+                    first_session, first_user, raw_identity
+                )
+            )
+        finally:
+            task_settings.reset(first_token)
+        assert first_account is None
+
+        async def bind_second():
+            second_token = task_settings.set(v2_settings)
+            try:
+                async with hh_session_factory() as second_session:
+                    async with second_session.begin():
+                        second_user = await second_session.scalar(
+                            select(User)
+                            .where(User.id == second_user_id)
+                            .with_for_update()
+                        )
+                        second_started.set()
+                        second_account, second_fingerprint = (
+                            await service._select_identity_fingerprint(
+                                second_session,
+                                second_user,
+                                raw_identity,
+                            )
+                        )
+                        assert second_account is None
+                        second_session.add(
+                            HHAccount(
+                                user_id=second_user_id,
+                                state=HHAccountState.CONNECTED,
+                                hh_identity_version=(
+                                    second_fingerprint.version
+                                ),
+                                hh_identity_hash=second_fingerprint.digest,
+                            )
+                        )
+                        return second_fingerprint
+            finally:
+                task_settings.reset(second_token)
+
+        second_task = asyncio.create_task(bind_second())
+        await second_started.wait()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                asyncio.shield(second_task),
+                timeout=0.1,
+            )
+
+        first_session.add(
+            HHAccount(
+                user_id=first_user_id,
+                state=HHAccountState.CONNECTED,
+                hh_identity_version=first_fingerprint.version,
+                hh_identity_hash=first_fingerprint.digest,
+            )
+        )
+        await first_session.commit()
+        second_fingerprint = await asyncio.wait_for(second_task, timeout=2)
+        assert second_fingerprint == first_fingerprint
+    finally:
+        if first_session.in_transaction():
+            await first_session.rollback()
+        await first_session.close()
+        if second_task is not None and not second_task.done():
+            second_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await second_task
 
 
 @pytest.mark.asyncio

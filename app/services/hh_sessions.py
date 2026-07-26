@@ -431,102 +431,164 @@ class HHSessions:
         return user_id
 
     @staticmethod
-    async def _select_identity_fingerprint(session, user, account, identity):
-        """Pin known ledgers to their version and attach legacy Telegram rows."""
+    async def _select_identity_fingerprint(
+        session, user, identity, *, required_account_generation=None
+    ):
+        """Lock all retained candidates and reconcile every durable owner."""
 
         fingerprints = hh_account_identity_fingerprints(identity)
         by_pair = {
             (fingerprint.version, fingerprint.digest): fingerprint
             for fingerprint in fingerprints
         }
+        advisory_keys = sorted(
+            {
+                (
+                    value
+                    if value < 2**63
+                    else value - 2**64
+                )
+                for value in (
+                    int(fingerprint.digest[:16], 16)
+                    for fingerprint in fingerprints
+                )
+            }
+        )
+        for advisory_key in advisory_keys:
+            await session.execute(
+                select(func.pg_advisory_xact_lock(advisory_key))
+            )
+
+        account = await session.scalar(
+            select(HHAccount)
+            .where(HHAccount.user_id == user.id)
+            .with_for_update()
+        )
+        if required_account_generation is not None and (
+            account is None
+            or account.auth_generation != required_account_generation
+        ):
+            return account, None
         account_pair = (
-            account.hh_identity_version,
-            account.hh_identity_hash,
+            account.hh_identity_version if account is not None else None,
+            account.hh_identity_hash if account is not None else None,
         )
         pinned = by_pair.get(account_pair)
-        if pinned is not None:
-            return pinned
         if (
-            account.hh_identity_version is not None
+            account is not None
+            and account.hh_identity_version is not None
             and account.hh_identity_version
             not in {fingerprint.version for fingerprint in fingerprints}
         ):
             raise HHAuthenticationIncomplete(
                 "stable HH account identity key version is unavailable"
             )
-        fingerprint_conditions = [
+        account_fingerprint_conditions = [
+            (
+                HHAccount.hh_identity_version == fingerprint.version
+            )
+            & (HHAccount.hh_identity_hash == fingerprint.digest)
+            for fingerprint in fingerprints
+        ]
+        trial_fingerprint_conditions = [
             (
                 TrialIdentity.hh_identity_version == fingerprint.version
             )
             & (TrialIdentity.hh_identity_hash == fingerprint.digest)
             for fingerprint in fingerprints
         ]
-        rows = list(
+        if pinned is None:
+            unknown_account = await session.scalar(
+                select(HHAccount.id)
+                .where(
+                    HHAccount.hh_identity_version.is_not(None),
+                    HHAccount.hh_identity_version.not_in(
+                        tuple(
+                            fingerprint.version
+                            for fingerprint in fingerprints
+                        )
+                    ),
+                )
+                .limit(1)
+            )
+            unknown_ledger = await session.scalar(
+                select(TrialIdentity.id)
+                .where(
+                    TrialIdentity.hh_identity_version.is_not(None),
+                    TrialIdentity.hh_identity_version.not_in(
+                        tuple(
+                            fingerprint.version
+                            for fingerprint in fingerprints
+                        )
+                    ),
+                )
+                .limit(1)
+            )
+            if unknown_account is not None or unknown_ledger is not None:
+                raise HHAuthenticationIncomplete(
+                    "stable HH account identity key version is unavailable"
+                )
+
+        account_rows = list(
+            await session.scalars(
+                select(HHAccount)
+                .where(or_(*account_fingerprint_conditions))
+                .order_by(HHAccount.id)
+                .with_for_update()
+            )
+        )
+        trial_rows = list(
             await session.scalars(
                 select(TrialIdentity)
                 .where(
                     or_(
                         TrialIdentity.telegram_id == user.telegram_id,
-                        *fingerprint_conditions,
+                        *trial_fingerprint_conditions,
                     )
                 )
+                .order_by(TrialIdentity.id)
                 .with_for_update()
             )
         )
         telegram_row = next(
             (
                 row
-                for row in rows
+                for row in trial_rows
                 if row.telegram_id == user.telegram_id
             ),
             None,
         )
-        hh_rows = [
+        identity_trial_rows = [
             row
-            for row in rows
+            for row in trial_rows
             if (
                 row.hh_identity_version,
                 row.hh_identity_hash,
             )
             in by_pair
         ]
-        if telegram_row is not None:
-            if (
-                telegram_row.hh_identity_hash is None
-                and telegram_row.hh_identity_version is None
-            ):
-                # A pre-0009 Telegram-only ledger may be attached only when
-                # this HH identity is not already owned by another ledger.
-                # Returning that existing fingerprint lets entitlement binding
-                # reject the cross-Telegram collision without violating the
-                # unique index or resetting either user's counters.
-                if len(hh_rows) == 1:
-                    return by_pair[
-                        (
-                            hh_rows[0].hh_identity_version,
-                            hh_rows[0].hh_identity_hash,
-                        )
-                    ]
-                active = fingerprints[0]
-                telegram_row.hh_identity_hash = active.digest
-                telegram_row.hh_identity_version = active.version
-                return active
-            existing = by_pair.get(
-                (
-                    telegram_row.hh_identity_version,
-                    telegram_row.hh_identity_hash,
-                )
+        matched_pairs = {
+            (row.hh_identity_version, row.hh_identity_hash)
+            for row in (*account_rows, *identity_trial_rows)
+        }
+        if len(matched_pairs) > 1:
+            raise HHAuthenticationIncomplete(
+                "manual identity review is required"
             )
-            if existing is not None:
-                return existing
-        if len(hh_rows) == 1:
-            return by_pair[
-                (
-                    hh_rows[0].hh_identity_version,
-                    hh_rows[0].hh_identity_hash,
-                )
-            ]
-        return fingerprints[0]
+        selected = (
+            by_pair[next(iter(matched_pairs))]
+            if matched_pairs
+            else fingerprints[0]
+        )
+        if (
+            telegram_row is not None
+            and telegram_row.hh_identity_hash is None
+            and telegram_row.hh_identity_version is None
+            and not identity_trial_rows
+        ):
+            telegram_row.hh_identity_hash = selected.digest
+            telegram_row.hh_identity_version = selected.version
+        return account, selected
 
     async def save_verified_storage_state(
         self, user_id, state_json, *, account_identity=None
@@ -551,12 +613,19 @@ class HHSessions:
                 )
                 if user is None or user.state not in HH_AUTH_ALLOWED_USER_STATES:
                     raise HHAuthenticationIncomplete("user is unavailable")
-                account = await session.scalar(
-                    select(HHAccount)
-                    .where(HHAccount.user_id == user_id)
-                    .with_for_update()
-                )
                 now = await session.scalar(select(func.clock_timestamp()))
+                if normalized_identity is not None:
+                    account, fingerprint = (
+                        await self._select_identity_fingerprint(
+                            session, user, normalized_identity
+                        )
+                    )
+                else:
+                    account = await session.scalar(
+                        select(HHAccount)
+                        .where(HHAccount.user_id == user_id)
+                        .with_for_update()
+                    )
                 if account is None:
                     account = HHAccount(
                         user_id=user_id,
@@ -565,9 +634,6 @@ class HHSessions:
                     )
                     session.add(account)
                 if normalized_identity is not None:
-                    fingerprint = await self._select_identity_fingerprint(
-                        session, user, account, normalized_identity
-                    )
                     account.hh_identity_hash = fingerprint.digest
                     account.hh_identity_version = fingerprint.version
                 if (
@@ -997,11 +1063,6 @@ class HHSessions:
                         .where(HHAuthorizationSession.id == authorization_id)
                         .with_for_update()
                     )
-                    account = await session.scalar(
-                        select(HHAccount)
-                        .where(HHAccount.user_id == user_id)
-                        .with_for_update()
-                    )
                     user = await session.scalar(
                         select(User).where(User.id == user_id).with_for_update()
                     )
@@ -1012,17 +1073,27 @@ class HHSessions:
                         and authorization.generation == generation
                         and authorization.nonce_hash == hash_token(nonce)
                         and authorization.expires_at > now
-                        and account is not None
-                        and account.auth_generation == generation
                         and user is not None
                         and user.state in HH_AUTH_ALLOWED_USER_STATES
+                    ):
+                        account, fingerprint = (
+                            await self._select_identity_fingerprint(
+                                session,
+                                user,
+                                normalized_identity,
+                                required_account_generation=generation,
+                            )
+                        )
+                    else:
+                        account = None
+                        fingerprint = None
+                    if (
+                        account is not None
+                        and fingerprint is not None
                     ):
                         account.encrypted_session = encrypted
                         account.session_generation = generation
                         account.session_ciphertext_hash = ciphertext_hash
-                        fingerprint = await self._select_identity_fingerprint(
-                            session, user, account, normalized_identity
-                        )
                         account.hh_identity_hash = fingerprint.digest
                         account.hh_identity_version = fingerprint.version
                         account.state = HHAccountState.CONNECTED

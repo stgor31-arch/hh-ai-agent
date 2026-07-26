@@ -288,7 +288,10 @@ class EntitlementService:
             user = await session.scalar(
                 select(User).where(User.id == user_id).with_for_update()
             )
-        account = await session.scalar(
+        # The owner row above stabilizes this account snapshot. Acquire the
+        # shared pseudonym locks before the HHAccount row lock so entitlement
+        # binding and authenticated-login reconciliation cannot deadlock.
+        account_snapshot = await session.scalar(
             select(HHAccount)
             .where(
                 HHAccount.user_id == user_id,
@@ -296,21 +299,35 @@ class EntitlementService:
                 HHAccount.hh_identity_hash.is_not(None),
                 HHAccount.hh_identity_version.is_not(None),
             )
-            .with_for_update()
         )
-        if user is None or account is None:
+        if user is None or account_snapshot is None:
             return None
-        if account.hh_identity_version not in configured_versions:
+        if account_snapshot.hh_identity_version not in configured_versions:
             return None
         lock_keys = sorted(
             (
                 int(user.telegram_id),
-                int(account.hh_identity_hash[:16], 16),
+                int(account_snapshot.hh_identity_hash[:16], 16),
             )
         )
         for key in lock_keys:
             signed = key if key < 2**63 else key - 2**64
             await session.execute(select(func.pg_advisory_xact_lock(signed)))
+        account = await session.scalar(
+            select(HHAccount)
+            .where(
+                HHAccount.id == account_snapshot.id,
+                HHAccount.user_id == user_id,
+                HHAccount.state == HHAccountState.CONNECTED,
+                HHAccount.hh_identity_hash
+                == account_snapshot.hh_identity_hash,
+                HHAccount.hh_identity_version
+                == account_snapshot.hh_identity_version,
+            )
+            .with_for_update()
+        )
+        if account is None:
+            return None
         matches = list(
             await session.scalars(
                 select(TrialIdentity)

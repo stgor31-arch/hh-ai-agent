@@ -179,11 +179,19 @@ reuse `SESSION_ENCRYPTION_KEYS`. Encryption-key rotation therefore cannot
 change HH account fingerprints. Fingerprints persist their HMAC version:
 adding a new identity key and making it active affects only previously unseen
 identities, while an existing trial ledger remains pinned to any matching
-configured version. Never remove an identity key version while
+configured version. Authenticated login computes every retained version
+candidate only in process memory, takes deterministic transaction-scoped
+advisory locks for those pseudonyms, and reconciles both HH-account and trial
+ledger rows before persisting one pair. This also covers the interval before a
+trial ledger exists. Conflicting matches across versions stop for manual
+review; they are never merged automatically.
+
+Never remove an identity key version while
 `hh_accounts.hh_identity_version` or `trial_identities.hh_identity_version`
 references it; the service deliberately disables trial eligibility when it
-detects such an unknown version. Removing a version requires a separate,
-reviewed re-pseudonymization migration with authenticated HH evidence.
+detects such an unknown version and refuses new unpinned identity bindings.
+Removing a version requires a separate, reviewed re-pseudonymization migration
+with authenticated HH evidence.
 
 Migration `0009_trial_approval` treats all pre-0009 HH hashes as legacy
 session-token derivatives: it clears them, preserves trial counters in a
