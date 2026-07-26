@@ -55,6 +55,14 @@ class VacancyState(StringEnum):
     FAILED = "failed"
 
 
+class SearchJobState(StringEnum):
+    SCHEDULED = "scheduled"
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
 class SubmissionState(StringEnum):
     CLAIMED = "claimed"
     SUBMITTED = "submitted"

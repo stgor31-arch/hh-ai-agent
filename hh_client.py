@@ -3,7 +3,7 @@ import os
 import random
 import re
 from typing import Awaitable, Callable, Optional
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode, urljoin, urlparse, urlsplit
 
 from playwright.async_api import async_playwright
 from playwright_stealth import Stealth
@@ -60,12 +60,108 @@ class HHSubmissionError(RuntimeError):
     """HH did not confirm an approved application submission."""
 
 
+class HHDiscoveryError(RuntimeError):
+    """HH discovery failed without authorizing any response action."""
+
+
+class HHCaptchaDetected(HHDiscoveryError):
+    """Positive HH CAPTCHA UI evidence was observed."""
+
+
+class HHReauthenticationRequired(HHDiscoveryError):
+    """Positive HH login UI evidence was observed."""
+
+
 def build_search_url(query: str) -> str:
     """Return the approved Moscow-only HH search URL without junior filters."""
     params = urlencode(
         {"text": query, "order_by": "publication_time", "area": SEARCH_AREA}
     )
     return f"https://hh.ru/search/vacancy?{params}"
+
+
+def build_profile_search_url(query: str, area_id: str) -> str:
+    """Build only an HH vacancy search URL from immutable profile values."""
+
+    if not isinstance(query, str) or not query.strip() or len(query) > 200:
+        raise ValueError("search query is invalid")
+    if not isinstance(area_id, str) or not area_id.isdecimal():
+        raise ValueError("HH area id is invalid")
+    return "https://hh.ru/search/vacancy?%s" % urlencode(
+        {
+            "text": " ".join(query.split()),
+            "order_by": "publication_time",
+            "area": area_id,
+        }
+    )
+
+
+def _safe_vacancy_url(value: str) -> tuple[str, str]:
+    """Accept only canonical public hh.ru numeric vacancy URLs."""
+
+    if not isinstance(value, str) or len(value) > 2048:
+        raise HHDiscoveryError("HH vacancy URL is invalid")
+    absolute = urljoin("https://hh.ru/", value)
+    try:
+        parts = urlsplit(absolute)
+        port = parts.port
+    except ValueError as exc:
+        raise HHDiscoveryError("HH vacancy URL is invalid") from exc
+    if (
+        parts.scheme != "https"
+        or parts.hostname != "hh.ru"
+        or parts.username is not None
+        or parts.password is not None
+        or port not in (None, 443)
+    ):
+        raise HHDiscoveryError("HH vacancy URL is outside the allowed origin")
+    match = re.fullmatch(r"/vacancy/([0-9]{1,32})/?", parts.path)
+    if match is None:
+        raise HHDiscoveryError("HH vacancy URL path is invalid")
+    job_id = match.group(1)
+    return job_id, "https://hh.ru/vacancy/%s" % job_id
+
+
+def _allowed_hh_url(value: str) -> bool:
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except (TypeError, ValueError):
+        return False
+    host = (parts.hostname or "").casefold()
+    return (
+        parts.scheme == "https"
+        and (host == "hh.ru" or host.endswith(".hh.ru"))
+        and parts.username is None
+        and parts.password is None
+        and port in (None, 443)
+    )
+
+
+async def _install_navigation_guard(page) -> None:
+    """Abort a redirect/navigation to a non-HH origin before it is requested."""
+
+    route_method = getattr(page, "route", None)
+    if route_method is None:
+        return
+
+    async def guard(route, request):
+        try:
+            navigation = request.is_navigation_request()
+        except Exception:
+            navigation = True
+        if navigation and not _allowed_hh_url(request.url):
+            await route.abort()
+            return
+        await route.continue_()
+
+    await route_method("**/*", guard)
+
+
+def _assert_hh_page(page) -> None:
+    value = getattr(page, "url", None)
+    if not _allowed_hh_url(value):
+        raise HHDiscoveryError("HH navigation left the allowed origin")
 
 
 def _vacancy_id(url: str) -> Optional[str]:
@@ -182,14 +278,25 @@ async def _find_visible_exact_text(page, selector: str, expected: str):
 
 
 class HHClient:
-    def __init__(self):
+    def __init__(self, *, context=None, search_values=None):
+        if (context is None) != (search_values is None):
+            raise ValueError(
+                "explicit discovery requires both context and immutable values"
+            )
         self.playwright = None
         self.browser = None
-        self.context = None
+        self.context = context
+        self.search_values = search_values
+        self._explicit_context = context is not None
         self.page = None
         self._page_lock = asyncio.Lock()
 
     async def start(self):
+        if self._explicit_context:
+            if self.page is None:
+                self.page = await self.context.new_page()
+                await Stealth().apply_stealth_async(self.page)
+            return
         self.playwright = await async_playwright().start()
         headless = HH_HEADLESS
         self.browser = await self.playwright.chromium.launch(headless=headless)
@@ -283,6 +390,8 @@ class HHClient:
             return None, "Зарплата не указана"
 
         display = await _visible_text(page, SALARY_SELECTOR, "Зарплата не указана")
+        if len(display) > 255:
+            raise HHDiscoveryError("HH salary response exceeded the safe bound")
         attributes = {}
         for name in ("data-salary-from", "data-salary-to", "data-salary-currency"):
             try:
@@ -309,6 +418,142 @@ class HHClient:
                 return location
         return "Не указано"
 
+    @staticmethod
+    async def _bounded_visible_text(
+        page, selector, fallback, *, maximum, required=False
+    ):
+        value = await _visible_text(page, selector, fallback)
+        value = value.replace("\x00", "")
+        if required and not value:
+            raise HHDiscoveryError("required HH vacancy text is absent")
+        if len(value) > maximum:
+            raise HHDiscoveryError("HH vacancy response exceeded the safe bound")
+        return value
+
+    @staticmethod
+    async def _reauthentication_visible(page):
+        for selector in (
+            'form[action*="/account/login"]',
+            'input[name="login"]',
+            'input[name="username"]',
+        ):
+            if await _is_visible(page.locator(selector).first):
+                return True
+        try:
+            path = urlsplit(page.url).path
+        except (AttributeError, TypeError, ValueError):
+            path = ""
+        return path.startswith("/account/login")
+
+    async def _wait_for_worker_description(self, page):
+        description = page.locator(DESCRIPTION_SELECTOR).first
+        for _ in range(5):
+            if await _is_visible(description):
+                return
+            await _dismiss_cookie_banner(page)
+            for selector in UNAVAILABLE_SELECTORS:
+                if await _is_visible(page.locator(selector).first):
+                    raise HHDiscoveryError("HH vacancy is unavailable")
+            if await _captcha_visible(page):
+                raise HHCaptchaDetected("HH requires user-completed CAPTCHA")
+            if await self._reauthentication_visible(page):
+                raise HHReauthenticationRequired(
+                    "HH session requires user reauthentication"
+                )
+            await asyncio.sleep(1)
+            description = page.locator(DESCRIPTION_SELECTOR).first
+        # Absence alone is neither CAPTCHA nor reauthentication evidence.
+        raise HHDiscoveryError("HH vacancy description did not load")
+
+    async def discover(self):
+        """Extract bounded records; no response/submission method is reachable here."""
+
+        if not self._explicit_context or self.search_values is None:
+            raise RuntimeError("discovery requires an explicit owner context")
+        records = []
+        search_page = await self.context.new_page()
+        try:
+            await _install_navigation_guard(search_page)
+            await Stealth().apply_stealth_async(search_page)
+            for query in self.search_values.queries:
+                await _goto(
+                    search_page,
+                    build_profile_search_url(
+                        query, self.search_values.hh_area_id
+                    ),
+                )
+                _assert_hh_page(search_page)
+                if await _captcha_visible(search_page):
+                    raise HHCaptchaDetected(
+                        "HH requires user-completed CAPTCHA"
+                    )
+                if await self._reauthentication_visible(search_page):
+                    raise HHReauthenticationRequired(
+                        "HH session requires user reauthentication"
+                    )
+                for _page_number in range(5):
+                    locators = await search_page.locator(
+                        'a[data-qa="serp-item__title"]'
+                    ).all()
+                    links = []
+                    for locator in locators[:100]:
+                        href = await locator.get_attribute("href")
+                        title = " ".join((await locator.inner_text()).split())
+                        if not href or not title or len(title) > 255:
+                            continue
+                        try:
+                            job_id, safe_url = _safe_vacancy_url(href)
+                        except HHDiscoveryError:
+                            continue
+                        links.append((job_id, title, safe_url))
+                    for job_id, title, safe_url in links:
+                        detail = await self.context.new_page()
+                        try:
+                            await _install_navigation_guard(detail)
+                            await _goto(detail, safe_url)
+                            _assert_hh_page(detail)
+                            await self._wait_for_worker_description(detail)
+                            description = await self._bounded_visible_text(
+                                detail,
+                                DESCRIPTION_SELECTOR,
+                                "",
+                                maximum=100_000,
+                                required=True,
+                            )
+                            employer = await self._bounded_visible_text(
+                                detail,
+                                EMPLOYER_SELECTOR,
+                                "Не указан",
+                                maximum=255,
+                            )
+                            location = await self._extract_location(detail)
+                            if len(location) > 500:
+                                raise HHDiscoveryError(
+                                    "HH vacancy location exceeded the safe bound"
+                                )
+                            salary, _ = await self._extract_salary(detail)
+                            records.append(
+                                VacancyData(
+                                    job_id=job_id,
+                                    title=title,
+                                    url=safe_url,
+                                    employer=employer,
+                                    salary=salary,
+                                    location=location,
+                                    description=description,
+                                )
+                            )
+                        finally:
+                            await detail.close()
+                    next_page = search_page.locator(
+                        'a[data-qa="pager-next"]'
+                    ).first
+                    if not await _is_visible(next_page):
+                        break
+                    await next_page.click()
+        finally:
+            await search_page.close()
+        return records
     async def collect_vacancies(
         self, send_approval: Callable[[database.VacancyRecord], Awaitable[None]]
     ) -> None:
@@ -630,6 +875,10 @@ class HHClient:
                 await chat_page.close()
 
     async def stop(self):
+        if self._explicit_context:
+            # The owner context lifecycle belongs exclusively to SearchService.
+            self.page = None
+            return
         if self.browser:
             try:
                 await self.browser.close()
@@ -644,3 +893,17 @@ class HHClient:
         self.playwright = None
         self.context = None
         self.page = None
+
+
+class HHDiscoveryClient:
+    """Capability-narrow facade: the search worker has no submission API."""
+
+    __slots__ = ("__client",)
+
+    def __init__(self, *, context, search_values):
+        self.__client = HHClient(
+            context=context, search_values=search_values
+        )
+
+    async def discover(self):
+        return await self.__client.discover()

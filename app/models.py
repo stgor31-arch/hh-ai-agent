@@ -31,6 +31,7 @@ from app.enums import (
     PaymentProvider,
     PaymentState,
     ResumeProposalState,
+    SearchJobState,
     SubmissionState,
     SubscriptionState,
     UserState,
@@ -569,6 +570,66 @@ class SearchProfileDraft(UpdatedAtMixin, Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class SearchJob(UpdatedAtMixin, Base):
+    """Durable schedule and lease; Redis is only a wake-up transport."""
+
+    __tablename__ = "search_jobs"
+    __table_args__ = (
+        UniqueConstraint(
+            "profile_version_id",
+            "scheduled_slot",
+            name="uq_search_jobs_version_slot",
+        ),
+        UniqueConstraint("claim_id", name="uq_search_jobs_claim"),
+        ForeignKeyConstraint(
+            ["profile_id", "user_id"],
+            ["search_profiles.id", "search_profiles.user_id"],
+            name="fk_search_jobs_profile_user",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["profile_version_id", "user_id"],
+            ["search_profile_versions.id", "search_profile_versions.user_id"],
+            name="fk_search_jobs_profile_version_user",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_search_jobs_attempts"),
+        Index("ix_search_jobs_dispatch", "state", "enqueued_at", "scheduled_slot"),
+        Index("ix_search_jobs_lease", "state", "lease_expires_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    profile_version_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False
+    )
+    scheduled_slot: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    state: Mapped[SearchJobState] = mapped_column(
+        _enum_type(SearchJobState, "search_job_state"),
+        nullable=False,
+        default=SearchJobState.SCHEDULED,
+        server_default=SearchJobState.SCHEDULED.value,
+    )
+    enqueued_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    claim_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True))
+    claimed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    failure_code: Mapped[Optional[str]] = mapped_column(String(64))
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+
+
 class Vacancy(UpdatedAtMixin, Base):
     __tablename__ = "vacancies"
     __table_args__ = (
@@ -657,6 +718,7 @@ class Vacancy(UpdatedAtMixin, Base):
     found_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    filtered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     decision_callback_id: Mapped[Optional[str]] = mapped_column(String(128))
@@ -674,6 +736,50 @@ class Vacancy(UpdatedAtMixin, Base):
     ai_claim_profile_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True)
     )
+
+
+class VacancyEvent(CreatedAtMixin, Base):
+    """One immutable durable identity for each discovery lifecycle event."""
+
+    __tablename__ = "vacancy_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "vacancy_id", "event_type", name="uq_vacancy_events_type"
+        ),
+        ForeignKeyConstraint(
+            ["vacancy_id", "user_id"],
+            ["vacancies.id", "vacancies.user_id"],
+            name="fk_vacancy_events_vacancy_user",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["profile_version_id", "user_id"],
+            ["search_profile_versions.id", "search_profile_versions.user_id"],
+            name="fk_vacancy_events_profile_version_user",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "event_type IN ('found', 'filtered', 'delivered', 'failure')",
+            name="ck_vacancy_events_type",
+        ),
+        Index("ix_vacancy_events_user_time", "user_id", "occurred_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    vacancy_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    profile_version_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False
+    )
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    failure_code: Mapped[Optional[str]] = mapped_column(String(64))
 
 
 class SubmissionAttempt(UpdatedAtMixin, Base):

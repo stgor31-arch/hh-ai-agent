@@ -455,6 +455,25 @@ class HHSessions:
         except Exception as exc:
             raise HHSessionStateInvalid("HH session cannot be decrypted") from exc
 
+    async def pause_owner(self, user_id, reason: str) -> bool:
+        """Pause only the owner after positive worker-side session evidence."""
+
+        user_id = _internal_user_id(user_id)
+        if reason == "captcha":
+            return await self._pause_for_state(
+                user_id,
+                HHAccountState.CAPTCHA,
+                error_code="captcha",
+                captcha=True,
+            )
+        if reason == "reauth_required":
+            return await self._pause_for_state(
+                user_id,
+                HHAccountState.REAUTH_REQUIRED,
+                error_code="reauth_required",
+            )
+        raise ValueError("unsupported HH pause reason")
+
     async def complete_login(self, user_id, page, state_json) -> None:
         """Persist state only after explicit CAPTCHA/authenticated-marker checks."""
 

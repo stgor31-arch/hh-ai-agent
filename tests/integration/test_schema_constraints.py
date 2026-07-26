@@ -29,9 +29,11 @@ from app.models import (
     Resume,
     SearchProfile,
     SearchProfileVersion,
+    SearchJob,
     Subscription,
     User,
     Vacancy,
+    VacancyEvent,
     SubmissionAttempt,
 )
 
@@ -55,6 +57,8 @@ EXPECTED_TABLES = {
     "resume_summary_proposals",
     "resume_summary_versions",
     "pdf_decode_leases",
+    "search_jobs",
+    "vacancy_events",
 }
 
 
@@ -281,6 +285,34 @@ def test_orm_sensitive_columns_are_encrypted_envelope_contracts():
         "ai_claim_summary_version_id",
         "ai_claim_profile_version_id",
     } <= set(Vacancy.__table__.columns.keys())
+    assert "filtered_at" in Vacancy.__table__.columns
+    assert {
+        "id",
+        "user_id",
+        "profile_id",
+        "profile_version_id",
+        "scheduled_slot",
+        "state",
+        "enqueued_at",
+        "claim_id",
+        "claimed_at",
+        "lease_expires_at",
+        "completed_at",
+        "failure_code",
+        "attempt_count",
+        "created_at",
+        "updated_at",
+    } == set(SearchJob.__table__.columns.keys())
+    assert {
+        "id",
+        "user_id",
+        "vacancy_id",
+        "profile_version_id",
+        "event_type",
+        "occurred_at",
+        "failure_code",
+        "created_at",
+    } == set(VacancyEvent.__table__.columns.keys())
 
 
 def test_orm_notification_target_is_derived_from_user():
@@ -355,6 +387,8 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
                 "notifications",
                 "hh_accounts",
                 "hh_authorization_sessions",
+                "search_jobs",
+                "vacancy_events",
             )
         }
         indexes = {
@@ -375,6 +409,8 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
                 "resume_summary_proposals",
                 "resume_summary_versions",
                 "vacancies",
+                "search_jobs",
+                "vacancy_events",
             )
             for foreign_key in inspector.get_foreign_keys(table, schema=schema)
         }
@@ -456,6 +492,22 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
         "destroy_last_error",
         "destroyed_at",
     } <= columns["hh_authorization_sessions"]
+    assert {
+        "profile_id",
+        "profile_version_id",
+        "scheduled_slot",
+        "state",
+        "claim_id",
+        "lease_expires_at",
+        "attempt_count",
+    } <= columns["search_jobs"]
+    assert {
+        "vacancy_id",
+        "profile_version_id",
+        "event_type",
+        "occurred_at",
+    } <= columns["vacancy_events"]
+    assert "filtered_at" in columns["vacancies"]
     assert foreign_keys["fk_notifications_vacancy_user"]["constrained_columns"] == [
         "vacancy_id",
         "user_id",
@@ -482,6 +534,12 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
         "user_id",
         "resume_id",
     ]
+    assert foreign_keys["fk_search_jobs_profile_version_user"][
+        "constrained_columns"
+    ] == ["profile_version_id", "user_id"]
+    assert foreign_keys["fk_vacancy_events_vacancy_user"][
+        "constrained_columns"
+    ] == ["vacancy_id", "user_id"]
 
 
 @pytest.mark.asyncio

@@ -247,6 +247,40 @@ def test_search_url_is_moscow_without_junior_experience_filters():
     assert "text=National+KAM" in url
 
 
+def test_profile_search_url_accepts_generic_area_77_and_rejects_injection():
+    url = hh_client.build_profile_search_url("generic manager", "77")
+    assert "area=77" in url
+    assert "text=generic+manager" in url
+    with pytest.raises(ValueError):
+        hh_client.build_profile_search_url("manager", "77&host=127.0.0.1")
+
+
+def test_worker_vacancy_url_parser_is_exact_and_ssrf_safe():
+    assert hh_client._safe_vacancy_url(
+        "https://hh.ru/vacancy/123?from=serp"
+    ) == ("123", "https://hh.ru/vacancy/123")
+    for value in (
+        "http://hh.ru/vacancy/123",
+        "https://hh.ru@127.0.0.1/vacancy/123",
+        "https://evil.example/vacancy/123",
+        "https://hh.ru.evil.example/vacancy/123",
+        "https://hh.ru/vacancy/not-a-number",
+    ):
+        with pytest.raises(hh_client.HHDiscoveryError):
+            hh_client._safe_vacancy_url(value)
+
+
+@pytest.mark.asyncio
+async def test_discovery_facade_has_no_submission_capability():
+    client = hh_client.HHDiscoveryClient(
+        context=object(), search_values=object()
+    )
+    assert hasattr(client, "discover")
+    assert not hasattr(client, "submit_approved")
+    assert not hasattr(client, "process_approved")
+    assert not hasattr(client, "_submit_in_browser")
+
+
 @pytest.mark.asyncio
 async def test_nonapproved_record_cannot_submit(isolated_db):
     database.save_pending_vacancy(**pending())
@@ -502,6 +536,28 @@ async def test_missing_description_without_captcha_is_not_reported_as_captcha():
             return FakeLocator(visible=False)
 
     assert not await hh_client._captcha_visible(Page())
+
+
+@pytest.mark.asyncio
+async def test_worker_missing_description_is_not_promoted_to_captcha(monkeypatch):
+    class Page:
+        url = "https://hh.ru/vacancy/123"
+
+        def locator(self, selector):
+            return FakeLocator(visible=False)
+
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr(hh_client.asyncio, "sleep", no_wait)
+    client = HHClient(context=object(), search_values=object())
+
+    with pytest.raises(
+        hh_client.HHDiscoveryError, match="description did not load"
+    ) as caught:
+        await client._wait_for_worker_description(Page())
+
+    assert not isinstance(caught.value, hh_client.HHCaptchaDetected)
 
 
 @pytest.mark.asyncio
