@@ -35,6 +35,7 @@ from app.services.hh_sessions import (
     _serialize_storage_state,
 )
 from app.web.auth_routes import create_auth_router
+from app.workers.settings import WorkerSettings
 from fastapi import FastAPI
 
 
@@ -834,6 +835,62 @@ async def test_stale_validator_cannot_pause_newer_connected_generation(
         )
     assert account.state == HHAccountState.CONNECTED
     assert account.session_generation == 2
+
+
+@pytest.mark.asyncio
+async def test_search_worker_shutdown_does_not_revoke_web_authorization_sessions(
+    hh_session_factory,
+):
+    async with hh_session_factory() as session:
+        async with session.begin():
+            user = User(telegram_id=61819, state=UserState.HH_PENDING)
+            session.add(user)
+            await session.flush()
+            authorization = HHAuthorizationSession(
+                user_id=user.id,
+                generation=1,
+                nonce_hash=security.hash_token("worker-shutdown-owner"),
+                runtime_id="runtime-owned-by-web",
+                status=HHAuthorizationStatus.ACTIVE,
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+            )
+            session.add(authorization)
+            await session.flush()
+            authorization_id = authorization.id
+
+    class WorkerResource:
+        def __init__(self):
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+
+        async def stop(self):
+            self.closed = True
+
+    browser = WorkerResource()
+    playwright = WorkerResource()
+    sessions = HHSessions(
+        hh_session_factory,
+        public_base_url="https://accounts.example.test",
+    )
+
+    await WorkerSettings.on_shutdown(
+        {
+            "_search_hh_sessions": sessions,
+            "_search_browser": browser,
+            "_search_playwright": playwright,
+        }
+    )
+
+    async with hh_session_factory() as session:
+        authorization = await session.get(
+            HHAuthorizationSession, authorization_id
+        )
+    assert authorization.status == HHAuthorizationStatus.ACTIVE
+    assert authorization.revoked_at is None
+    assert browser.closed
+    assert playwright.closed
 
 
 class RouteSessions:

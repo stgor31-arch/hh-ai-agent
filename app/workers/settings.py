@@ -2,6 +2,7 @@
 
 import os
 
+from arq import func
 from arq.connections import RedisSettings
 from arq.cron import cron
 
@@ -76,19 +77,18 @@ async def startup(ctx):
 async def shutdown(ctx):
     """Close only browser resources owned by this worker process."""
 
-    sessions = ctx.get("_search_hh_sessions")
-    if sessions is not None:
-        await sessions.shutdown()
     browser = ctx.get("_search_browser")
-    if browser is not None:
-        await browser.close()
-    playwright = ctx.get("_search_playwright")
-    if playwright is not None:
-        await playwright.stop()
+    try:
+        if browser is not None:
+            await browser.close()
+    finally:
+        playwright = ctx.get("_search_playwright")
+        if playwright is not None:
+            await playwright.stop()
 
 
 class WorkerSettings:
-    functions = [run_profile_search]
+    functions = [func(run_profile_search, max_tries=25)]
     cron_jobs = [
         cron(
             enqueue_due_profiles,

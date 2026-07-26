@@ -4,6 +4,17 @@ import unicodedata
 from typing import Iterable, Optional, Tuple
 
 
+RETRYABLE_DISCOVERY_FAILURE_CODES = frozenset(
+    {
+        "hh_detail_failed",
+        "hh_detail_retryable",
+        "hh_detail_timeout",
+        "hh_detail_transport",
+        "hh_request_limited",
+    }
+)
+
+
 @dataclass(frozen=True)
 class SalaryData:
     lower: Optional[int]
@@ -37,6 +48,10 @@ class VacancyDiscoveryFailure:
 class VacancyDiscoveryBatch:
     records: Tuple[VacancyData, ...]
     failures: Tuple[VacancyDiscoveryFailure, ...] = ()
+
+
+def is_retryable_discovery_failure_code(value: str) -> bool:
+    return value in RETRYABLE_DISCOVERY_FAILURE_CODES
 
 
 def is_salary_eligible(

@@ -253,7 +253,10 @@ class SearchService:
                     filtered_reason=reason,
                 )
                 created += int(write.created)
-                filtered += int(write.created and reason is not None)
+                filtered += int(
+                    (write.created or write.recovered)
+                    and reason is not None
+                )
             for failure in failures:
                 write = await self._vacancies.record_discovery_failure(
                     user_id,

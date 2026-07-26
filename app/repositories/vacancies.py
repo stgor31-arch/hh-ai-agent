@@ -13,7 +13,11 @@ from app.enums import VacancyState
 from app.models import Vacancy, VacancyEvent
 from app.security import encrypt_bytes
 from app.services.resumes import internal_user_id
-from vacancy_rules import VacancyData, VacancyDiscoveryFailure
+from vacancy_rules import (
+    VacancyData,
+    VacancyDiscoveryFailure,
+    is_retryable_discovery_failure_code,
+)
 
 
 VACANCY_EXTRACTED_PURPOSE = "vacancy-extracted-v1"
@@ -63,6 +67,7 @@ def _payload(data: VacancyData):
 class VacancyWrite:
     vacancy: Vacancy
     created: bool
+    recovered: bool = False
 
 
 class VacancyRepository:
@@ -144,14 +149,17 @@ class VacancyRepository:
                 )
                 created = row_id is not None
                 vacancy = await session.scalar(
-                    select(Vacancy).where(
+                    select(Vacancy)
+                    .where(
                         Vacancy.user_id == user_id,
                         Vacancy.hh_vacancy_id == hh_vacancy_id,
                         Vacancy.resume_id == resume_id,
                     )
+                    .with_for_update()
                 )
                 if vacancy is None:
                     raise RuntimeError("vacancy upsert did not produce a row")
+                recovered = False
                 if created:
                     await self._record_event(
                         session, vacancy, profile_version_id, "found"
@@ -160,7 +168,35 @@ class VacancyRepository:
                         await self._record_event(
                             session, vacancy, profile_version_id, "filtered"
                         )
-            return VacancyWrite(vacancy=vacancy, created=created)
+                elif (
+                    vacancy.state == VacancyState.FAILED
+                    and is_retryable_discovery_failure_code(
+                        vacancy.failure_code
+                    )
+                    and vacancy.profile_version_id == profile_version_id
+                    and vacancy.confirmed_summary_version_id
+                    == confirmed_summary_version_id
+                ):
+                    vacancy.state = state
+                    vacancy.title = title
+                    vacancy.employer_name = employer
+                    vacancy.hh_url = url
+                    vacancy.extracted_data_encrypted = encrypted
+                    vacancy.failure_code = None
+                    if state == VacancyState.FILTERED:
+                        vacancy.filtered_at = func.clock_timestamp()
+                        await self._record_event(
+                            session,
+                            vacancy,
+                            profile_version_id,
+                            "filtered",
+                        )
+                    recovered = True
+            return VacancyWrite(
+                vacancy=vacancy,
+                created=created,
+                recovered=recovered,
+            )
 
     async def record_discovery_failure(
         self,

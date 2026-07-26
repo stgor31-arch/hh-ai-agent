@@ -83,6 +83,14 @@ class HHReauthenticationRequired(HHDiscoveryError):
     """Positive HH login UI evidence was observed."""
 
 
+class HHVacancyUnavailable(HHDiscoveryError):
+    """HH positively reports that this vacancy no longer exists."""
+
+
+class HHVacancyInvalid(HHDiscoveryError):
+    """HH returned vacancy data that violates a durable safety bound."""
+
+
 def build_search_url(query: str) -> str:
     """Return the approved Moscow-only HH search URL without junior filters."""
     params = urlencode(
@@ -172,7 +180,7 @@ async def _install_navigation_guard(page) -> None:
 def _assert_hh_page(page) -> None:
     value = getattr(page, "url", None)
     if not _allowed_hh_url(value):
-        raise HHDiscoveryError("HH navigation left the allowed origin")
+        raise HHVacancyInvalid("HH navigation left the allowed origin")
 
 
 def _vacancy_id(url: str) -> Optional[str]:
@@ -409,7 +417,9 @@ class HHClient:
 
         display = await _visible_text(page, SALARY_SELECTOR, "Зарплата не указана")
         if len(display) > 255:
-            raise HHDiscoveryError("HH salary response exceeded the safe bound")
+            raise HHVacancyInvalid(
+                "HH salary response exceeded the safe bound"
+            )
         attributes = {}
         for name in ("data-salary-from", "data-salary-to", "data-salary-currency"):
             try:
@@ -456,8 +466,14 @@ class HHClient:
     def _discovery_failure(job_id, title, safe_url, exc):
         if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
             code = "hh_detail_timeout"
-        elif isinstance(exc, HHDiscoveryError):
+        elif isinstance(exc, OSError):
+            code = "hh_detail_transport"
+        elif isinstance(exc, HHVacancyUnavailable):
+            code = "hh_detail_unavailable"
+        elif isinstance(exc, HHVacancyInvalid):
             code = "hh_detail_invalid"
+        elif isinstance(exc, HHDiscoveryError):
+            code = "hh_detail_retryable"
         else:
             code = "hh_detail_failed"
         return VacancyDiscoveryFailure(job_id, title, safe_url, code)
@@ -471,7 +487,9 @@ class HHClient:
         if required and not value:
             raise HHDiscoveryError("required HH vacancy text is absent")
         if len(value) > maximum:
-            raise HHDiscoveryError("HH vacancy response exceeded the safe bound")
+            raise HHVacancyInvalid(
+                "HH vacancy response exceeded the safe bound"
+            )
         return value
 
     @staticmethod
@@ -497,7 +515,7 @@ class HHClient:
             await _dismiss_cookie_banner(page)
             for selector in UNAVAILABLE_SELECTORS:
                 if await _is_visible(page.locator(selector).first):
-                    raise HHDiscoveryError("HH vacancy is unavailable")
+                    raise HHVacancyUnavailable("HH vacancy is unavailable")
             if await _captcha_visible(page):
                 raise HHCaptchaDetected("HH requires user-completed CAPTCHA")
             if await self._reauthentication_visible(page):
@@ -576,7 +594,7 @@ class HHClient:
                             )
                             location = await self._extract_location(detail)
                             if len(location) > 500:
-                                raise HHDiscoveryError(
+                                raise HHVacancyInvalid(
                                     "HH vacancy location exceeded the safe bound"
                                 )
                             salary, _ = await self._extract_salary(detail)

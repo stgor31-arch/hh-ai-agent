@@ -4,16 +4,19 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from arq import Retry
 from arq.connections import RedisSettings
 from arq.worker import Worker
 
 from app.workers.scheduler import (
     RedisOwnerRequestLimiter,
+    SearchJobDeferred,
     SearchScheduler,
     deterministic_jitter_seconds,
     enqueue_due_profiles,
 )
 from app.workers.settings import WorkerSettings
+from app.workers.search_jobs import run_profile_search
 from vacancy_rules import SalaryData, is_salary_eligible
 
 
@@ -121,6 +124,7 @@ async def test_worker_settings_bound_browser_context_concurrency_and_timeout():
         handle_signals=False,
     )
     assert "run_profile_search" in worker.functions
+    assert worker.functions["run_profile_search"].max_tries >= 21
 
 
 @pytest.mark.asyncio
@@ -199,7 +203,37 @@ async def test_worker_startup_populates_the_actual_arq_context_contract():
 
     assert browser.closed
     assert playwright.closed
-    assert hh_sessions.closed
+    assert not hh_sessions.closed
+
+
+@pytest.mark.asyncio
+async def test_busy_owner_job_is_deferred_in_arq_instead_of_consumed():
+    class BusySchedules:
+        async def claim_job(
+            self, job_id, user_id, profile_version_id, **_kwargs
+        ):
+            return SearchJobDeferred(
+                uuid.UUID(job_id),
+                uuid.UUID(user_id),
+                uuid.UUID(profile_version_id),
+            )
+
+    class SearchService:
+        async def run_profile_search(self, *_args):
+            raise AssertionError("a deferred owner job must not open a browser")
+
+    ctx = {
+        "search_schedule_repository": BusySchedules(),
+        "search_service": SearchService(),
+        "search_job_timeout_seconds": 600,
+    }
+
+    with pytest.raises(Retry) as caught:
+        await run_profile_search(
+            ctx, str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        )
+
+    assert caught.value.defer_score == 30_000
 
 
 def test_profile_salary_policy_honors_explicit_without_salary_setting():

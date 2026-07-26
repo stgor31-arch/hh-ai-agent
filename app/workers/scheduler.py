@@ -28,6 +28,7 @@ DEFAULT_UNIQUENESS_TTL_SECONDS = 900
 _DISPATCH_STALE_SECONDS = 660
 DEFAULT_REQUEST_INTERVAL_SECONDS = 1.0
 DEFAULT_REQUEST_WAIT_SECONDS = 30.0
+OWNER_BUSY_RETRY_SECONDS = 30
 
 
 def deterministic_jitter_seconds(profile_id) -> int:
@@ -103,6 +104,15 @@ class SearchJobClaim:
     user_id: uuid.UUID
     profile_version_id: uuid.UUID
     claim_id: uuid.UUID
+
+
+@dataclass(frozen=True)
+class SearchJobDeferred:
+    job_id: uuid.UUID
+    user_id: uuid.UUID
+    profile_version_id: uuid.UUID
+    retry_after_seconds: int = OWNER_BUSY_RETRY_SECONDS
+    deferred: bool = True
 
 
 class SearchScheduleRepository:
@@ -276,7 +286,11 @@ class SearchScheduleRepository:
                     .limit(1)
                 )
                 if active_owner_job is not None:
-                    return None
+                    return SearchJobDeferred(
+                        job_id=job_id,
+                        user_id=user_id,
+                        profile_version_id=profile_version_id,
+                    )
                 result = await session.execute(
                     update(SearchJob)
                     .where(

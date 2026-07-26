@@ -373,7 +373,7 @@ async def test_worker_discovery_keeps_good_records_and_reports_one_bad_vacancy(
     assert [record.job_id for record in result.records] == ["41"]
     assert result.records[0].work_format == "remote"
     assert [(failure.job_id, failure.failure_code) for failure in result.failures] == [
-        ("42", "hh_detail_failed")
+        ("42", "hh_detail_transport")
     ]
     assert len(paced) == 3
     assert search.closed and good.closed and bad.closed

@@ -2,6 +2,10 @@
 
 import re
 
+from arq import Retry
+
+from app.workers.scheduler import SearchJobDeferred
+
 
 _FAILURE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
@@ -23,6 +27,8 @@ async def run_profile_search(ctx, job_id, user_id, profile_version_id):
         profile_version_id,
         lease_seconds=ctx.get("search_job_timeout_seconds", 600),
     )
+    if isinstance(claim, SearchJobDeferred):
+        raise Retry(defer=claim.retry_after_seconds)
     if claim is None:
         return None
     try:

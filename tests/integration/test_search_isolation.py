@@ -11,7 +11,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.security as security
-from app.enums import HHAccountState, UserState, VacancyState
+from app.enums import HHAccountState, SearchJobState, UserState, VacancyState
 from app.models import (
     Base,
     HHAccount,
@@ -459,6 +459,112 @@ async def test_one_bad_vacancy_keeps_good_records_and_persists_failure_event(
 
 
 @pytest.mark.asyncio
+async def test_retryable_detail_failure_can_recover_on_successful_rediscovery(
+    search_database,
+):
+    factory = search_database
+    user_id, _, _, version_id, _ = await _seed_owner(factory, 12)
+    states = SessionStates(
+        {user_id: {"cookies": [{"name": "owner"}], "origins": []}}
+    )
+    failure = VacancyDiscoveryFailure(
+        job_id="99012",
+        title="Manager",
+        url="https://hh.ru/vacancy/99012",
+        failure_code="hh_detail_timeout",
+    )
+    success = VacancyData(
+        job_id="99012",
+        title="Manager",
+        url="https://hh.ru/vacancy/99012",
+        employer="Recovered employer",
+        salary=SalaryData(300_000, None, "RUB", "от 300 000 ₽"),
+        location="Россия",
+        description="Recovered vacancy",
+    )
+    outcomes = [
+        VacancyDiscoveryBatch((), (failure,)),
+        VacancyDiscoveryBatch((success,), ()),
+    ]
+    worker = SearchService(
+        factory,
+        VacancyRepository(factory),
+        states,
+        Browser(),
+        client_factory=lambda _context, _values: BatchDiscoveryClient(
+            outcomes.pop(0)
+        ),
+    )
+
+    first = await worker.run_profile_search(user_id, version_id)
+    second = await worker.run_profile_search(user_id, version_id)
+
+    async with factory() as session:
+        row = await session.scalar(select(Vacancy))
+        events = list(
+            await session.scalars(
+                select(VacancyEvent.event_type).order_by(
+                    VacancyEvent.event_type
+                )
+            )
+        )
+    assert first.failed == 1
+    assert second.created == 0
+    assert row.state == VacancyState.FOUND
+    assert row.failure_code is None
+    assert row.extracted_data_encrypted is not None
+    assert events == ["failure", "found"]
+
+
+@pytest.mark.asyncio
+async def test_terminal_detail_failure_is_not_reopened_by_rediscovery(
+    search_database,
+):
+    factory = search_database
+    user_id, _, _, version_id, _ = await _seed_owner(factory, 13)
+    states = SessionStates(
+        {user_id: {"cookies": [{"name": "owner"}], "origins": []}}
+    )
+    failure = VacancyDiscoveryFailure(
+        job_id="99013",
+        title="Manager",
+        url="https://hh.ru/vacancy/99013",
+        failure_code="hh_detail_unavailable",
+    )
+    success = VacancyData(
+        job_id="99013",
+        title="Manager",
+        url="https://hh.ru/vacancy/99013",
+        employer="Should not overwrite",
+        salary=None,
+        location="Россия",
+        description="Should remain terminal",
+    )
+    outcomes = [
+        VacancyDiscoveryBatch((), (failure,)),
+        VacancyDiscoveryBatch((success,), ()),
+    ]
+    worker = SearchService(
+        factory,
+        VacancyRepository(factory),
+        states,
+        Browser(),
+        client_factory=lambda _context, _values: BatchDiscoveryClient(
+            outcomes.pop(0)
+        ),
+    )
+
+    await worker.run_profile_search(user_id, version_id)
+    await worker.run_profile_search(user_id, version_id)
+
+    async with factory() as session:
+        row = await session.scalar(select(Vacancy))
+    assert row.state == VacancyState.FAILED
+    assert row.failure_code == "hh_detail_unavailable"
+    assert row.extracted_data_encrypted is None
+
+
+@pytest.mark.asyncio
 async def test_browser_session_failure_pauses_only_the_loaded_session_generation(
     search_database,
 ):
@@ -644,6 +750,8 @@ async def test_claim_job_serializes_two_profiles_for_the_same_hh_account(
         jitter=lambda _profile_id: 0,
     )
     assert len(due) == 2
+    for job in due:
+        assert await repository.mark_enqueued(job.id, user_id)
 
     claims = await asyncio.gather(
         *(
@@ -657,7 +765,28 @@ async def test_claim_job_serializes_two_profiles_for_the_same_hh_account(
         )
     )
 
-    assert sum(claim is not None for claim in claims) == 1
+    active_claim = next(
+        claim for claim in claims if getattr(claim, "claim_id", None) is not None
+    )
+    deferred = next(
+        claim for claim in claims if getattr(claim, "deferred", False)
+    )
+    async with factory() as session:
+        deferred_job = await session.get(SearchJob, deferred.job_id)
+    assert deferred.retry_after_seconds == 30
+    assert deferred_job.state == SearchJobState.QUEUED
+    assert deferred_job.claim_id is None
+    assert deferred_job.lease_expires_at is None
+
+    assert await repository.complete_job(active_claim)
+    resumed = await repository.claim_job(
+        deferred.job_id,
+        deferred.user_id,
+        deferred.profile_version_id,
+        lease_seconds=60,
+    )
+    assert resumed is not None
+    assert getattr(resumed, "claim_id", None) is not None
     assert {job.profile_version_id for job in due} == {
         first_version_id,
         second_version.id,
