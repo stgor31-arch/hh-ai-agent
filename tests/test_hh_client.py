@@ -2,6 +2,7 @@ import asyncio
 import sys
 import types
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -279,6 +280,125 @@ async def test_discovery_facade_has_no_submission_capability():
     assert not hasattr(client, "submit_approved")
     assert not hasattr(client, "process_approved")
     assert not hasattr(client, "_submit_in_browser")
+
+
+class WorkerSearchPage:
+    def __init__(self, links=(), *, next_visible=False):
+        self.url = "https://hh.ru/search/vacancy"
+        self.links = [
+            FakeLocator(visible=True, text=title, href=url)
+            for title, url in links
+        ]
+        self.next = FakeLocator(visible=next_visible)
+        self.closed = False
+
+    async def goto(self, url, **_kwargs):
+        self.url = url
+
+    async def close(self):
+        self.closed = True
+
+    def locator(self, selector):
+        if selector == 'a[data-qa="serp-item__title"]':
+            return FakeLocator(items=self.links)
+        if selector == 'a[data-qa="pager-next"]':
+            return self.next
+        return FakeLocator()
+
+
+class WorkerDetailPage(VacancyPage):
+    def __init__(self, *, fail=False):
+        super().__init__()
+        self.url = "https://hh.ru/vacancy/1"
+        self.fail = fail
+        self.closed = False
+
+    async def goto(self, url, **_kwargs):
+        self.url = url
+        if self.fail:
+            raise OSError("detail connection failed")
+
+    async def close(self):
+        self.closed = True
+
+    def locator(self, selector):
+        if selector == '[data-qa="vacancy-view-work-format"]':
+            return FakeLocator(visible=True, text="Удаленная работа")
+        return super().locator(selector)
+
+
+class WorkerDiscoveryContext:
+    def __init__(self, pages):
+        self.pages = list(pages)
+
+    async def new_page(self):
+        return self.pages.pop(0)
+
+
+class NoopStealth:
+    async def apply_stealth_async(self, _page):
+        return None
+
+
+def worker_values():
+    return SimpleNamespace(queries=("manager",), hh_area_id="77")
+
+
+@pytest.mark.asyncio
+async def test_worker_discovery_keeps_good_records_and_reports_one_bad_vacancy(
+    monkeypatch,
+):
+    search = WorkerSearchPage(
+        [
+            ("Good manager", "https://hh.ru/vacancy/41"),
+            ("Broken manager", "https://hh.ru/vacancy/42"),
+        ]
+    )
+    good = WorkerDetailPage()
+    bad = WorkerDetailPage(fail=True)
+    paced = []
+
+    async def request_gate():
+        paced.append(True)
+
+    monkeypatch.setattr(hh_client, "Stealth", NoopStealth)
+    client = HHClient(
+        context=WorkerDiscoveryContext([search, good, bad]),
+        search_values=worker_values(),
+        request_gate=request_gate,
+    )
+
+    result = await client.discover()
+
+    assert [record.job_id for record in result.records] == ["41"]
+    assert result.records[0].work_format == "remote"
+    assert [(failure.job_id, failure.failure_code) for failure in result.failures] == [
+        ("42", "hh_detail_failed")
+    ]
+    assert len(paced) == 3
+    assert search.closed and good.closed and bad.closed
+
+
+@pytest.mark.asyncio
+async def test_worker_discovery_does_not_click_an_unused_sixth_page(monkeypatch):
+    search = WorkerSearchPage(next_visible=True)
+    paced = []
+
+    async def request_gate():
+        paced.append(True)
+
+    monkeypatch.setattr(hh_client, "Stealth", NoopStealth)
+    client = HHClient(
+        context=WorkerDiscoveryContext([search]),
+        search_values=worker_values(),
+        request_gate=request_gate,
+    )
+
+    result = await client.discover()
+
+    assert result.records == ()
+    assert search.next.clicks == 4
+    assert len(paced) == 5
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,8 @@
 """PostgreSQL-authoritative profile scheduling with Redis wake-ups."""
 
+import asyncio
 import hashlib
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -24,6 +26,8 @@ SEARCH_JITTER_SECONDS = 180
 DEFAULT_JOB_TIMEOUT_SECONDS = 600
 DEFAULT_UNIQUENESS_TTL_SECONDS = 900
 _DISPATCH_STALE_SECONDS = 660
+DEFAULT_REQUEST_INTERVAL_SECONDS = 1.0
+DEFAULT_REQUEST_WAIT_SECONDS = 30.0
 
 
 def deterministic_jitter_seconds(profile_id) -> int:
@@ -51,6 +55,46 @@ def _aware_utc(value):
     ):
         raise ValueError("now_utc must be timezone-aware")
     return value.astimezone(timezone.utc)
+
+
+def _owner_advisory_key(user_id: uuid.UUID) -> int:
+    value = int.from_bytes(user_id.bytes[:8], "big", signed=False)
+    return value if value < 2**63 else value - 2**64
+
+
+class RedisOwnerRequestLimiter:
+    """Space browser navigations for one HH account across worker processes."""
+
+    def __init__(
+        self,
+        redis,
+        *,
+        interval_seconds=DEFAULT_REQUEST_INTERVAL_SECONDS,
+        max_wait_seconds=DEFAULT_REQUEST_WAIT_SECONDS,
+    ):
+        if not isinstance(interval_seconds, (int, float)) or interval_seconds <= 0:
+            raise ValueError("request interval must be positive")
+        if not isinstance(max_wait_seconds, (int, float)) or max_wait_seconds <= 0:
+            raise ValueError("request wait must be positive")
+        self._redis = redis
+        self._interval_seconds = float(interval_seconds)
+        self._max_wait_seconds = float(max_wait_seconds)
+
+    async def wait(self, user_id) -> None:
+        user_id = uuid.UUID(str(user_id))
+        key = "hh-request:%s" % user_id
+        deadline = time.monotonic() + self._max_wait_seconds
+        ttl_ms = max(1, round(self._interval_seconds * 1000))
+        while True:
+            acquired = await self._redis.set(
+                key, uuid.uuid4().hex, nx=True, px=ttl_ms
+            )
+            if acquired:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("HH per-owner request limiter timed out")
+            await asyncio.sleep(min(self._interval_seconds, remaining, 0.1))
 
 
 @dataclass(frozen=True)
@@ -175,13 +219,16 @@ class SearchScheduleRepository:
                 )
             )
 
-    async def mark_enqueued(self, job_id):
+    async def mark_enqueued(self, job_id, user_id):
+        job_id = uuid.UUID(str(job_id))
+        user_id = uuid.UUID(str(user_id))
         async with self._session_factory() as session:
             async with session.begin():
                 result = await session.execute(
                     update(SearchJob)
                     .where(
                         SearchJob.id == job_id,
+                        SearchJob.user_id == user_id,
                         SearchJob.state.in_(
                             (
                                 SearchJobState.SCHEDULED,
@@ -210,7 +257,26 @@ class SearchScheduleRepository:
         claim_id = uuid.uuid4()
         async with self._session_factory() as session:
             async with session.begin():
+                await session.execute(
+                    select(
+                        func.pg_advisory_xact_lock(
+                            _owner_advisory_key(user_id)
+                        )
+                    )
+                )
                 now = await session.scalar(select(func.clock_timestamp()))
+                active_owner_job = await session.scalar(
+                    select(SearchJob.id)
+                    .where(
+                        SearchJob.user_id == user_id,
+                        SearchJob.id != job_id,
+                        SearchJob.state == SearchJobState.RUNNING,
+                        SearchJob.lease_expires_at > now,
+                    )
+                    .limit(1)
+                )
+                if active_owner_job is not None:
+                    return None
                 result = await session.execute(
                     update(SearchJob)
                     .where(
@@ -333,7 +399,7 @@ class SearchScheduler:
                 )
                 if queued is None:
                     raise RuntimeError("Redis did not acknowledge the search job")
-                await self._repository.mark_enqueued(job.id)
+                await self._repository.mark_enqueued(job.id, job.user_id)
                 enqueued += 1
             except BaseException:
                 await self._redis.delete(key)

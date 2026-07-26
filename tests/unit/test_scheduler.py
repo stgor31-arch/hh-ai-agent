@@ -4,8 +4,15 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from arq.connections import RedisSettings
+from arq.worker import Worker
 
-from app.workers.scheduler import SearchScheduler, deterministic_jitter_seconds
+from app.workers.scheduler import (
+    RedisOwnerRequestLimiter,
+    SearchScheduler,
+    deterministic_jitter_seconds,
+    enqueue_due_profiles,
+)
 from app.workers.settings import WorkerSettings
 from vacancy_rules import SalaryData, is_salary_eligible
 
@@ -35,6 +42,7 @@ class DueRepository:
     def __init__(self, due):
         self.due = list(due)
         self.claim_calls = 0
+        self.marked = []
 
     async def schedule_due(self, *, interval_seconds, jitter):
         self.claim_calls += 1
@@ -45,7 +53,8 @@ class DueRepository:
     async def jobs_needing_enqueue(self):
         return []
 
-    async def mark_enqueued(self, job_id):
+    async def mark_enqueued(self, job_id, user_id):
+        self.marked.append((job_id, user_id))
         return True
 
 
@@ -79,6 +88,7 @@ async def test_scheduler_enqueues_each_due_profile_once_under_concurrency():
     key = "search:%s:%s" % (version_id, slot.isoformat())
     assert redis.jobs[0][2]["_job_id"] == key
     assert redis.keys[key][1] > scheduler.job_timeout_seconds
+    assert repository.marked == [(job_id, user_id)]
 
 
 def test_deterministic_jitter_is_stable_bounded_and_preserves_exact_base_interval():
@@ -91,10 +101,105 @@ def test_deterministic_jitter_is_stable_bounded_and_preserves_exact_base_interva
     assert 1620 <= 1800 + jitter <= 1980
 
 
-def test_worker_settings_bound_browser_context_concurrency_and_timeout():
+@pytest.mark.asyncio
+async def test_worker_settings_bound_browser_context_concurrency_and_timeout():
     assert 1 <= WorkerSettings.max_jobs <= 4
     assert WorkerSettings.job_timeout > 0
     assert WorkerSettings.uniqueness_ttl_seconds > WorkerSettings.job_timeout
+    assert isinstance(WorkerSettings.redis_settings, RedisSettings)
+    assert WorkerSettings.on_startup is not None
+    assert WorkerSettings.on_shutdown is not None
+    assert len(WorkerSettings.cron_jobs) == 1
+    assert WorkerSettings.cron_jobs[0].coroutine is enqueue_due_profiles
+
+    worker = Worker(
+        functions=WorkerSettings.functions,
+        cron_jobs=WorkerSettings.cron_jobs,
+        redis_settings=WorkerSettings.redis_settings,
+        on_startup=WorkerSettings.on_startup,
+        on_shutdown=WorkerSettings.on_shutdown,
+        handle_signals=False,
+    )
+    assert "run_profile_search" in worker.functions
+
+
+@pytest.mark.asyncio
+async def test_owner_request_limiter_spaces_requests_per_tenant(monkeypatch):
+    class RateRedis:
+        def __init__(self):
+            self.calls = []
+            self.results = iter((True, False, True))
+
+        async def set(self, key, value, *, nx, px):
+            self.calls.append((key, value, nx, px))
+            return next(self.results)
+
+    redis = RateRedis()
+    limiter = RedisOwnerRequestLimiter(redis, interval_seconds=1.25)
+    user_id = uuid.uuid4()
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("app.workers.scheduler.asyncio.sleep", fake_sleep)
+
+    await limiter.wait(user_id)
+    await limiter.wait(user_id)
+
+    assert [call[0] for call in redis.calls] == [
+        "hh-request:%s" % user_id,
+        "hh-request:%s" % user_id,
+        "hh-request:%s" % user_id,
+    ]
+    assert all(call[2:] == (True, 1250) for call in redis.calls)
+    assert sleeps == [0.1]
+
+
+@pytest.mark.asyncio
+async def test_worker_startup_populates_the_actual_arq_context_contract():
+    class Resource:
+        def __init__(self):
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+
+        async def stop(self):
+            self.closed = True
+
+        async def shutdown(self):
+            self.closed = True
+
+    browser = Resource()
+    playwright = Resource()
+    hh_sessions = Resource()
+
+    async def browser_factory():
+        return playwright, browser
+
+    ctx = {
+        "redis": StrictRedis(),
+        "search_settings": SimpleNamespace(
+            public_base_url="https://service.example"
+        ),
+        "search_session_factory": object(),
+        "search_browser_factory": browser_factory,
+        "search_hh_sessions": hh_sessions,
+    }
+
+    await WorkerSettings.on_startup(ctx)
+
+    assert ctx["search_schedule_repository"] is not None
+    assert ctx["search_service"] is not None
+    assert ctx["search_scheduler"] is not None
+    assert ctx["search_job_timeout_seconds"] == WorkerSettings.job_timeout
+
+    await WorkerSettings.on_shutdown(ctx)
+
+    assert browser.closed
+    assert playwright.closed
+    assert hh_sessions.closed
 
 
 def test_profile_salary_policy_honors_explicit_without_salary_setting():

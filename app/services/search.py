@@ -17,7 +17,12 @@ from app.models import (
 )
 from app.services.hh_sessions import HHSessionStateInvalid
 from app.services.resumes import internal_user_id
-from vacancy_rules import is_salary_eligible, is_title_eligible
+from vacancy_rules import (
+    VacancyDiscoveryBatch,
+    is_salary_eligible,
+    is_title_eligible,
+    is_work_format_eligible,
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +44,7 @@ class SearchResult:
     discovered: int
     created: int
     filtered: int
+    failed: int
 
 
 class SearchUnavailable(RuntimeError):
@@ -56,18 +62,14 @@ class SearchService:
         browser,
         *,
         client_factory=None,
+        request_limiter=None,
     ):
         self._session_factory = session_factory
         self._vacancies = vacancy_repository
         self._hh_sessions = hh_sessions
         self._browser = browser
-        if client_factory is None:
-            from hh_client import HHDiscoveryClient
-
-            client_factory = lambda context, values: HHDiscoveryClient(
-                context=context, search_values=values
-            )
         self._client_factory = client_factory
+        self._request_limiter = request_limiter
 
     async def _load_snapshot(self, user_id, profile_version_id):
         user_id = internal_user_id(user_id)
@@ -167,28 +169,67 @@ class SearchService:
     async def run_profile_search(self, user_id, profile_version_id):
         user_id = internal_user_id(user_id)
         values = await self._load_snapshot(user_id, profile_version_id)
+        session_snapshot = None
         try:
-            storage_state = await self._hh_sessions.load_storage_state(user_id)
-        except HHSessionStateInvalid:
-            await self._pause_owner(user_id, "reauth_required")
+            load_snapshot = getattr(
+                self._hh_sessions, "load_storage_snapshot", None
+            )
+            if load_snapshot is None:
+                storage_state = await self._hh_sessions.load_storage_state(
+                    user_id
+                )
+            else:
+                session_snapshot = await load_snapshot(user_id)
+                storage_state = session_snapshot.storage_state
+        except HHSessionStateInvalid as exc:
+            await self._pause_owner(
+                user_id,
+                "reauth_required",
+                expected_generation=exc.expected_generation,
+                expected_ciphertext_hash=exc.expected_ciphertext_hash,
+            )
             raise SearchUnavailable("owner HH session requires reauthentication")
 
         context = await self._browser.new_context(storage_state=storage_state)
         try:
-            client = self._client_factory(context, values)
+            if self._client_factory is None:
+                from hh_client import HHDiscoveryClient
+
+                async def request_gate():
+                    if self._request_limiter is not None:
+                        await self._request_limiter.wait(user_id)
+
+                client = HHDiscoveryClient(
+                    context=context,
+                    search_values=values,
+                    request_gate=request_gate,
+                )
+            else:
+                client = self._client_factory(context, values)
             try:
-                records = await client.discover()
+                discovery = await client.discover()
+                if isinstance(discovery, VacancyDiscoveryBatch):
+                    records = discovery.records
+                    failures = discovery.failures
+                else:
+                    records = tuple(discovery)
+                    failures = ()
             except Exception as exc:
                 from hh_client import HHCaptchaDetected, HHReauthenticationRequired
 
                 if isinstance(exc, HHCaptchaDetected):
-                    await self._pause_owner(user_id, "captcha")
+                    await self._pause_owner_from_snapshot(
+                        user_id, "captcha", session_snapshot
+                    )
                 elif isinstance(exc, HHReauthenticationRequired):
-                    await self._pause_owner(user_id, "reauth_required")
+                    await self._pause_owner_from_snapshot(
+                        user_id, "reauth_required", session_snapshot
+                    )
                 raise
 
             created = 0
             filtered = 0
+            failed = 0
             for record in records:
                 reason = None
                 if not is_title_eligible(record.title, values.target_titles):
@@ -199,6 +240,10 @@ class SearchService:
                     include_without_salary=values.include_without_salary,
                 ):
                     reason = "salary"
+                elif not is_work_format_eligible(
+                    record.work_format, values.work_formats
+                ):
+                    reason = "work_format"
                 write = await self._vacancies.record_discovery(
                     user_id,
                     values.profile_version_id,
@@ -209,8 +254,21 @@ class SearchService:
                 )
                 created += int(write.created)
                 filtered += int(write.created and reason is not None)
+            for failure in failures:
+                write = await self._vacancies.record_discovery_failure(
+                    user_id,
+                    values.profile_version_id,
+                    values.confirmed_summary_version_id,
+                    values.resume_id,
+                    failure,
+                )
+                created += int(write.created)
+                failed += int(write.created)
             return SearchResult(
-                discovered=len(records), created=created, filtered=filtered
+                discovered=len(records) + len(failures),
+                created=created,
+                filtered=filtered,
+                failed=failed,
             )
         finally:
             try:
@@ -218,10 +276,39 @@ class SearchService:
             finally:
                 await self._mark_last_run(user_id, values.profile_id)
 
-    async def _pause_owner(self, user_id, reason):
+    async def _pause_owner_from_snapshot(self, user_id, reason, snapshot):
+        await self._pause_owner(
+            user_id,
+            reason,
+            expected_generation=(
+                snapshot.session_generation if snapshot is not None else None
+            ),
+            expected_ciphertext_hash=(
+                snapshot.session_ciphertext_hash
+                if snapshot is not None
+                else None
+            ),
+        )
+
+    async def _pause_owner(
+        self,
+        user_id,
+        reason,
+        *,
+        expected_generation=None,
+        expected_ciphertext_hash=None,
+    ):
         pause = getattr(self._hh_sessions, "pause_owner", None)
         if pause is not None:
-            await pause(user_id, reason)
+            if expected_generation is None:
+                await pause(user_id, reason)
+            else:
+                await pause(
+                    user_id,
+                    reason,
+                    expected_generation=expected_generation,
+                    expected_ciphertext_hash=expected_ciphertext_hash,
+                )
 
     async def _mark_last_run(self, user_id, profile_id):
         from sqlalchemy import func, update

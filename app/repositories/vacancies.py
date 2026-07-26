@@ -13,7 +13,7 @@ from app.enums import VacancyState
 from app.models import Vacancy, VacancyEvent
 from app.security import encrypt_bytes
 from app.services.resumes import internal_user_id
-from vacancy_rules import VacancyData
+from vacancy_rules import VacancyData, VacancyDiscoveryFailure
 
 
 VACANCY_EXTRACTED_PURPOSE = "vacancy-extracted-v1"
@@ -44,6 +44,7 @@ def _payload(data: VacancyData):
         "description": _bounded_text(data.description, 100_000, "description"),
         "employer": _bounded_text(data.employer, 255, "employer"),
         "location": _bounded_text(data.location, 500, "location"),
+        "work_format": data.work_format,
         "salary": (
             None
             if salary is None
@@ -159,6 +160,83 @@ class VacancyRepository:
                         await self._record_event(
                             session, vacancy, profile_version_id, "filtered"
                         )
+            return VacancyWrite(vacancy=vacancy, created=created)
+
+    async def record_discovery_failure(
+        self,
+        user_id,
+        profile_version_id,
+        confirmed_summary_version_id,
+        resume_id,
+        failure: VacancyDiscoveryFailure,
+    ) -> VacancyWrite:
+        """Persist one failed extraction without discarding successful records."""
+
+        user_id = internal_user_id(user_id)
+        profile_version_id = _internal_uuid(
+            profile_version_id, "profile_version_id"
+        )
+        confirmed_summary_version_id = _internal_uuid(
+            confirmed_summary_version_id, "confirmed_summary_version_id"
+        )
+        resume_id = _internal_uuid(resume_id, "resume_id")
+        if not isinstance(failure, VacancyDiscoveryFailure):
+            raise TypeError("failure must be VacancyDiscoveryFailure")
+        hh_vacancy_id = _bounded_text(
+            failure.job_id, 128, "hh_vacancy_id"
+        )
+        if not hh_vacancy_id.isdecimal():
+            raise ValueError("HH vacancy id must be numeric")
+        title = _bounded_text(failure.title, 255, "title")
+        url = _bounded_text(failure.url, 500, "url")
+        if not _FAILURE_CODE.fullmatch(failure.failure_code):
+            raise ValueError("failure_code is invalid")
+        async with self._session_factory() as session:
+            async with session.begin():
+                row_id = await session.scalar(
+                    insert(Vacancy)
+                    .values(
+                        user_id=user_id,
+                        hh_vacancy_id=hh_vacancy_id,
+                        resume_id=resume_id,
+                        profile_version_id=profile_version_id,
+                        confirmed_summary_version_id=confirmed_summary_version_id,
+                        state=VacancyState.FAILED,
+                        title=title,
+                        hh_url=url,
+                        failure_code=failure.failure_code,
+                        terminal_failure_at=func.clock_timestamp(),
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=(
+                            Vacancy.user_id,
+                            Vacancy.hh_vacancy_id,
+                            Vacancy.resume_id,
+                        )
+                    )
+                    .returning(Vacancy.id)
+                )
+                created = row_id is not None
+                vacancy = await session.scalar(
+                    select(Vacancy).where(
+                        Vacancy.user_id == user_id,
+                        Vacancy.hh_vacancy_id == hh_vacancy_id,
+                        Vacancy.resume_id == resume_id,
+                    )
+                )
+                if vacancy is None:
+                    raise RuntimeError("vacancy failure upsert did not produce a row")
+                if created:
+                    await self._record_event(
+                        session, vacancy, profile_version_id, "found"
+                    )
+                    await self._record_event(
+                        session,
+                        vacancy,
+                        profile_version_id,
+                        "failure",
+                        failure_code=failure.failure_code,
+                    )
             return VacancyWrite(vacancy=vacancy, created=created)
 
     async def record_failure(

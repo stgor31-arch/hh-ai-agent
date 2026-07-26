@@ -1,4 +1,5 @@
 import base64
+import asyncio
 import json
 import os
 import uuid
@@ -25,9 +26,16 @@ from app.models import (
     VacancyEvent,
 )
 from app.repositories.vacancies import VacancyRepository
+from app.services.hh_sessions import HHSessions, HHStorageSnapshot
 from app.services.search import SearchService
 from app.workers.scheduler import SearchScheduleRepository
-from vacancy_rules import SalaryData, VacancyData
+from hh_client import HHCaptchaDetected
+from vacancy_rules import (
+    SalaryData,
+    VacancyData,
+    VacancyDiscoveryBatch,
+    VacancyDiscoveryFailure,
+)
 
 
 def _test_database_url():
@@ -72,7 +80,14 @@ async def search_database(monkeypatch):
         await bootstrap.dispose()
 
 
-async def _seed_owner(factory, suffix, *, area="77", salary=290_000):
+async def _seed_owner(
+    factory,
+    suffix,
+    *,
+    area="77",
+    salary=290_000,
+    work_formats=None,
+):
     user_id = uuid.uuid4()
     summary_id = uuid.uuid4()
     now = datetime(2020, 7, 24, 10, tzinfo=timezone.utc)
@@ -143,7 +158,7 @@ async def _seed_owner(factory, suffix, *, area="77", salary=290_000):
                 hh_area_name="Россия",
                 minimum_salary_rub=salary,
                 include_without_salary=False,
-                work_formats=[],
+                work_formats=work_formats or [],
                 resume_id=resume.id,
             )
             session.add(version)
@@ -209,6 +224,14 @@ class DiscoveryClient:
 
     async def submit_approved(self, record):
         self.submissions.append(record)
+
+
+class BatchDiscoveryClient:
+    def __init__(self, batch):
+        self.batch = batch
+
+    async def discover(self):
+        return self.batch
 
 
 @pytest.mark.asyncio
@@ -334,6 +357,197 @@ async def test_salary_filter_records_one_immutable_filtered_event(search_databas
 
 
 @pytest.mark.asyncio
+async def test_remote_only_profile_filters_an_onsite_vacancy(search_database):
+    factory = search_database
+    user_id, _, _, version_id, _ = await _seed_owner(
+        factory, 8, work_formats=["remote"]
+    )
+    states = SessionStates(
+        {user_id: {"cookies": [{"name": "owner"}], "origins": []}}
+    )
+    onsite = VacancyData(
+        job_id="99008",
+        title="Manager",
+        url="https://hh.ru/vacancy/99008",
+        employer="Synthetic employer",
+        salary=SalaryData(300_000, None, "RUB", "от 300 000 ₽"),
+        location="Москва",
+        description="Synthetic vacancy",
+        work_format="office",
+    )
+    worker = SearchService(
+        factory,
+        VacancyRepository(factory),
+        states,
+        Browser(),
+        client_factory=lambda context, values: DiscoveryClient(
+            context, values, [onsite], []
+        ),
+    )
+
+    result = await worker.run_profile_search(user_id, version_id)
+
+    async with factory() as session:
+        row = await session.scalar(select(Vacancy))
+    assert result.filtered == 1
+    assert row.state == VacancyState.FILTERED
+
+
+@pytest.mark.asyncio
+async def test_one_bad_vacancy_keeps_good_records_and_persists_failure_event(
+    search_database,
+):
+    factory = search_database
+    user_id, _, _, version_id, _ = await _seed_owner(factory, 9)
+    states = SessionStates(
+        {user_id: {"cookies": [{"name": "owner"}], "origins": []}}
+    )
+    good = VacancyData(
+        job_id="99009",
+        title="Manager",
+        url="https://hh.ru/vacancy/99009",
+        employer="Synthetic employer",
+        salary=SalaryData(300_000, None, "RUB", "от 300 000 ₽"),
+        location="Россия",
+        description="Synthetic vacancy",
+    )
+    failure = VacancyDiscoveryFailure(
+        job_id="99010",
+        title="Manager",
+        url="https://hh.ru/vacancy/99010",
+        failure_code="hh_detail_failed",
+    )
+    batch = VacancyDiscoveryBatch((good,), (failure,))
+    worker = SearchService(
+        factory,
+        VacancyRepository(factory),
+        states,
+        Browser(),
+        client_factory=lambda _context, _values: BatchDiscoveryClient(batch),
+    )
+
+    result = await worker.run_profile_search(user_id, version_id)
+
+    async with factory() as session:
+        rows = list(
+            await session.scalars(
+                select(Vacancy).order_by(Vacancy.hh_vacancy_id)
+            )
+        )
+        events = list(
+            await session.scalars(
+                select(VacancyEvent).order_by(
+                    VacancyEvent.vacancy_id, VacancyEvent.event_type
+                )
+            )
+        )
+    assert result.discovered == 2
+    assert result.created == 2
+    assert result.failed == 1
+    assert [row.state for row in rows] == [
+        VacancyState.FOUND,
+        VacancyState.FAILED,
+    ]
+    assert sorted(event.event_type for event in events) == [
+        "failure",
+        "found",
+        "found",
+    ]
+    assert next(
+        event.failure_code for event in events if event.event_type == "failure"
+    ) == "hh_detail_failed"
+
+
+@pytest.mark.asyncio
+async def test_browser_session_failure_pauses_only_the_loaded_session_generation(
+    search_database,
+):
+    factory = search_database
+    user_id, _, _, version_id, _ = await _seed_owner(factory, 10)
+
+    class SnapshotSessions:
+        def __init__(self):
+            self.paused = []
+
+        async def load_storage_snapshot(self, requested_user_id):
+            assert requested_user_id == user_id
+            return HHStorageSnapshot(
+                storage_state={"cookies": [], "origins": []},
+                session_generation=17,
+                session_ciphertext_hash="loaded-hash",
+            )
+
+        async def pause_owner(self, requested_user_id, reason, **expected):
+            self.paused.append((requested_user_id, reason, expected))
+            return False
+
+    class CaptchaClient:
+        async def discover(self):
+            raise HHCaptchaDetected("positive CAPTCHA selector")
+
+    sessions = SnapshotSessions()
+    browser = Browser()
+    worker = SearchService(
+        factory,
+        VacancyRepository(factory),
+        sessions,
+        browser,
+        client_factory=lambda _context, _values: CaptchaClient(),
+    )
+
+    with pytest.raises(HHCaptchaDetected):
+        await worker.run_profile_search(user_id, version_id)
+
+    assert sessions.paused == [
+        (
+            user_id,
+            "captcha",
+            {
+                "expected_generation": 17,
+                "expected_ciphertext_hash": "loaded-hash",
+            },
+        )
+    ]
+    assert browser.contexts[0].closed
+
+
+@pytest.mark.asyncio
+async def test_public_pause_cas_cannot_disable_a_newer_reauthenticated_session(
+    search_database,
+):
+    factory = search_database
+    user_id, _, profile_id, _, _ = await _seed_owner(factory, 11)
+    service = HHSessions(
+        factory, public_base_url="https://service.example"
+    )
+    async with factory() as session:
+        async with session.begin():
+            account = await session.scalar(
+                select(HHAccount).where(HHAccount.user_id == user_id)
+            )
+            account.session_generation = 2
+            account.session_ciphertext_hash = "newer-hash"
+
+    paused = await service.pause_owner(
+        user_id,
+        "captcha",
+        expected_generation=1,
+        expected_ciphertext_hash="hash-11",
+    )
+
+    async with factory() as session:
+        account = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+        profile = await session.scalar(
+            select(SearchProfile).where(SearchProfile.id == profile_id)
+        )
+    assert paused is False
+    assert account.state == HHAccountState.CONNECTED
+    assert profile.is_active is True
+
+
+@pytest.mark.asyncio
 async def test_durable_schedule_claim_recovers_expired_lease_without_duplicates(
     search_database,
 ):
@@ -371,3 +585,80 @@ async def test_durable_schedule_claim_recovers_expired_lease_without_duplicates(
     assert recovered.claim_id != first.claim_id
     async with factory() as session:
         assert await session.scalar(select(func.count(SearchJob.id))) == 1
+
+
+@pytest.mark.asyncio
+async def test_mark_enqueued_requires_matching_tenant(search_database):
+    factory = search_database
+    user_id, _, _, _, _ = await _seed_owner(factory, 6)
+    repository = SearchScheduleRepository(factory)
+    due = await repository.schedule_due(
+        interval_seconds=1800,
+        jitter=lambda _profile_id: 0,
+    )
+
+    assert len(due) == 1
+    assert not await repository.mark_enqueued(due[0].id, uuid.uuid4())
+    assert await repository.mark_enqueued(due[0].id, user_id)
+
+
+@pytest.mark.asyncio
+async def test_claim_job_serializes_two_profiles_for_the_same_hh_account(
+    search_database,
+):
+    factory = search_database
+    user_id, resume_id, _, first_version_id, _ = await _seed_owner(factory, 7)
+    now = datetime(2020, 7, 24, 10, tzinfo=timezone.utc)
+    async with factory() as session:
+        async with session.begin():
+            second_profile = SearchProfile(
+                id=uuid.uuid4(),
+                user_id=user_id,
+                name="Second owner profile",
+                is_active=True,
+                next_run_at=now - timedelta(minutes=1),
+            )
+            session.add(second_profile)
+            await session.flush()
+            second_version = SearchProfileVersion(
+                id=uuid.uuid4(),
+                user_id=user_id,
+                profile_id=second_profile.id,
+                version=1,
+                queries=["second manager"],
+                target_titles=["manager"],
+                hh_area_id="77",
+                hh_area_name="Россия",
+                minimum_salary_rub=290_000,
+                include_without_salary=False,
+                work_formats=[],
+                resume_id=resume_id,
+            )
+            session.add(second_version)
+            await session.flush()
+            second_profile.current_version_id = second_version.id
+
+    repository = SearchScheduleRepository(factory)
+    due = await repository.schedule_due(
+        interval_seconds=1800,
+        jitter=lambda _profile_id: 0,
+    )
+    assert len(due) == 2
+
+    claims = await asyncio.gather(
+        *(
+            repository.claim_job(
+                job.id,
+                user_id,
+                job.profile_version_id,
+                lease_seconds=60,
+            )
+            for job in due
+        )
+    )
+
+    assert sum(claim is not None for claim in claims) == 1
+    assert {job.profile_version_id for job in due} == {
+        first_version_id,
+        second_version.id,
+    }

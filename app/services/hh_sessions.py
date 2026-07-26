@@ -64,6 +64,24 @@ class HHCaptchaRequired(HHAuthenticationIncomplete):
 class HHSessionStateInvalid(ValueError):
     """A Playwright storage-state payload is malformed or unreasonably large."""
 
+    def __init__(
+        self,
+        message,
+        *,
+        expected_generation=None,
+        expected_ciphertext_hash=None,
+    ):
+        super().__init__(message)
+        self.expected_generation = expected_generation
+        self.expected_ciphertext_hash = expected_ciphertext_hash
+
+
+@dataclass(frozen=True)
+class HHStorageSnapshot:
+    storage_state: Dict[str, Any]
+    session_generation: int
+    session_ciphertext_hash: str
+
 
 class HHBrowserUnavailable(HHAuthenticationIncomplete):
     """No isolated interactive browser is configured for the web login route."""
@@ -421,7 +439,7 @@ class HHSessions:
                     )
                 )
 
-    async def load_storage_state(self, user_id) -> Dict[str, Any]:
+    async def load_storage_snapshot(self, user_id) -> HHStorageSnapshot:
         """Decrypt one owner's storage state and revalidate its JSON contract."""
 
         user_id = _internal_user_id(user_id)
@@ -439,7 +457,17 @@ class HHSessions:
             or account.session_generation <= 0
             or account.session_ciphertext_hash != hash_token(account.encrypted_session)
         ):
-            raise HHSessionStateInvalid("HH session is unavailable")
+            raise HHSessionStateInvalid(
+                "HH session is unavailable",
+                expected_generation=(
+                    account.session_generation if account is not None else -1
+                ),
+                expected_ciphertext_hash=(
+                    account.session_ciphertext_hash
+                    if account is not None
+                    else None
+                ),
+            )
         try:
             plaintext = decrypt_bytes(
                 user_id,
@@ -449,13 +477,35 @@ class HHSessions:
             encoded = _serialize_storage_state(
                 plaintext.decode("utf-8"), require_resumable=True
             )
-            return json.loads(encoded.decode("utf-8"))
-        except HHSessionStateInvalid:
+            return HHStorageSnapshot(
+                storage_state=json.loads(encoded.decode("utf-8")),
+                session_generation=account.session_generation,
+                session_ciphertext_hash=account.session_ciphertext_hash,
+            )
+        except HHSessionStateInvalid as exc:
+            if exc.expected_generation is None:
+                exc.expected_generation = account.session_generation
+                exc.expected_ciphertext_hash = account.session_ciphertext_hash
             raise
         except Exception as exc:
-            raise HHSessionStateInvalid("HH session cannot be decrypted") from exc
+            raise HHSessionStateInvalid(
+                "HH session cannot be decrypted",
+                expected_generation=account.session_generation,
+                expected_ciphertext_hash=account.session_ciphertext_hash,
+            ) from exc
 
-    async def pause_owner(self, user_id, reason: str) -> bool:
+    async def load_storage_state(self, user_id) -> Dict[str, Any]:
+        snapshot = await self.load_storage_snapshot(user_id)
+        return snapshot.storage_state
+
+    async def pause_owner(
+        self,
+        user_id,
+        reason: str,
+        *,
+        expected_generation=None,
+        expected_ciphertext_hash=None,
+    ) -> bool:
         """Pause only the owner after positive worker-side session evidence."""
 
         user_id = _internal_user_id(user_id)
@@ -465,12 +515,16 @@ class HHSessions:
                 HHAccountState.CAPTCHA,
                 error_code="captcha",
                 captcha=True,
+                expected_generation=expected_generation,
+                expected_ciphertext_hash=expected_ciphertext_hash,
             )
         if reason == "reauth_required":
             return await self._pause_for_state(
                 user_id,
                 HHAccountState.REAUTH_REQUIRED,
                 error_code="reauth_required",
+                expected_generation=expected_generation,
+                expected_ciphertext_hash=expected_ciphertext_hash,
             )
         raise ValueError("unsupported HH pause reason")
 

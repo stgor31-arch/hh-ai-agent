@@ -12,7 +12,13 @@ import database
 import filter_store
 from ai_analyzer import AIServiceError, VacancyAnalysis, analyze_vacancy, generate_cover_letter
 from config import HH_HEADLESS, SEARCH_AREA, SEARCH_QUERIES, TARGET_RESUME_NAME
-from vacancy_rules import SalaryData, is_salary_eligible
+from vacancy_rules import (
+    SalaryData,
+    VacancyData,
+    VacancyDiscoveryBatch,
+    VacancyDiscoveryFailure,
+    is_salary_eligible,
+)
 
 
 STATE_FILE = os.path.join(os.path.dirname(__file__), "state.json")
@@ -24,6 +30,11 @@ SALARY_SELECTOR = '[data-qa="vacancy-salary"]'
 LOCATION_SELECTORS = (
     '[data-qa="vacancy-view-raw-address"]',
     '[data-qa="vacancy-view-location"]',
+)
+WORK_FORMAT_SELECTORS = (
+    '[data-qa="vacancy-view-employment-mode"]',
+    '[data-qa="vacancy-view-work-format"]',
+    '[data-qa="work-format"]',
 )
 RESPONSE_LINK_SELECTOR = 'a[data-qa="vacancy-response-link-top"]'
 RESUME_SELECTOR = (
@@ -278,7 +289,9 @@ async def _find_visible_exact_text(page, selector: str, expected: str):
 
 
 class HHClient:
-    def __init__(self, *, context=None, search_values=None):
+    def __init__(
+        self, *, context=None, search_values=None, request_gate=None
+    ):
         if (context is None) != (search_values is None):
             raise ValueError(
                 "explicit discovery requires both context and immutable values"
@@ -290,6 +303,11 @@ class HHClient:
         self._explicit_context = context is not None
         self.page = None
         self._page_lock = asyncio.Lock()
+        self._request_gate = request_gate
+
+    async def _pace_request(self):
+        if self._request_gate is not None:
+            await self._request_gate()
 
     async def start(self):
         if self._explicit_context:
@@ -418,6 +436,32 @@ class HHClient:
                 return location
         return "Не указано"
 
+    async def _extract_work_format(self, page) -> Optional[str]:
+        for selector in WORK_FORMAT_SELECTORS:
+            value = await _visible_text(page, selector)
+            normalized = value.casefold()
+            if "удален" in normalized or "remote" in normalized:
+                return "remote"
+            if "гибрид" in normalized or "hybrid" in normalized:
+                return "hybrid"
+            if (
+                "офис" in normalized
+                or "на месте" in normalized
+                or "office" in normalized
+            ):
+                return "office"
+        return None
+
+    @staticmethod
+    def _discovery_failure(job_id, title, safe_url, exc):
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+            code = "hh_detail_timeout"
+        elif isinstance(exc, HHDiscoveryError):
+            code = "hh_detail_invalid"
+        else:
+            code = "hh_detail_failed"
+        return VacancyDiscoveryFailure(job_id, title, safe_url, code)
+
     @staticmethod
     async def _bounded_visible_text(
         page, selector, fallback, *, maximum, required=False
@@ -471,11 +515,13 @@ class HHClient:
         if not self._explicit_context or self.search_values is None:
             raise RuntimeError("discovery requires an explicit owner context")
         records = []
+        failures = []
         search_page = await self.context.new_page()
         try:
             await _install_navigation_guard(search_page)
             await Stealth().apply_stealth_async(search_page)
             for query in self.search_values.queries:
+                await self._pace_request()
                 await _goto(
                     search_page,
                     build_profile_search_url(
@@ -507,9 +553,11 @@ class HHClient:
                             continue
                         links.append((job_id, title, safe_url))
                     for job_id, title, safe_url in links:
-                        detail = await self.context.new_page()
+                        detail = None
                         try:
+                            detail = await self.context.new_page()
                             await _install_navigation_guard(detail)
+                            await self._pace_request()
                             await _goto(detail, safe_url)
                             _assert_hh_page(detail)
                             await self._wait_for_worker_description(detail)
@@ -532,6 +580,7 @@ class HHClient:
                                     "HH vacancy location exceeded the safe bound"
                                 )
                             salary, _ = await self._extract_salary(detail)
+                            work_format = await self._extract_work_format(detail)
                             records.append(
                                 VacancyData(
                                     job_id=job_id,
@@ -541,19 +590,40 @@ class HHClient:
                                     salary=salary,
                                     location=location,
                                     description=description,
+                                    work_format=work_format,
+                                )
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except (HHCaptchaDetected, HHReauthenticationRequired):
+                            raise
+                        except Exception as exc:
+                            failures.append(
+                                self._discovery_failure(
+                                    job_id, title, safe_url, exc
                                 )
                             )
                         finally:
-                            await detail.close()
+                            if detail is not None:
+                                try:
+                                    await detail.close()
+                                except Exception:
+                                    pass
+                    if _page_number == 4:
+                        break
                     next_page = search_page.locator(
                         'a[data-qa="pager-next"]'
                     ).first
                     if not await _is_visible(next_page):
                         break
+                    await self._pace_request()
                     await next_page.click()
         finally:
-            await search_page.close()
-        return records
+            try:
+                await search_page.close()
+            except Exception:
+                pass
+        return VacancyDiscoveryBatch(tuple(records), tuple(failures))
     async def collect_vacancies(
         self, send_approval: Callable[[database.VacancyRecord], Awaitable[None]]
     ) -> None:
@@ -900,9 +970,11 @@ class HHDiscoveryClient:
 
     __slots__ = ("__client",)
 
-    def __init__(self, *, context, search_values):
+    def __init__(self, *, context, search_values, request_gate=None):
         self.__client = HHClient(
-            context=context, search_values=search_values
+            context=context,
+            search_values=search_values,
+            request_gate=request_gate,
         )
 
     async def discover(self):

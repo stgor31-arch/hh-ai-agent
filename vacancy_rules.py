@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 import re
 import unicodedata
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,21 @@ class VacancyData:
     salary: Optional[SalaryData]
     location: str
     description: str
+    work_format: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class VacancyDiscoveryFailure:
+    job_id: str
+    title: str
+    url: str
+    failure_code: str
+
+
+@dataclass(frozen=True)
+class VacancyDiscoveryBatch:
+    records: Tuple[VacancyData, ...]
+    failures: Tuple[VacancyDiscoveryFailure, ...] = ()
 
 
 def is_salary_eligible(
@@ -59,3 +74,17 @@ def is_title_eligible(title: str, target_titles: Iterable[str]) -> bool:
         return True
     padded = " %s " % normalized_title
     return any(" %s " % target in padded for target in targets)
+
+
+def is_work_format_eligible(
+    work_format: Optional[str], allowed_formats: Iterable[str]
+) -> bool:
+    """Fail closed when a profile restricts work format and HH has no match."""
+
+    allowed = {value.casefold() for value in allowed_formats if value}
+    if not allowed:
+        return True
+    return (
+        isinstance(work_format, str)
+        and work_format.casefold() in allowed
+    )
