@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.bot.status_handlers import StatusController
+from app.bot.status_handlers import StatusController, render_status_card
 from app.services.status import (
     SearchCondition,
     StatusCounters,
@@ -52,3 +52,27 @@ async def test_status_card_renders_all_confirmed_fields_and_escapes_db_text():
         assert label in text
     assert "&lt;script&gt;" in text
     assert "<script>" not in text
+
+
+def test_status_card_names_durable_hh_identity_conflict():
+    status = UserStatus(
+        condition=SearchCondition.ATTENTION,
+        hh_state="identity_conflict",
+        active_profiles=0,
+        profile_limit=3,
+        last_search_at=None,
+        next_search_at=None,
+        entitlement=SimpleNamespace(
+            label="Требуется внимание: конфликт идентичности HH.ru",
+            blocked=True,
+            ends_at=None,
+        ),
+        today=StatusCounters(),
+        all_time=StatusCounters(),
+        timezone="Europe/Moscow",
+    )
+
+    text = render_status_card(status)
+
+    assert "HH.ru: Конфликт идентичности — требуется ручная проверка" in text
+    assert "HH.ru: Неизвестно" not in text

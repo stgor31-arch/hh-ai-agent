@@ -24,11 +24,19 @@ def _replace_check(table, name, expression):
 
 
 def upgrade():
+    op.add_column(
+        "users",
+        sa.Column("identity_conflicted_at", sa.DateTime(timezone=True)),
+    )
     op.drop_constraint(
         "uq_hh_accounts_identity_hash", "hh_accounts", type_="unique"
     )
     op.add_column(
         "hh_accounts", sa.Column("hh_identity_version", sa.String(length=16))
+    )
+    op.add_column(
+        "hh_accounts",
+        sa.Column("identity_conflicted_at", sa.DateTime(timezone=True)),
     )
     op.execute("UPDATE hh_accounts SET hh_identity_hash = NULL")
     op.create_check_constraint(
@@ -45,6 +53,7 @@ def upgrade():
         sa.Column("telegram_id", sa.BigInteger(), nullable=False),
         sa.Column("hh_identity_hash", sa.String(length=64)),
         sa.Column("hh_identity_version", sa.String(length=16)),
+        sa.Column("identity_conflicted_at", sa.DateTime(timezone=True)),
         sa.Column("cards_delivered", sa.Integer(), server_default="0", nullable=False),
         sa.Column(
             "responses_submitted", sa.Integer(), server_default="0", nullable=False
@@ -282,6 +291,7 @@ def downgrade():
     op.drop_constraint(
         "ck_hh_accounts_identity_fingerprint", "hh_accounts", type_="check"
     )
+    op.drop_column("hh_accounts", "identity_conflicted_at")
     op.drop_column("hh_accounts", "hh_identity_version")
     op.execute(
         "UPDATE hh_accounts AS h SET hh_identity_hash = NULL "
@@ -295,3 +305,4 @@ def downgrade():
         "hh_accounts",
         ["hh_identity_hash"],
     )
+    op.drop_column("users", "identity_conflicted_at")

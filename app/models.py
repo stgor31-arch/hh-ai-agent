@@ -100,6 +100,9 @@ class User(UpdatedAtMixin, Base):
     launch_eligible: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default="true"
     )
+    identity_conflicted_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
     suspended_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
@@ -225,6 +228,9 @@ class HHAccount(UpdatedAtMixin, Base):
     )
     hh_identity_hash: Mapped[Optional[str]] = mapped_column(String(64))
     hh_identity_version: Mapped[Optional[str]] = mapped_column(String(16))
+    identity_conflicted_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
     encrypted_session: Mapped[Optional[str]] = mapped_column(Text)
     session_expires_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True)
@@ -281,6 +287,9 @@ class TrialIdentity(UpdatedAtMixin, Base):
     telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     hh_identity_hash: Mapped[Optional[str]] = mapped_column(String(64))
     hh_identity_version: Mapped[Optional[str]] = mapped_column(String(16))
+    identity_conflicted_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
     cards_delivered: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )

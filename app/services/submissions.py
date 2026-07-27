@@ -518,13 +518,13 @@ class SubmissionService:
         return attempt, vacancy, now
 
     async def _vacancy_entitled(self, session, vacancy, user_id, now):
+        user = await session.scalar(
+            select(User).where(User.id == user_id).with_for_update()
+        )
+        if user is None or user.identity_conflicted_at is not None:
+            return False
         if vacancy.delivery_entitlement_kind == EntitlementKind.TRIAL:
             if vacancy.delivered_at is None:
-                return False
-            user = await session.scalar(
-                select(User).where(User.id == user_id).with_for_update()
-            )
-            if user is None:
                 return False
             identity = await EntitlementService(
                 self._session_factory

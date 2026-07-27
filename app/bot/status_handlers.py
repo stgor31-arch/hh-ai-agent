@@ -19,6 +19,7 @@ _CONDITION_LABELS = {
 }
 _HH_LABELS = {
     "connected": "Подключён",
+    "identity_conflict": "Конфликт идентичности — требуется ручная проверка",
     "reauth_required": "Требуется повторный вход",
     "captcha": "Требуется проверка CAPTCHA",
     "disconnected": "Не подключён",

@@ -261,6 +261,48 @@ class NotificationService:
             )
             return False
         try:
+            current = await self._entitlements.reserve_trial_card(
+                user_id, vacancy_id
+            )
+            if current is False:
+                await self._mark_failure(
+                    user_id,
+                    vacancy_id,
+                    "vacancy_card",
+                    claim_id,
+                    "delivery_already_resolved",
+                    retryable=False,
+                )
+                return False
+        except CardLimitReached:
+            if reserved:
+                await self._entitlements.release_failed_delivery(
+                    user_id, vacancy_id
+                )
+            await self._mark_failure(
+                user_id,
+                vacancy_id,
+                "vacancy_card",
+                claim_id,
+                "card_limit_reached",
+                retryable=False,
+            )
+            return False
+        except Exception:
+            if reserved:
+                await self._entitlements.release_failed_delivery(
+                    user_id, vacancy_id
+                )
+            await self._mark_failure(
+                user_id,
+                vacancy_id,
+                "vacancy_card",
+                claim_id,
+                "entitlement_check_failed",
+                retryable=True,
+            )
+            return False
+        try:
             await self._begin_external_send(
                 user_id, vacancy_id, "vacancy_card", claim_id
             )

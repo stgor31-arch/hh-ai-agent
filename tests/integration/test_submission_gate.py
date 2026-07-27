@@ -787,6 +787,66 @@ class FlakyTelegram:
 
 
 @pytest.mark.asyncio
+async def test_identity_quarantine_after_reservation_blocks_external_card_send(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 34)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.state = VacancyState.PREPARED
+            vacancy.delivered_at = None
+            vacancy.telegram_message_id = None
+            vacancy.delivery_entitlement_kind = None
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 0
+
+    class PausingEntitlements(EntitlementService):
+        def __init__(self, session_factory):
+            super().__init__(session_factory)
+            self.reserved = asyncio.Event()
+            self.release = asyncio.Event()
+            self.reserve_calls = 0
+
+        async def reserve_trial_card(self, user_id, vacancy_id):
+            result = await super().reserve_trial_card(user_id, vacancy_id)
+            self.reserve_calls += 1
+            if self.reserve_calls == 1:
+                self.reserved.set()
+                await self.release.wait()
+            return result
+
+    entitlements = PausingEntitlements(submission_database)
+    telegram = RecordingTelegram()
+    notifications = NotificationService(
+        submission_database,
+        entitlements,
+        telegram,
+    )
+    await notifications.queue_vacancy_card(user_id, vacancy_id)
+
+    delivery = asyncio.create_task(
+        notifications.deliver_vacancy_card(user_id, vacancy_id)
+    )
+    await entitlements.reserved.wait()
+    async with submission_database() as session:
+        async with session.begin():
+            user = await session.get(User, user_id)
+            account = await session.scalar(
+                select(HHAccount).where(HHAccount.user_id == user_id)
+            )
+            now = datetime.now(timezone.utc)
+            user.identity_conflicted_at = now
+            account.identity_conflicted_at = now
+            account.state = HHAccountState.REAUTH_REQUIRED
+            account.last_error_code = "identity_conflict"
+    entitlements.release.set()
+
+    assert await delivery is False
+    assert telegram.cards == []
+
+
+@pytest.mark.asyncio
 async def test_ambiguous_telegram_failure_is_never_automatically_resent(
     submission_database,
 ):

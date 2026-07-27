@@ -63,10 +63,17 @@ class EntitlementService:
         user_id = internal_user_id(user_id)
         async with self._session_factory() as session:
             async with session.begin():
+                user = await session.scalar(
+                    select(User).where(User.id == user_id).with_for_update()
+                )
+                if user is None or user.identity_conflicted_at is not None:
+                    return False
                 now = await session.scalar(select(func.clock_timestamp()))
                 if await self._has_paid(session, user_id, now):
                     return True
-                identity = await self._bind_trial_identity(session, user_id)
+                identity = await self._bind_trial_identity(
+                    session, user_id, user=user
+                )
                 if identity is None:
                     return False
                 reserved = await self._reserved_trial_count(session, user_id)
@@ -76,7 +83,14 @@ class EntitlementService:
         user_id = internal_user_id(user_id)
         async with self._session_factory() as session:
             async with session.begin():
-                identity = await self._bind_trial_identity(session, user_id)
+                user = await session.scalar(
+                    select(User).where(User.id == user_id).with_for_update()
+                )
+                if user is None or user.identity_conflicted_at is not None:
+                    return 0
+                identity = await self._bind_trial_identity(
+                    session, user_id, user=user
+                )
                 if identity is None:
                     return 0
                 reserved = await self._reserved_trial_count(session, user_id)
@@ -91,7 +105,18 @@ class EntitlementService:
         user_id = internal_user_id(user_id)
         async with self._session_factory() as session:
             async with session.begin():
-                identity = await self._bind_trial_identity(session, user_id)
+                user = await session.scalar(
+                    select(User).where(User.id == user_id).with_for_update()
+                )
+                if user is not None and user.identity_conflicted_at is not None:
+                    return TrialStatus(
+                        eligible=False,
+                        remaining_cards=0,
+                        reason="identity_conflict",
+                    )
+                identity = await self._bind_trial_identity(
+                    session, user_id, user=user
+                )
                 if identity is None:
                     return TrialStatus(
                         eligible=False,
@@ -140,6 +165,10 @@ class EntitlementService:
                     ):
                         return False
                     raise ValueError("vacancy is not prepared for delivery")
+                if user.identity_conflicted_at is not None:
+                    raise CardLimitReached(
+                        "identity conflict requires manual review"
+                    )
                 if vacancy.delivery_reserved_at is not None:
                     return True
                 now = await session.scalar(select(func.clock_timestamp()))
@@ -215,6 +244,10 @@ class EntitlementService:
                 )
                 if user is None or vacancy is None:
                     raise CardNotOwned("vacancy is unavailable for this owner")
+                if user.identity_conflicted_at is not None:
+                    raise CardLimitReached(
+                        "identity conflict requires manual review"
+                    )
                 if vacancy.state == VacancyState.DELIVERED:
                     if vacancy.telegram_message_id != telegram_message_id:
                         raise ValueError(
@@ -268,8 +301,10 @@ class EntitlementService:
         return (
             await session.scalar(
                 select(Subscription.id)
+                .join(User, User.id == Subscription.user_id)
                 .where(
                     Subscription.user_id == user_id,
+                    User.identity_conflicted_at.is_(None),
                     Subscription.kind == EntitlementKind.PAID,
                     Subscription.state == SubscriptionState.ACTIVE,
                     Subscription.starts_at <= now,
@@ -288,6 +323,8 @@ class EntitlementService:
             user = await session.scalar(
                 select(User).where(User.id == user_id).with_for_update()
             )
+        if user is None or user.identity_conflicted_at is not None:
+            return None
         # The owner row above stabilizes this account snapshot. Acquire the
         # shared pseudonym locks before the HHAccount row lock so entitlement
         # binding and authenticated-login reconciliation cannot deadlock.
@@ -296,6 +333,7 @@ class EntitlementService:
             .where(
                 HHAccount.user_id == user_id,
                 HHAccount.state == HHAccountState.CONNECTED,
+                HHAccount.identity_conflicted_at.is_(None),
                 HHAccount.hh_identity_hash.is_not(None),
                 HHAccount.hh_identity_version.is_not(None),
             )
@@ -319,6 +357,7 @@ class EntitlementService:
                 HHAccount.id == account_snapshot.id,
                 HHAccount.user_id == user_id,
                 HHAccount.state == HHAccountState.CONNECTED,
+                HHAccount.identity_conflicted_at.is_(None),
                 HHAccount.hh_identity_hash
                 == account_snapshot.hh_identity_hash,
                 HHAccount.hh_identity_version
@@ -363,6 +402,8 @@ class EntitlementService:
         if len(matches) != 1:
             return None
         identity = matches[0]
+        if identity.identity_conflicted_at is not None:
+            return None
         if (
             identity.hh_identity_version is not None
             and identity.hh_identity_version not in configured_versions

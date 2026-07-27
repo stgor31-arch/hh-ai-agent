@@ -17,8 +17,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.security as security
 from app.enums import (
+    EntitlementKind,
     HHAccountState,
     HHAuthorizationStatus,
+    SubmissionState,
+    SubscriptionState,
     UserState,
     VacancyState,
 )
@@ -32,11 +35,13 @@ from app.models import (
     Resume,
     SearchProfile,
     SearchProfileVersion,
+    SubmissionAttempt,
+    Subscription,
     TrialIdentity,
     User,
     Vacancy,
 )
-from app.services.entitlements import EntitlementService
+from app.services.entitlements import CardLimitReached, EntitlementService
 from app.services.hh_display import DisplaySessionHandle, DisplaySnapshot
 from app.services.hh_sessions import (
     HHAuthenticationIncomplete,
@@ -45,6 +50,15 @@ from app.services.hh_sessions import (
     HHSessionStateInvalid,
     HHSessions,
     _serialize_storage_state,
+)
+from app.services.status import (
+    SearchCondition,
+    StatusService,
+    WorkerHealth,
+)
+from app.services.submissions import (
+    EntitlementRequired,
+    SubmissionService,
 )
 from app.web.auth_routes import create_auth_router
 from app.workers.settings import WorkerSettings
@@ -510,7 +524,7 @@ async def test_preledger_cross_version_login_reuses_one_trial_identity(
 
 
 @pytest.mark.asyncio
-async def test_conflicting_cross_version_identity_matches_fail_closed(
+async def test_conflicting_cross_version_identity_matches_durably_quarantine_all_tenants(
     hh_sessions, hh_session_factory, monkeypatch
 ):
     service, first_user_id, second_user_id = hh_sessions
@@ -536,23 +550,170 @@ async def test_conflicting_cross_version_identity_matches_fail_closed(
     )
     v2_fingerprint = security.hh_account_identity_fingerprints(raw_identity)[0]
     third_user_id = uuid.uuid4()
+    unrelated_user_id = uuid.uuid4()
+    unrelated_fingerprint = security.hh_account_identity_fingerprints(
+        "stable-applicant-unrelated"
+    )[0]
     async with hh_session_factory() as session:
         async with session.begin():
-            session.add(
-                HHAccount(
-                    user_id=second_user_id,
-                    state=HHAccountState.CONNECTED,
-                    hh_identity_version=v2_fingerprint.version,
-                    hh_identity_hash=v2_fingerprint.digest,
+            session.add_all(
+                (
+                    User(
+                        id=third_user_id,
+                        telegram_id=61003,
+                        state=UserState.READY,
+                    ),
+                    User(
+                        id=unrelated_user_id,
+                        telegram_id=61004,
+                        state=UserState.READY,
+                    ),
                 )
             )
-            session.add(
-                User(
-                    id=third_user_id,
-                    telegram_id=61003,
-                    state=UserState.READY,
+            await session.flush()
+            session.add_all(
+                (
+                    HHAccount(
+                        user_id=second_user_id,
+                        state=HHAccountState.CONNECTED,
+                        hh_identity_version=v2_fingerprint.version,
+                        hh_identity_hash=v2_fingerprint.digest,
+                    ),
+                    HHAccount(
+                        user_id=unrelated_user_id,
+                        state=HHAccountState.CONNECTED,
+                        hh_identity_version=unrelated_fingerprint.version,
+                        hh_identity_hash=unrelated_fingerprint.digest,
+                    ),
                 )
             )
+
+    entitlements = EntitlementService(hh_session_factory)
+    for user_id in (first_user_id, second_user_id):
+        trial = await entitlements.trial_status(user_id)
+        assert trial.eligible is True
+        assert trial.remaining_cards == 3
+
+    now = datetime.now(timezone.utc)
+    tenant_rows = {}
+    async with hh_session_factory() as session:
+        async with session.begin():
+            for suffix, user_id in enumerate(
+                (first_user_id, second_user_id), start=1
+            ):
+                resume = Resume(
+                    user_id=user_id,
+                    hh_resume_id="conflict-resume-%s" % suffix,
+                    title="Conflict resume",
+                )
+                profile = SearchProfile(
+                    user_id=user_id,
+                    name="Conflict profile %s" % suffix,
+                    is_active=True,
+                    next_run_at=now,
+                )
+                session.add_all((resume, profile))
+                await session.flush()
+                profile_version = SearchProfileVersion(
+                    user_id=user_id,
+                    profile_id=profile.id,
+                    version=1,
+                    queries=["product manager"],
+                    target_titles=["Product manager"],
+                    hh_area_id="1",
+                    hh_area_name="Москва",
+                    include_without_salary=True,
+                    work_formats=[],
+                    resume_id=resume.id,
+                )
+                session.add(profile_version)
+                await session.flush()
+                profile.current_version_id = profile_version.id
+
+                reserve_vacancy = Vacancy(
+                    user_id=user_id,
+                    hh_vacancy_id="conflict-reserve-%s" % suffix,
+                    resume_id=resume.id,
+                    profile_version_id=profile_version.id,
+                    state=VacancyState.PREPARED,
+                    title="Reserved vacancy",
+                )
+                blocked_reserve_vacancy = Vacancy(
+                    user_id=user_id,
+                    hh_vacancy_id="conflict-blocked-reserve-%s" % suffix,
+                    resume_id=resume.id,
+                    profile_version_id=profile_version.id,
+                    state=VacancyState.PREPARED,
+                    title="Blocked reserve vacancy",
+                )
+                approval_vacancy = Vacancy(
+                    user_id=user_id,
+                    hh_vacancy_id="conflict-approval-%s" % suffix,
+                    resume_id=resume.id,
+                    profile_version_id=profile_version.id,
+                    state=VacancyState.DELIVERED,
+                    title="Approval vacancy",
+                    delivery_entitlement_kind=EntitlementKind.PAID,
+                    delivered_at=now,
+                    telegram_message_id=9100 + suffix,
+                )
+                claim_vacancy = Vacancy(
+                    user_id=user_id,
+                    hh_vacancy_id="conflict-claim-%s" % suffix,
+                    resume_id=resume.id,
+                    profile_version_id=profile_version.id,
+                    state=VacancyState.APPROVED,
+                    title="Claim vacancy",
+                    delivery_entitlement_kind=EntitlementKind.PAID,
+                    delivered_at=now,
+                    telegram_message_id=9200 + suffix,
+                    decided_at=now,
+                )
+                session.add_all(
+                    (
+                        reserve_vacancy,
+                        blocked_reserve_vacancy,
+                        approval_vacancy,
+                        claim_vacancy,
+                        Subscription(
+                            user_id=user_id,
+                            kind=EntitlementKind.PAID,
+                            state=SubscriptionState.ACTIVE,
+                            starts_at=now - timedelta(days=1),
+                            ends_at=now + timedelta(days=1),
+                        ),
+                    )
+                )
+                await session.flush()
+                session.add(
+                    SubmissionAttempt(
+                        user_id=user_id,
+                        vacancy_id=claim_vacancy.id,
+                        state=SubmissionState.APPROVED,
+                        approved_at=now,
+                    )
+                )
+                tenant_rows[user_id] = {
+                    "profile_id": profile.id,
+                    "reserve_id": reserve_vacancy.id,
+                    "blocked_reserve_id": blocked_reserve_vacancy.id,
+                    "approval_id": approval_vacancy.id,
+                    "claim_id": claim_vacancy.id,
+                }
+
+            unrelated_profile = SearchProfile(
+                user_id=unrelated_user_id,
+                name="Unrelated profile",
+                is_active=True,
+                next_run_at=now,
+            )
+            session.add(unrelated_profile)
+
+    for user_id in (first_user_id, second_user_id):
+        assert await entitlements.can_deliver_card(user_id) is True
+        assert await entitlements.reserve_trial_card(
+            user_id, tenant_rows[user_id]["reserve_id"]
+        )
 
     with pytest.raises(
         HHAuthenticationIncomplete,
@@ -565,11 +726,121 @@ async def test_conflicting_cross_version_identity_matches_fail_closed(
         )
 
     async with hh_session_factory() as session:
-        assert (
-            await session.scalar(
-                select(HHAccount).where(HHAccount.user_id == third_user_id)
+        accounts = {
+            account.user_id: account
+            for account in await session.scalars(
+                select(HHAccount).where(
+                    HHAccount.user_id.in_(
+                        (first_user_id, second_user_id, unrelated_user_id)
+                    )
+                )
             )
-            is None
+        }
+        users = {
+            user.id: user
+            for user in await session.scalars(
+                select(User).where(
+                    User.id.in_(
+                        (
+                            first_user_id,
+                            second_user_id,
+                            third_user_id,
+                            unrelated_user_id,
+                        )
+                    )
+                )
+            )
+        }
+        ledgers = list(
+            await session.scalars(
+                select(TrialIdentity).where(
+                    TrialIdentity.user_id.in_(
+                        (first_user_id, second_user_id)
+                    )
+                )
+            )
+        )
+        profiles = {
+            profile.user_id: profile
+            for profile in await session.scalars(
+                select(SearchProfile).where(
+                    SearchProfile.user_id.in_(
+                        (first_user_id, second_user_id, unrelated_user_id)
+                    )
+                )
+            )
+        }
+        third_account = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == third_user_id)
+        )
+
+    assert third_account is None
+    assert len(ledgers) == 2
+    for user_id in (first_user_id, second_user_id):
+        assert accounts[user_id].state == HHAccountState.REAUTH_REQUIRED
+        assert accounts[user_id].last_error_code == "identity_conflict"
+        assert getattr(accounts[user_id], "identity_conflicted_at", None) is not None
+        assert getattr(users[user_id], "identity_conflicted_at", None) is not None
+        assert profiles[user_id].is_active is False
+        assert profiles[user_id].next_run_at is None
+    assert all(
+        getattr(ledger, "identity_conflicted_at", None) is not None
+        for ledger in ledgers
+    )
+    assert getattr(users[third_user_id], "identity_conflicted_at", None) is not None
+    assert getattr(users[unrelated_user_id], "identity_conflicted_at", None) is None
+    assert accounts[unrelated_user_id].state == HHAccountState.CONNECTED
+    assert (
+        getattr(accounts[unrelated_user_id], "identity_conflicted_at", None)
+        is None
+    )
+    assert profiles[unrelated_user_id].is_active is True
+
+    restarted_entitlements = EntitlementService(hh_session_factory)
+    restarted_submissions = SubmissionService(hh_session_factory)
+
+    class HealthyWorkers:
+        async def for_user(self, user_id):
+            del user_id
+            return WorkerHealth()
+
+    restarted_status = StatusService(
+        hh_session_factory,
+        worker_health=HealthyWorkers(),
+    )
+    for user_id in (first_user_id, second_user_id):
+        trial = await restarted_entitlements.trial_status(user_id)
+        assert trial.eligible is False
+        assert trial.remaining_cards == 0
+        assert trial.reason == "identity_conflict"
+        assert await restarted_entitlements.can_deliver_card(user_id) is False
+        with pytest.raises(CardLimitReached, match="identity conflict"):
+            await restarted_entitlements.reserve_trial_card(
+                user_id,
+                tenant_rows[user_id]["blocked_reserve_id"],
+            )
+        with pytest.raises(CardLimitReached, match="identity conflict"):
+            await restarted_entitlements.record_card_delivery(
+                user_id,
+                tenant_rows[user_id]["reserve_id"],
+                9300,
+            )
+        with pytest.raises(EntitlementRequired):
+            await restarted_submissions.approve_vacancy(
+                user_id,
+                tenant_rows[user_id]["approval_id"],
+            )
+        with pytest.raises(EntitlementRequired):
+            await restarted_submissions.claim_approved_submission(
+                user_id,
+                tenant_rows[user_id]["claim_id"],
+            )
+        status = await restarted_status.build_user_status(user_id, now)
+        assert status.condition == SearchCondition.ATTENTION
+        assert status.hh_state == "identity_conflict"
+        assert status.entitlement.blocked is True
+        assert status.entitlement.label == (
+            "Требуется внимание: конфликт идентичности HH.ru"
         )
 
 

@@ -70,6 +70,19 @@ class HHCaptchaRequired(HHAuthenticationIncomplete):
     """HH displayed an explicit CAPTCHA that the service must not bypass."""
 
 
+class _HHIdentityConflictDetected(HHAuthenticationIncomplete):
+    """Hash-only signal that must cross the rolled-back auth transaction."""
+
+    def __init__(self, user_id, candidate_pairs):
+        super().__init__("manual identity review is required")
+        self.user_id = user_id
+        self.candidate_pairs = tuple(sorted(candidate_pairs))
+
+
+class _HHIdentityQuarantineRetry(RuntimeError):
+    """The candidate owner set changed before quarantine locks were complete."""
+
+
 class HHSessionStateInvalid(ValueError):
     """A Playwright storage-state payload is malformed or unreasonably large."""
 
@@ -244,6 +257,20 @@ def _normalized_hh_account_identity(value) -> str:
             "stable HH account identity is unavailable"
         )
     return normalized
+
+
+def _identity_advisory_keys(candidate_pairs):
+    return tuple(
+        sorted(
+            {
+                value if value < 2**63 else value - 2**64
+                for value in (
+                    int(identity_hash[:16], 16)
+                    for _, identity_hash in candidate_pairs
+                )
+            }
+        )
+    )
 
 
 async def _stable_hh_account_identity(page) -> str:
@@ -441,20 +468,11 @@ class HHSessions:
             (fingerprint.version, fingerprint.digest): fingerprint
             for fingerprint in fingerprints
         }
-        advisory_keys = sorted(
-            {
-                (
-                    value
-                    if value < 2**63
-                    else value - 2**64
-                )
-                for value in (
-                    int(fingerprint.digest[:16], 16)
-                    for fingerprint in fingerprints
-                )
-            }
-        )
-        for advisory_key in advisory_keys:
+        if user.identity_conflicted_at is not None:
+            raise HHAuthenticationIncomplete(
+                "manual identity review is required"
+            )
+        for advisory_key in _identity_advisory_keys(by_pair):
             await session.execute(
                 select(func.pg_advisory_xact_lock(advisory_key))
             )
@@ -469,6 +487,13 @@ class HHSessions:
             or account.auth_generation != required_account_generation
         ):
             return account, None
+        if (
+            account is not None
+            and account.identity_conflicted_at is not None
+        ):
+            raise HHAuthenticationIncomplete(
+                "manual identity review is required"
+            )
         account_pair = (
             account.hh_identity_version if account is not None else None,
             account.hh_identity_hash if account is not None else None,
@@ -567,13 +592,21 @@ class HHSessions:
             )
             in by_pair
         ]
+        if any(
+            row.identity_conflicted_at is not None
+            for row in trial_rows
+        ):
+            raise HHAuthenticationIncomplete(
+                "manual identity review is required"
+            )
         matched_pairs = {
             (row.hh_identity_version, row.hh_identity_hash)
             for row in (*account_rows, *identity_trial_rows)
         }
         if len(matched_pairs) > 1:
-            raise HHAuthenticationIncomplete(
-                "manual identity review is required"
+            raise _HHIdentityConflictDetected(
+                user.id,
+                by_pair,
             )
         selected = (
             by_pair[next(iter(matched_pairs))]
@@ -590,7 +623,234 @@ class HHSessions:
             telegram_row.hh_identity_version = selected.version
         return account, selected
 
+    async def _quarantine_identity_conflict(self, conflict):
+        """Commit tenant quarantine only after the detecting transaction rolled back."""
+
+        if not isinstance(conflict, _HHIdentityConflictDetected):
+            raise TypeError("conflict must be an identity conflict signal")
+        for _ in range(3):
+            try:
+                affected_user_ids = (
+                    await self._quarantine_identity_conflict_once(conflict)
+                )
+                break
+            except _HHIdentityQuarantineRetry:
+                continue
+        else:
+            raise RuntimeError("identity conflict quarantine did not stabilize")
+        for affected_user_id in affected_user_ids:
+            await self._close_interactive_logins(affected_user_id)
+        return affected_user_ids
+
+    async def _quarantine_identity_conflict_once(self, conflict):
+        candidate_pairs = conflict.candidate_pairs
+        account_pair_conditions = [
+            (
+                HHAccount.hh_identity_version == version
+            )
+            & (HHAccount.hh_identity_hash == identity_hash)
+            for version, identity_hash in candidate_pairs
+        ]
+        trial_pair_conditions = [
+            (
+                TrialIdentity.hh_identity_version == version
+            )
+            & (TrialIdentity.hh_identity_hash == identity_hash)
+            for version, identity_hash in candidate_pairs
+        ]
+        async with self._session_factory() as session:
+            async with session.begin():
+                candidate_account_user_ids = set(
+                    await session.scalars(
+                        select(HHAccount.user_id).where(
+                            or_(*account_pair_conditions)
+                        )
+                    )
+                )
+                candidate_trial_bindings = list(
+                    (
+                        await session.execute(
+                            select(
+                                TrialIdentity.user_id,
+                                TrialIdentity.telegram_id,
+                            ).where(or_(*trial_pair_conditions))
+                        )
+                    ).all()
+                )
+                candidate_user_ids = {
+                    conflict.user_id,
+                    *candidate_account_user_ids,
+                    *(
+                        user_id
+                        for user_id, _ in candidate_trial_bindings
+                        if user_id is not None
+                    ),
+                }
+                candidate_telegram_ids = {
+                    telegram_id
+                    for _, telegram_id in candidate_trial_bindings
+                }
+                if candidate_telegram_ids:
+                    candidate_user_ids.update(
+                        await session.scalars(
+                            select(User.id).where(
+                                User.telegram_id.in_(
+                                    tuple(candidate_telegram_ids)
+                                )
+                            )
+                        )
+                    )
+                affected_users = list(
+                    await session.scalars(
+                        select(User)
+                        .where(User.id.in_(tuple(candidate_user_ids)))
+                        .order_by(User.id)
+                        .with_for_update()
+                    )
+                )
+                locked_user_ids = {
+                    affected_user.id for affected_user in affected_users
+                }
+                affected_telegram_ids = {
+                    affected_user.telegram_id
+                    for affected_user in affected_users
+                }
+                for advisory_key in _identity_advisory_keys(
+                    candidate_pairs
+                ):
+                    await session.execute(
+                        select(func.pg_advisory_xact_lock(advisory_key))
+                    )
+
+                affected_accounts = list(
+                    await session.scalars(
+                        select(HHAccount)
+                        .where(
+                            or_(
+                                HHAccount.user_id.in_(
+                                    tuple(locked_user_ids)
+                                ),
+                                *account_pair_conditions,
+                            )
+                        )
+                        .order_by(HHAccount.id)
+                        .with_for_update()
+                    )
+                )
+                affected_trials = list(
+                    await session.scalars(
+                        select(TrialIdentity)
+                        .where(
+                            or_(
+                                TrialIdentity.user_id.in_(
+                                    tuple(locked_user_ids)
+                                ),
+                                TrialIdentity.telegram_id.in_(
+                                    tuple(affected_telegram_ids)
+                                ),
+                                *trial_pair_conditions,
+                            )
+                        )
+                        .order_by(TrialIdentity.id)
+                        .with_for_update()
+                    )
+                )
+                discovered_user_ids = {
+                    account.user_id for account in affected_accounts
+                }
+                discovered_user_ids.update(
+                    trial.user_id
+                    for trial in affected_trials
+                    if trial.user_id is not None
+                )
+                if not discovered_user_ids.issubset(locked_user_ids):
+                    raise _HHIdentityQuarantineRetry()
+
+                now = await session.scalar(select(func.clock_timestamp()))
+                newly_conflicted_user_ids = []
+                for affected_user in affected_users:
+                    if affected_user.identity_conflicted_at is None:
+                        affected_user.identity_conflicted_at = now
+                        newly_conflicted_user_ids.append(affected_user.id)
+                for account in affected_accounts:
+                    account.identity_conflicted_at = (
+                        account.identity_conflicted_at or now
+                    )
+                    account.state = HHAccountState.REAUTH_REQUIRED
+                    account.last_error_code = "identity_conflict"
+                    account.captcha_detected_at = None
+                    account.encrypted_session = None
+                    account.session_expires_at = None
+                    account.session_generation = 0
+                    account.session_ciphertext_hash = None
+                for trial in affected_trials:
+                    trial.identity_conflicted_at = (
+                        trial.identity_conflicted_at or now
+                    )
+                if locked_user_ids:
+                    await session.execute(
+                        update(SearchProfile)
+                        .where(
+                            SearchProfile.user_id.in_(
+                                tuple(locked_user_ids)
+                            )
+                        )
+                        .values(is_active=False, next_run_at=None)
+                    )
+                    active_authorizations = list(
+                        await session.scalars(
+                            select(HHAuthorizationSession)
+                            .where(
+                                HHAuthorizationSession.user_id.in_(
+                                    tuple(locked_user_ids)
+                                ),
+                                HHAuthorizationSession.status.in_(
+                                    (
+                                        HHAuthorizationStatus.PENDING,
+                                        HHAuthorizationStatus.ACTIVE,
+                                    )
+                                ),
+                            )
+                            .order_by(HHAuthorizationSession.id)
+                            .with_for_update()
+                        )
+                    )
+                    for authorization in active_authorizations:
+                        authorization.status = HHAuthorizationStatus.REVOKED
+                        authorization.revoked_at = now
+                        if authorization.runtime_id:
+                            authorization.destroy_pending = True
+                            authorization.destroy_last_error = None
+                for affected_user_id in newly_conflicted_user_ids:
+                    session.add(
+                        AuditEvent(
+                            user_id=affected_user_id,
+                            actor_user_id=None,
+                            event_type="hh_identity_conflict_quarantined",
+                            entity_type="user",
+                            entity_id=affected_user_id,
+                        )
+                    )
+        return tuple(sorted(locked_user_ids))
+
     async def save_verified_storage_state(
+        self, user_id, state_json, *, account_identity=None
+    ) -> None:
+        """Commit authentication state or a separate durable conflict quarantine."""
+
+        try:
+            await self._save_verified_storage_state_transaction(
+                user_id,
+                state_json,
+                account_identity=account_identity,
+            )
+        except _HHIdentityConflictDetected as conflict:
+            await self._quarantine_identity_conflict(conflict)
+            raise HHAuthenticationIncomplete(
+                "manual identity review is required"
+            ) from None
+
+    async def _save_verified_storage_state_transaction(
         self, user_id, state_json, *, account_identity=None
     ) -> None:
         """Encrypt validated Playwright state after the caller verified login."""
@@ -676,6 +936,7 @@ class HHSessions:
             now = await session.scalar(select(func.clock_timestamp()))
         if (
             account is None
+            or account.identity_conflicted_at is not None
             or account.state != HHAccountState.CONNECTED
             or not account.encrypted_session
             or not account.session_expires_at
@@ -1122,6 +1383,11 @@ class HHSessions:
                 raise HHAuthenticationIncomplete(
                     "interactive HH login was revoked"
                 )
+        except _HHIdentityConflictDetected as conflict:
+            await self._quarantine_identity_conflict(conflict)
+            raise HHAuthenticationIncomplete(
+                "manual identity review is required"
+            ) from None
         except HHCaptchaRequired:
             await self._terminate_authorization(
                 authorization_id,

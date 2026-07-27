@@ -88,7 +88,11 @@ def _state_value(value: Any) -> str:
 
 
 def _hh_condition(value: Any, now_utc: Optional[datetime] = None) -> str:
+    if getattr(value, "identity_conflicted_at", None) is not None:
+        return "identity_conflict"
     state = _state_value(getattr(value, "state", value))
+    if state == "identity_conflict":
+        return state
     if state == HHAccountState.CONNECTED.value:
         if hasattr(value, "state"):
             expires_at = getattr(value, "session_expires_at", None)
@@ -155,6 +159,12 @@ def derive_search_condition(entitlement, hh_state, profiles, worker_health) -> S
 
     health = _as_worker_health(worker_health)
     blocked = bool(getattr(entitlement, "blocked", False))
+    if (
+        _state_value(getattr(entitlement, "kind", None))
+        == "identity_conflict"
+        or _hh_condition(hh_state) == "identity_conflict"
+    ):
+        return SearchCondition.ATTENTION
     if (
         blocked
         or _active_profiles(profiles) == 0
@@ -238,6 +248,12 @@ class StatusService:
         )
 
     async def _entitlement(self, session, user: User, now_utc: datetime) -> EntitlementStatus:
+        if user.identity_conflicted_at is not None:
+            return EntitlementStatus(
+                blocked=True,
+                label="Требуется внимание: конфликт идентичности HH.ru",
+                kind="identity_conflict",
+            )
         subscription = await session.scalar(
             select(Subscription)
             .where(
