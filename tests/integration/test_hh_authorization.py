@@ -13,7 +13,8 @@ import pytest_asyncio
 from cryptography.fernet import InvalidToken
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import app.security as security
 from app.enums import (
@@ -49,6 +50,7 @@ from app.services.hh_sessions import (
     HHCaptchaRequired,
     HHSessionStateInvalid,
     HHSessions,
+    _HHIdentityConflictDetected,
     _serialize_storage_state,
 )
 from app.services.status import (
@@ -842,6 +844,274 @@ async def test_conflicting_cross_version_identity_matches_durably_quarantine_all
         assert status.entitlement.label == (
             "Требуется внимание: конфликт идентичности HH.ru"
         )
+
+
+@pytest.mark.asyncio
+async def test_quarantine_and_authorization_termination_use_one_lock_order(
+    hh_session_factory,
+):
+    """A terminate/quarantine interleaving cannot deadlock or lose quarantine."""
+
+    user_id = uuid.uuid4()
+    authorization_id = uuid.uuid4()
+    identity_hash = "a" * 64
+    async with hh_session_factory() as session:
+        async with session.begin():
+            session.add(
+                User(
+                    id=user_id,
+                    telegram_id=61031,
+                    state=UserState.READY,
+                )
+            )
+            await session.flush()
+            session.add(
+                HHAccount(
+                    user_id=user_id,
+                    state=HHAccountState.CONNECTED,
+                    auth_generation=1,
+                    session_generation=1,
+                    hh_identity_version="v1",
+                    hh_identity_hash=identity_hash,
+                )
+            )
+            session.add(
+                HHAuthorizationSession(
+                    id=authorization_id,
+                    user_id=user_id,
+                    generation=1,
+                    nonce_hash=security.hash_token("lock-order-nonce"),
+                    runtime_id="runtime-lock-order",
+                    status=HHAuthorizationStatus.ACTIVE,
+                    expires_at=datetime.now(timezone.utc)
+                    + timedelta(minutes=5),
+                )
+            )
+
+    role = contextvars.ContextVar("quarantine_lock_order_role", default=None)
+    quarantine_before_authorization = asyncio.Event()
+    terminate_has_authorization = asyncio.Event()
+    release_quarantine = asyncio.Event()
+
+    def selected_entity(statement):
+        descriptions = getattr(statement, "column_descriptions", ())
+        return descriptions[0].get("entity") if descriptions else None
+
+    class PausingSession(AsyncSession):
+        async def scalars(self, statement, *args, **kwargs):
+            if (
+                role.get() == "quarantine"
+                and selected_entity(statement) is HHAuthorizationSession
+                and getattr(statement, "_for_update_arg", None) is not None
+            ):
+                quarantine_before_authorization.set()
+                await release_quarantine.wait()
+            return await super().scalars(statement, *args, **kwargs)
+
+        async def scalar(self, statement, *args, **kwargs):
+            result = await super().scalar(statement, *args, **kwargs)
+            if (
+                role.get() == "terminate"
+                and selected_entity(statement) is HHAuthorizationSession
+                and getattr(statement, "_for_update_arg", None) is not None
+            ):
+                terminate_has_authorization.set()
+            return result
+
+    pausing_factory = async_sessionmaker(
+        hh_session_factory.kw["bind"],
+        class_=PausingSession,
+        expire_on_commit=False,
+    )
+    service = HHSessions(
+        pausing_factory,
+        public_base_url="https://accounts.example.test",
+    )
+    conflict = _HHIdentityConflictDetected(
+        user_id,
+        (("v1", identity_hash), ("v2", "b" * 64)),
+    )
+
+    async def quarantine():
+        token = role.set("quarantine")
+        try:
+            return await service._quarantine_identity_conflict(conflict)
+        finally:
+            role.reset(token)
+
+    async def terminate():
+        token = role.set("terminate")
+        try:
+            return await service._terminate_authorization(
+                authorization_id,
+                user_id,
+                1,
+                HHAuthorizationStatus.FAILED,
+            )
+        finally:
+            role.reset(token)
+
+    quarantine_task = asyncio.create_task(quarantine())
+    await asyncio.wait_for(quarantine_before_authorization.wait(), timeout=2)
+    terminate_task = asyncio.create_task(terminate())
+    terminate_reached_authorization_while_quarantine_held = False
+    try:
+        await asyncio.wait_for(
+            terminate_has_authorization.wait(),
+            timeout=0.1,
+        )
+        terminate_reached_authorization_while_quarantine_held = True
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        release_quarantine.set()
+
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            quarantine_task,
+            terminate_task,
+            return_exceptions=True,
+        ),
+        timeout=5,
+    )
+    assert terminate_reached_authorization_while_quarantine_held is False
+    assert not [result for result in results if isinstance(result, BaseException)]
+    quarantined_ids, _ = results
+    assert quarantined_ids == (user_id,)
+    assert terminate_has_authorization.is_set()
+
+    async with hh_session_factory() as session:
+        user = await session.get(User, user_id)
+        account = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+    assert user.identity_conflicted_at is not None
+    assert account.identity_conflicted_at is not None
+    assert account.state == HHAccountState.REAUTH_REQUIRED
+
+    restarted_entitlements = EntitlementService(hh_session_factory)
+    assert await restarted_entitlements.can_deliver_card(user_id) is False
+
+
+@pytest.mark.asyncio
+async def test_quarantine_retries_postgresql_deadlock_and_commits_attention(
+    hh_session_factory,
+    monkeypatch,
+):
+    user_id = uuid.uuid4()
+    identity_hash = "c" * 64
+    async with hh_session_factory() as session:
+        async with session.begin():
+            session.add(
+                User(
+                    id=user_id,
+                    telegram_id=61032,
+                    state=UserState.READY,
+                )
+            )
+            await session.flush()
+            session.add(
+                HHAccount(
+                    user_id=user_id,
+                    state=HHAccountState.CONNECTED,
+                    hh_identity_version="v1",
+                    hh_identity_hash=identity_hash,
+                )
+            )
+
+    service = HHSessions(
+        hh_session_factory,
+        public_base_url="https://accounts.example.test",
+    )
+    conflict = _HHIdentityConflictDetected(
+        user_id,
+        (("v1", identity_hash), ("v2", "d" * 64)),
+    )
+    original = service._quarantine_identity_conflict_once
+    attempts = 0
+    delays = []
+
+    class SyntheticDeadlock(Exception):
+        sqlstate = "40P01"
+
+    async def flaky_quarantine(value):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise OperationalError(
+                "UPDATE users",
+                {},
+                SyntheticDeadlock("synthetic deadlock"),
+            )
+        return await original(value)
+
+    async def capture_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(
+        service,
+        "_quarantine_identity_conflict_once",
+        flaky_quarantine,
+    )
+    monkeypatch.setattr("app.services.hh_sessions.asyncio.sleep", capture_sleep)
+
+    assert await service._quarantine_identity_conflict(conflict) == (user_id,)
+    assert attempts == 3
+    assert len(delays) == 2
+    assert all(0 < delay <= 0.5 for delay in delays)
+
+    async with hh_session_factory() as session:
+        user = await session.get(User, user_id)
+        account = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+    assert user.identity_conflicted_at is not None
+    assert account.identity_conflicted_at is not None
+    assert account.state == HHAccountState.REAUTH_REQUIRED
+
+
+@pytest.mark.asyncio
+async def test_quarantine_retry_exhaustion_raises_manual_attention(
+    hh_sessions,
+    monkeypatch,
+):
+    service, user_id, _ = hh_sessions
+    attempts = 0
+    delays = []
+
+    class SyntheticSerializationFailure(Exception):
+        sqlstate = "40001"
+
+    async def unavailable_quarantine(_conflict):
+        nonlocal attempts
+        attempts += 1
+        raise OperationalError(
+            "UPDATE users",
+            {},
+            SyntheticSerializationFailure("synthetic serialization failure"),
+        )
+
+    async def capture_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(
+        service,
+        "_quarantine_identity_conflict_once",
+        unavailable_quarantine,
+    )
+    monkeypatch.setattr("app.services.hh_sessions.asyncio.sleep", capture_sleep)
+    conflict = _HHIdentityConflictDetected(
+        user_id,
+        (("v1", "e" * 64), ("v2", "f" * 64)),
+    )
+
+    with pytest.raises(
+        HHAuthenticationIncomplete,
+        match="manual identity review is required",
+    ):
+        await service._quarantine_identity_conflict(conflict)
+    assert attempts == 3
+    assert len(delays) == 2
 
 
 @pytest.mark.asyncio

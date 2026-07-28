@@ -38,7 +38,12 @@ from app.models import (
 )
 from app.security import encrypt_bytes, hash_token
 from app.services.entitlements import EntitlementService
-from app.services.hh_sessions import HH_STORAGE_PURPOSE, HHStorageSnapshot, HHSessions
+from app.services.hh_sessions import (
+    HH_STORAGE_PURPOSE,
+    HHStorageSnapshot,
+    HHSessions,
+    _HHIdentityConflictDetected,
+)
 from app.services.notifications import NotificationService
 from app.services.submissions import (
     HHSubmissionEvidence,
@@ -230,6 +235,25 @@ async def _seed_delivered(factory, suffix=1):
             )
             session.add(vacancy)
     return user_id, vacancy.id
+
+
+async def _quarantine_seeded_user(factory, user_id):
+    async with factory() as session:
+        account = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user_id)
+        )
+    conflict = _HHIdentityConflictDetected(
+        user_id,
+        (
+            (account.hh_identity_version, account.hh_identity_hash),
+            ("v2", ("%064x" % (user_id.int % (2**256)))[-64:]),
+        ),
+    )
+    service = HHSessions(
+        factory,
+        public_base_url="https://service.example",
+    )
+    return await service._quarantine_identity_conflict(conflict)
 
 
 @pytest.mark.asyncio
@@ -786,6 +810,20 @@ class FlakyTelegram:
         return 999
 
 
+class PausingTelegram(RecordingTelegram):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def send_vacancy_card(self, telegram_id, card):
+        self.calls += 1
+        self.entered.set()
+        await self.release.wait()
+        return await super().send_vacancy_card(telegram_id, card)
+
+
 @pytest.mark.asyncio
 async def test_identity_quarantine_after_reservation_blocks_external_card_send(
     submission_database,
@@ -844,6 +882,178 @@ async def test_identity_quarantine_after_reservation_blocks_external_card_send(
 
     assert await delivery is False
     assert telegram.cards == []
+
+
+@pytest.mark.asyncio
+async def test_quarantine_wins_gap_after_second_check_before_external_boundary(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 35)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.state = VacancyState.PREPARED
+            vacancy.delivered_at = None
+            vacancy.telegram_message_id = None
+            vacancy.delivery_entitlement_kind = None
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 0
+
+    class PauseAfterSecondCheck(EntitlementService):
+        def __init__(self, session_factory):
+            super().__init__(session_factory)
+            self.calls = 0
+            self.second_check_committed = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def reserve_trial_card(self, owner_id, owner_vacancy_id):
+            result = await super().reserve_trial_card(
+                owner_id,
+                owner_vacancy_id,
+            )
+            self.calls += 1
+            if self.calls == 2:
+                self.second_check_committed.set()
+                await self.release.wait()
+            return result
+
+    entitlements = PauseAfterSecondCheck(submission_database)
+    telegram = RecordingTelegram()
+    notifications = NotificationService(
+        submission_database,
+        entitlements,
+        telegram,
+    )
+    await notifications.queue_vacancy_card(user_id, vacancy_id)
+
+    delivery = asyncio.create_task(
+        notifications.deliver_vacancy_card(user_id, vacancy_id)
+    )
+    await asyncio.wait_for(
+        entitlements.second_check_committed.wait(),
+        timeout=2,
+    )
+    assert await asyncio.wait_for(
+        _quarantine_seeded_user(submission_database, user_id),
+        timeout=2,
+    ) == (user_id,)
+    entitlements.release.set()
+
+    assert await asyncio.wait_for(delivery, timeout=2) is False
+    assert telegram.cards == []
+    async with submission_database() as session:
+        user = await session.get(User, user_id)
+        vacancy = await session.get(Vacancy, vacancy_id)
+        notice = await session.scalar(
+            select(Notification).where(
+                Notification.vacancy_id == vacancy_id,
+                Notification.kind == "vacancy_card",
+            )
+        )
+    assert user.identity_conflicted_at is not None
+    assert vacancy.delivery_reserved_at is None
+    assert notice.status == NotificationState.DEAD
+
+
+@pytest.mark.asyncio
+async def test_external_send_wins_before_quarantine_without_duplicate(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 36)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.state = VacancyState.PREPARED
+            vacancy.delivered_at = None
+            vacancy.telegram_message_id = None
+            vacancy.delivery_entitlement_kind = None
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 0
+
+    telegram = PausingTelegram()
+    notifications = NotificationService(
+        submission_database,
+        EntitlementService(submission_database),
+        telegram,
+    )
+    await notifications.queue_vacancy_card(user_id, vacancy_id)
+    delivery = asyncio.create_task(
+        notifications.deliver_vacancy_card(user_id, vacancy_id)
+    )
+    await asyncio.wait_for(telegram.entered.wait(), timeout=2)
+
+    quarantine = asyncio.create_task(
+        _quarantine_seeded_user(submission_database, user_id)
+    )
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(asyncio.shield(quarantine), timeout=0.1)
+
+    telegram.release.set()
+    assert await asyncio.wait_for(delivery, timeout=2) is True
+    assert await asyncio.wait_for(quarantine, timeout=2) == (user_id,)
+    assert telegram.calls == 1
+
+    async with submission_database() as session:
+        user = await session.get(User, user_id)
+        vacancy = await session.get(Vacancy, vacancy_id)
+        notice = await session.scalar(
+            select(Notification).where(
+                Notification.vacancy_id == vacancy_id,
+                Notification.kind == "vacancy_card",
+            )
+        )
+    assert user.identity_conflicted_at is not None
+    assert vacancy.state == VacancyState.DELIVERED
+    assert vacancy.telegram_message_id == 811
+    assert notice.status == NotificationState.SENT
+    assert await notifications.deliver_vacancy_card(user_id, vacancy_id) is False
+    assert telegram.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_external_send_releases_user_lock_and_stays_uncertain(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 37)
+    async with submission_database() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.state = VacancyState.PREPARED
+            vacancy.delivered_at = None
+            vacancy.telegram_message_id = None
+            vacancy.delivery_entitlement_kind = None
+            user = await session.get(User, user_id)
+            user.trial_cards_delivered = 0
+
+    telegram = PausingTelegram()
+    notifications = NotificationService(
+        submission_database,
+        EntitlementService(submission_database),
+        telegram,
+    )
+    await notifications.queue_vacancy_card(user_id, vacancy_id)
+    delivery = asyncio.create_task(
+        notifications.deliver_vacancy_card(user_id, vacancy_id)
+    )
+    await asyncio.wait_for(telegram.entered.wait(), timeout=2)
+    delivery.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await delivery
+
+    assert await asyncio.wait_for(
+        _quarantine_seeded_user(submission_database, user_id),
+        timeout=2,
+    ) == (user_id,)
+    assert await notifications.deliver_vacancy_card(user_id, vacancy_id) is False
+    assert telegram.calls == 1
+    async with submission_database() as session:
+        notice = await session.scalar(
+            select(Notification).where(
+                Notification.vacancy_id == vacancy_id,
+                Notification.kind == "vacancy_card",
+            )
+        )
+    assert notice.status == NotificationState.DELIVERY_UNCERTAIN
 
 
 @pytest.mark.asyncio
@@ -1169,11 +1379,11 @@ class CrashAfterTelegramEvidence:
     async def release_failed_delivery(self, *args):
         return await self.real.release_failed_delivery(*args)
 
-    async def record_card_delivery(self, *args):
+    async def record_card_delivery(self, *args, **kwargs):
         if not self.failed:
             self.failed = True
             raise RuntimeError("synthetic crash after Telegram evidence")
-        return await self.real.record_card_delivery(*args)
+        return await self.real.record_card_delivery(*args, **kwargs)
 
 
 @pytest.mark.asyncio

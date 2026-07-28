@@ -63,8 +63,8 @@ class EntitlementService:
         user_id = internal_user_id(user_id)
         async with self._session_factory() as session:
             async with session.begin():
-                user = await session.scalar(
-                    select(User).where(User.id == user_id).with_for_update()
+                user, account = await self._lock_entitlement_owner(
+                    session, user_id
                 )
                 if user is None or user.identity_conflicted_at is not None:
                     return False
@@ -72,7 +72,7 @@ class EntitlementService:
                 if await self._has_paid(session, user_id, now):
                     return True
                 identity = await self._bind_trial_identity(
-                    session, user_id, user=user
+                    session, user_id, user=user, account=account
                 )
                 if identity is None:
                     return False
@@ -83,13 +83,13 @@ class EntitlementService:
         user_id = internal_user_id(user_id)
         async with self._session_factory() as session:
             async with session.begin():
-                user = await session.scalar(
-                    select(User).where(User.id == user_id).with_for_update()
+                user, account = await self._lock_entitlement_owner(
+                    session, user_id
                 )
                 if user is None or user.identity_conflicted_at is not None:
                     return 0
                 identity = await self._bind_trial_identity(
-                    session, user_id, user=user
+                    session, user_id, user=user, account=account
                 )
                 if identity is None:
                     return 0
@@ -105,8 +105,8 @@ class EntitlementService:
         user_id = internal_user_id(user_id)
         async with self._session_factory() as session:
             async with session.begin():
-                user = await session.scalar(
-                    select(User).where(User.id == user_id).with_for_update()
+                user, account = await self._lock_entitlement_owner(
+                    session, user_id
                 )
                 if user is not None and user.identity_conflicted_at is not None:
                     return TrialStatus(
@@ -115,7 +115,7 @@ class EntitlementService:
                         reason="identity_conflict",
                     )
                 identity = await self._bind_trial_identity(
-                    session, user_id, user=user
+                    session, user_id, user=user, account=account
                 )
                 if identity is None:
                     return TrialStatus(
@@ -143,8 +143,8 @@ class EntitlementService:
         vacancy_id = _internal_vacancy_id(vacancy_id)
         async with self._session_factory() as session:
             async with session.begin():
-                user = await session.scalar(
-                    select(User).where(User.id == user_id).with_for_update()
+                user, account = await self._lock_entitlement_owner(
+                    session, user_id
                 )
                 if user is None:
                     raise LookupError("user is unavailable")
@@ -176,7 +176,10 @@ class EntitlementService:
                     kind = EntitlementKind.PAID
                 else:
                     identity = await self._bind_trial_identity(
-                        session, user_id, user=user
+                        session,
+                        user_id,
+                        user=user,
+                        account=account,
                     )
                     if identity is None:
                         raise CardLimitReached(
@@ -218,7 +221,14 @@ class EntitlementService:
                 vacancy.delivery_entitlement_kind = None
                 return True
 
-    async def record_card_delivery(self, user_id, vacancy_id, telegram_message_id):
+    async def record_card_delivery(
+        self,
+        user_id,
+        vacancy_id,
+        telegram_message_id,
+        *,
+        connection=None,
+    ):
         """Consume a trial card only with a positive Telegram message identifier."""
 
         user_id = internal_user_id(user_id)
@@ -229,10 +239,11 @@ class EntitlementService:
             or telegram_message_id <= 0
         ):
             raise ValueError("telegram_message_id must be a positive integer")
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
-                user = await session.scalar(
-                    select(User).where(User.id == user_id).with_for_update()
+                user, account = await self._lock_entitlement_owner(
+                    session, user_id
                 )
                 vacancy = await session.scalar(
                     select(Vacancy)
@@ -263,7 +274,10 @@ class EntitlementService:
                 now = await session.scalar(select(func.clock_timestamp()))
                 if vacancy.delivery_entitlement_kind == EntitlementKind.TRIAL:
                     identity = await self._bind_trial_identity(
-                        session, user_id, user=user
+                        session,
+                        user_id,
+                        user=user,
+                        account=account,
                     )
                     if identity is None:
                         raise CardLimitReached(
@@ -315,57 +329,110 @@ class EntitlementService:
             is not None
         )
 
-    async def _bind_trial_identity(self, session, user_id, *, user=None):
-        """Bind once across both identifiers; historical rows survive deletion."""
+    async def _lock_entitlement_owner(self, session, user_id):
+        """Acquire pseudonym, User, then HHAccount without reversing quarantine."""
 
         configured_versions = configured_hh_identity_versions()
-        if user is None:
-            user = await session.scalar(
-                select(User).where(User.id == user_id).with_for_update()
+        snapshot = (
+            await session.execute(
+                select(
+                    User.telegram_id,
+                    HHAccount.id,
+                    HHAccount.state,
+                    HHAccount.identity_conflicted_at,
+                    HHAccount.hh_identity_hash,
+                    HHAccount.hh_identity_version,
+                )
+                .outerjoin(HHAccount, HHAccount.user_id == User.id)
+                .where(User.id == user_id)
             )
-        if user is None or user.identity_conflicted_at is not None:
-            return None
-        # The owner row above stabilizes this account snapshot. Acquire the
-        # shared pseudonym locks before the HHAccount row lock so entitlement
-        # binding and authenticated-login reconciliation cannot deadlock.
-        account_snapshot = await session.scalar(
-            select(HHAccount)
-            .where(
-                HHAccount.user_id == user_id,
-                HHAccount.state == HHAccountState.CONNECTED,
-                HHAccount.identity_conflicted_at.is_(None),
-                HHAccount.hh_identity_hash.is_not(None),
-                HHAccount.hh_identity_version.is_not(None),
-            )
+        ).one_or_none()
+        if snapshot is None:
+            return None, None
+        (
+            telegram_id,
+            account_id,
+            account_state,
+            account_conflicted_at,
+            identity_hash,
+            identity_version,
+        ) = snapshot
+        lock_keys = [int(telegram_id)]
+        usable_account_snapshot = (
+            account_id is not None
+            and account_state == HHAccountState.CONNECTED
+            and account_conflicted_at is None
+            and identity_hash is not None
+            and identity_version in configured_versions
         )
-        if user is None or account_snapshot is None:
-            return None
-        if account_snapshot.hh_identity_version not in configured_versions:
-            return None
-        lock_keys = sorted(
-            (
-                int(user.telegram_id),
-                int(account_snapshot.hh_identity_hash[:16], 16),
-            )
+        if usable_account_snapshot:
+            lock_keys.append(int(identity_hash[:16], 16))
+        signed_lock_keys = sorted(
+            {
+                key if key < 2**63 else key - 2**64
+                for key in lock_keys
+            }
         )
-        for key in lock_keys:
-            signed = key if key < 2**63 else key - 2**64
+        for signed in signed_lock_keys:
             await session.execute(select(func.pg_advisory_xact_lock(signed)))
+        user = await session.scalar(
+            select(User).where(User.id == user_id).with_for_update()
+        )
+        if user is None or user.identity_conflicted_at is not None:
+            return user, None
+        if not usable_account_snapshot:
+            return user, None
         account = await session.scalar(
             select(HHAccount)
             .where(
-                HHAccount.id == account_snapshot.id,
+                HHAccount.id == account_id,
                 HHAccount.user_id == user_id,
                 HHAccount.state == HHAccountState.CONNECTED,
                 HHAccount.identity_conflicted_at.is_(None),
-                HHAccount.hh_identity_hash
-                == account_snapshot.hh_identity_hash,
-                HHAccount.hh_identity_version
-                == account_snapshot.hh_identity_version,
+                HHAccount.hh_identity_hash == identity_hash,
+                HHAccount.hh_identity_version == identity_version,
             )
             .with_for_update()
         )
-        if account is None:
+        return user, account
+
+    async def _bind_trial_identity(
+        self,
+        session,
+        user_id,
+        *,
+        user,
+        account=None,
+    ):
+        """Bind once across both identifiers; historical rows survive deletion."""
+
+        configured_versions = configured_hh_identity_versions()
+        if (
+            account is None
+            and user is not None
+            and user.identity_conflicted_at is None
+        ):
+            # Submission completion already owns the User row and may be
+            # reconciling a historical delivered card.  Public entitlement
+            # entry points always pass the account after acquiring pseudonym
+            # locks in the global order; this compatibility path only locks
+            # the account and existing trial identity beneath that User lock.
+            account = await session.scalar(
+                select(HHAccount)
+                .where(
+                    HHAccount.user_id == user_id,
+                    HHAccount.state == HHAccountState.CONNECTED,
+                    HHAccount.identity_conflicted_at.is_(None),
+                    HHAccount.hh_identity_hash.is_not(None),
+                    HHAccount.hh_identity_version.in_(configured_versions),
+                )
+                .with_for_update()
+            )
+        if (
+            user is None
+            or user.identity_conflicted_at is not None
+            or account is None
+        ):
             return None
         matches = list(
             await session.scalars(

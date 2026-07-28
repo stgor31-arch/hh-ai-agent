@@ -13,9 +13,10 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.enums import NotificationState, VacancyState
-from app.models import AuditEvent, Notification, User, Vacancy
+from app.models import AuditEvent, HHAccount, Notification, User, Vacancy
 from app.repositories.vacancies import VACANCY_EXTRACTED_PURPOSE
 from app.security import decrypt_bytes, encrypt_bytes
+from app.services.advisory_locks import hold_user_external_boundary
 from app.services.resumes import internal_user_id
 from app.services.entitlements import CardLimitReached
 from app.workers.ai_jobs import (
@@ -302,55 +303,146 @@ class NotificationService:
                 retryable=True,
             )
             return False
-        try:
-            await self._begin_external_send(
-                user_id, vacancy_id, "vacancy_card", claim_id
-            )
-            delivery = await self._telegram.send_vacancy_card(telegram_id, card)
-        except NotificationClaimLost:
-            return False
-        except Exception:
-            await self._mark_uncertain(
-                user_id,
-                vacancy_id,
-                "vacancy_card",
-                claim_id,
-            )
-            return False
-        try:
-            message_id = self._positive_message_id(delivery, telegram_id)
-            await self._store_delivery_evidence(
-                user_id, vacancy_id, message_id, claim_id=claim_id
-            )
-            evidence_stored = True
-            await self._entitlements.record_card_delivery(
-                user_id, vacancy_id, message_id
-            )
-        except NotificationClaimLost:
-            return False
-        except Exception:
-            if evidence_stored:
+        return await self._deliver_vacancy_across_external_boundary(
+            user_id,
+            vacancy_id,
+            claim_id,
+            telegram_id,
+            card,
+            reserved=reserved,
+        )
+
+    async def _deliver_vacancy_across_external_boundary(
+        self,
+        user_id,
+        vacancy_id,
+        claim_id,
+        telegram_id,
+        card,
+        *,
+        reserved,
+    ):
+        evidence_stored = False
+        identity_keys = await self._external_identity_lock_keys(user_id)
+        async with hold_user_external_boundary(
+            self._session_factory,
+            user_id,
+            identity_keys=identity_keys,
+        ) as boundary_connection:
+            try:
+                await self._begin_external_send(
+                    user_id, vacancy_id, "vacancy_card", claim_id
+                )
+            except CardLimitReached:
+                if reserved:
+                    await self._entitlements.release_failed_delivery(
+                        user_id, vacancy_id
+                    )
                 await self._mark_failure(
                     user_id,
                     vacancy_id,
                     "vacancy_card",
                     claim_id,
-                    "delivery_reconcile_failed",
-                    retryable=True,
+                    "identity_conflict",
+                    retryable=False,
                 )
-            else:
+                return False
+            except NotificationClaimLost:
+                return False
+            except Exception:
                 await self._mark_uncertain(
-                    user_id, vacancy_id, "vacancy_card", claim_id
+                    user_id,
+                    vacancy_id,
+                    "vacancy_card",
+                    claim_id,
                 )
-            return False
+                return False
 
-        try:
-            await self._mark_sent(
-                user_id, vacancy_id, message_id, "vacancy_card", claim_id
+            try:
+                delivery = await self._telegram.send_vacancy_card(
+                    telegram_id, card
+                )
+            except Exception:
+                await self._mark_uncertain(
+                    user_id,
+                    vacancy_id,
+                    "vacancy_card",
+                    claim_id,
+                )
+                return False
+            try:
+                message_id = self._positive_message_id(
+                    delivery, telegram_id
+                )
+                await self._store_delivery_evidence(
+                    user_id,
+                    vacancy_id,
+                    message_id,
+                    claim_id=claim_id,
+                )
+                evidence_stored = True
+                await self._entitlements.record_card_delivery(
+                    user_id,
+                    vacancy_id,
+                    message_id,
+                    connection=boundary_connection,
+                )
+            except NotificationClaimLost:
+                return False
+            except Exception:
+                if evidence_stored:
+                    await self._mark_failure(
+                        user_id,
+                        vacancy_id,
+                        "vacancy_card",
+                        claim_id,
+                        "delivery_reconcile_failed",
+                        retryable=True,
+                    )
+                else:
+                    await self._mark_uncertain(
+                        user_id,
+                        vacancy_id,
+                        "vacancy_card",
+                        claim_id,
+                    )
+                return False
+
+            try:
+                await self._mark_sent(
+                    user_id,
+                    vacancy_id,
+                    message_id,
+                    "vacancy_card",
+                    claim_id,
+                )
+            except NotificationClaimLost:
+                return False
+            return True
+
+    async def _external_identity_lock_keys(self, user_id):
+        async with self._session_factory() as session:
+            snapshot = (
+                await session.execute(
+                    select(
+                        User.telegram_id,
+                        HHAccount.hh_identity_hash,
+                    )
+                    .outerjoin(HHAccount, HHAccount.user_id == User.id)
+                    .where(User.id == user_id)
+                )
+            ).one_or_none()
+        if snapshot is None:
+            return ()
+        values = {int(snapshot.telegram_id)}
+        if snapshot.hh_identity_hash is not None:
+            values.add(int(snapshot.hh_identity_hash[:16], 16))
+        return tuple(
+            sorted(
+                value if value < 2**63 else value - 2**64
+                for value in values
             )
-        except NotificationClaimLost:
-            return False
-        return True
+        )
 
     async def deliver_notification(self, user_id, notification_id):
         """Route a durable notification by its owner-bound internal UUID."""
@@ -761,6 +853,19 @@ class NotificationService:
     ):
         async with self._session_factory() as session:
             async with session.begin():
+                if kind == "vacancy_card":
+                    user = await session.scalar(
+                        select(User)
+                        .where(User.id == user_id)
+                        .with_for_update()
+                    )
+                    if (
+                        user is None
+                        or user.identity_conflicted_at is not None
+                    ):
+                        raise CardLimitReached(
+                            "identity conflict requires manual review"
+                        )
                 notification = await session.scalar(
                     select(Notification)
                     .where(

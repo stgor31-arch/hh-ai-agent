@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from urllib.parse import quote
 
 from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.exc import DBAPIError
 
 from app.enums import HHAccountState, HHAuthorizationStatus, UserState
 from app.hh_auth_markers import (
@@ -36,6 +37,10 @@ from app.security import (
     hh_account_identity_fingerprints,
     hash_token,
 )
+from app.services.advisory_locks import (
+    external_user_lock_key,
+    hold_identity_quarantine_boundary,
+)
 from app.services.hh_display import (
     DisplayOrchestrator,
     DisplaySessionHandle,
@@ -49,6 +54,8 @@ MAX_STORAGE_STATE_BYTES = 1024 * 1024
 HH_HOME_URL = "https://hh.ru/"
 HH_STORAGE_PURPOSE = "hh-storage-state-v1"
 _GLOBAL_AUTH_LOCK = 0x484841555448
+_QUARANTINE_ATTEMPTS = 3
+_RETRYABLE_TRANSACTION_SQLSTATES = frozenset(("40001", "40P01"))
 
 HH_AUTH_ALLOWED_USER_STATES = (
     UserState.HH_PENDING,
@@ -273,6 +280,37 @@ def _identity_advisory_keys(candidate_pairs):
     )
 
 
+def _retryable_transaction_error(error):
+    if not isinstance(error, DBAPIError):
+        return False
+    pending = [error, getattr(error, "orig", None)]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        sqlstate = (
+            getattr(current, "sqlstate", None)
+            or getattr(current, "pgcode", None)
+        )
+        if sqlstate in _RETRYABLE_TRANSACTION_SQLSTATES:
+            return True
+        pending.extend(
+            (
+                getattr(current, "__cause__", None),
+                getattr(current, "__context__", None),
+            )
+        )
+    return False
+
+
+def _quarantine_retry_delay(attempt):
+    base = 0.025 * (2**attempt)
+    jitter = secrets.randbelow(26) / 1000
+    return min(0.5, base + jitter)
+
+
 async def _stable_hh_account_identity(page) -> str:
     """Read only an account-scoped identifier from positive authenticated UI."""
 
@@ -459,11 +497,21 @@ class HHSessions:
 
     @staticmethod
     async def _select_identity_fingerprint(
-        session, user, identity, *, required_account_generation=None
+        session,
+        user,
+        identity,
+        *,
+        required_account_generation=None,
+        fingerprints=None,
+        identity_locks_held=False,
     ):
         """Lock all retained candidates and reconcile every durable owner."""
 
-        fingerprints = hh_account_identity_fingerprints(identity)
+        fingerprints = (
+            hh_account_identity_fingerprints(identity)
+            if fingerprints is None
+            else tuple(fingerprints)
+        )
         by_pair = {
             (fingerprint.version, fingerprint.digest): fingerprint
             for fingerprint in fingerprints
@@ -472,10 +520,11 @@ class HHSessions:
             raise HHAuthenticationIncomplete(
                 "manual identity review is required"
             )
-        for advisory_key in _identity_advisory_keys(by_pair):
-            await session.execute(
-                select(func.pg_advisory_xact_lock(advisory_key))
-            )
+        if not identity_locks_held:
+            for advisory_key in _identity_advisory_keys(by_pair):
+                await session.execute(
+                    select(func.pg_advisory_xact_lock(advisory_key))
+                )
 
         account = await session.scalar(
             select(HHAccount)
@@ -628,19 +677,79 @@ class HHSessions:
 
         if not isinstance(conflict, _HHIdentityConflictDetected):
             raise TypeError("conflict must be an identity conflict signal")
-        for _ in range(3):
+        for attempt in range(_QUARANTINE_ATTEMPTS):
             try:
                 affected_user_ids = (
                     await self._quarantine_identity_conflict_once(conflict)
                 )
                 break
-            except _HHIdentityQuarantineRetry:
-                continue
+            except Exception as exc:
+                retryable = isinstance(
+                    exc, _HHIdentityQuarantineRetry
+                ) or _retryable_transaction_error(exc)
+                if not retryable:
+                    raise
+                if attempt + 1 >= _QUARANTINE_ATTEMPTS:
+                    raise HHAuthenticationIncomplete(
+                        "manual identity review is required"
+                    ) from exc
+                await asyncio.sleep(_quarantine_retry_delay(attempt))
         else:
-            raise RuntimeError("identity conflict quarantine did not stabilize")
+            raise HHAuthenticationIncomplete(
+                "manual identity review is required"
+            )
         for affected_user_id in affected_user_ids:
             await self._close_interactive_logins(affected_user_id)
         return affected_user_ids
+
+    async def _discover_identity_conflict_users(
+        self,
+        conflict,
+        account_pair_conditions,
+        trial_pair_conditions,
+    ):
+        async with self._session_factory() as session:
+            candidate_account_user_ids = set(
+                await session.scalars(
+                    select(HHAccount.user_id).where(
+                        or_(*account_pair_conditions)
+                    )
+                )
+            )
+            candidate_trial_bindings = list(
+                (
+                    await session.execute(
+                        select(
+                            TrialIdentity.user_id,
+                            TrialIdentity.telegram_id,
+                        ).where(or_(*trial_pair_conditions))
+                    )
+                ).all()
+            )
+            candidate_user_ids = {
+                conflict.user_id,
+                *candidate_account_user_ids,
+                *(
+                    user_id
+                    for user_id, _ in candidate_trial_bindings
+                    if user_id is not None
+                ),
+            }
+            candidate_telegram_ids = {
+                telegram_id
+                for _, telegram_id in candidate_trial_bindings
+            }
+            if candidate_telegram_ids:
+                candidate_user_ids.update(
+                    await session.scalars(
+                        select(User.id).where(
+                            User.telegram_id.in_(
+                                tuple(candidate_telegram_ids)
+                            )
+                        )
+                    )
+                )
+            return candidate_user_ids
 
     async def _quarantine_identity_conflict_once(self, conflict):
         candidate_pairs = conflict.candidate_pairs
@@ -658,151 +767,24 @@ class HHSessions:
             & (TrialIdentity.hh_identity_hash == identity_hash)
             for version, identity_hash in candidate_pairs
         ]
-        async with self._session_factory() as session:
-            async with session.begin():
-                candidate_account_user_ids = set(
-                    await session.scalars(
-                        select(HHAccount.user_id).where(
-                            or_(*account_pair_conditions)
-                        )
-                    )
-                )
-                candidate_trial_bindings = list(
-                    (
-                        await session.execute(
-                            select(
-                                TrialIdentity.user_id,
-                                TrialIdentity.telegram_id,
-                            ).where(or_(*trial_pair_conditions))
-                        )
-                    ).all()
-                )
-                candidate_user_ids = {
-                    conflict.user_id,
-                    *candidate_account_user_ids,
-                    *(
-                        user_id
-                        for user_id, _ in candidate_trial_bindings
-                        if user_id is not None
-                    ),
-                }
-                candidate_telegram_ids = {
-                    telegram_id
-                    for _, telegram_id in candidate_trial_bindings
-                }
-                if candidate_telegram_ids:
-                    candidate_user_ids.update(
-                        await session.scalars(
-                            select(User.id).where(
-                                User.telegram_id.in_(
-                                    tuple(candidate_telegram_ids)
-                                )
-                            )
-                        )
-                    )
-                affected_users = list(
-                    await session.scalars(
-                        select(User)
-                        .where(User.id.in_(tuple(candidate_user_ids)))
-                        .order_by(User.id)
-                        .with_for_update()
-                    )
-                )
-                locked_user_ids = {
-                    affected_user.id for affected_user in affected_users
-                }
-                affected_telegram_ids = {
-                    affected_user.telegram_id
-                    for affected_user in affected_users
-                }
-                for advisory_key in _identity_advisory_keys(
-                    candidate_pairs
-                ):
-                    await session.execute(
-                        select(func.pg_advisory_xact_lock(advisory_key))
-                    )
-
-                affected_accounts = list(
-                    await session.scalars(
-                        select(HHAccount)
-                        .where(
-                            or_(
-                                HHAccount.user_id.in_(
-                                    tuple(locked_user_ids)
-                                ),
-                                *account_pair_conditions,
-                            )
-                        )
-                        .order_by(HHAccount.id)
-                        .with_for_update()
-                    )
-                )
-                affected_trials = list(
-                    await session.scalars(
-                        select(TrialIdentity)
-                        .where(
-                            or_(
-                                TrialIdentity.user_id.in_(
-                                    tuple(locked_user_ids)
-                                ),
-                                TrialIdentity.telegram_id.in_(
-                                    tuple(affected_telegram_ids)
-                                ),
-                                *trial_pair_conditions,
-                            )
-                        )
-                        .order_by(TrialIdentity.id)
-                        .with_for_update()
-                    )
-                )
-                discovered_user_ids = {
-                    account.user_id for account in affected_accounts
-                }
-                discovered_user_ids.update(
-                    trial.user_id
-                    for trial in affected_trials
-                    if trial.user_id is not None
-                )
-                if not discovered_user_ids.issubset(locked_user_ids):
-                    raise _HHIdentityQuarantineRetry()
-
-                now = await session.scalar(select(func.clock_timestamp()))
-                newly_conflicted_user_ids = []
-                for affected_user in affected_users:
-                    if affected_user.identity_conflicted_at is None:
-                        affected_user.identity_conflicted_at = now
-                        newly_conflicted_user_ids.append(affected_user.id)
-                for account in affected_accounts:
-                    account.identity_conflicted_at = (
-                        account.identity_conflicted_at or now
-                    )
-                    account.state = HHAccountState.REAUTH_REQUIRED
-                    account.last_error_code = "identity_conflict"
-                    account.captcha_detected_at = None
-                    account.encrypted_session = None
-                    account.session_expires_at = None
-                    account.session_generation = 0
-                    account.session_ciphertext_hash = None
-                for trial in affected_trials:
-                    trial.identity_conflicted_at = (
-                        trial.identity_conflicted_at or now
-                    )
-                if locked_user_ids:
-                    await session.execute(
-                        update(SearchProfile)
-                        .where(
-                            SearchProfile.user_id.in_(
-                                tuple(locked_user_ids)
-                            )
-                        )
-                        .values(is_active=False, next_run_at=None)
-                    )
+        candidate_user_ids = await self._discover_identity_conflict_users(
+            conflict,
+            account_pair_conditions,
+            trial_pair_conditions,
+        )
+        async with hold_identity_quarantine_boundary(
+            self._session_factory,
+            _identity_advisory_keys(candidate_pairs),
+            candidate_user_ids,
+        ) as connection:
+            async with self._session_factory(bind=connection) as session:
+                async with session.begin():
                     active_authorizations = list(
                         await session.scalars(
                             select(HHAuthorizationSession)
                             .where(
                                 HHAuthorizationSession.user_id.in_(
-                                    tuple(locked_user_ids)
+                                    tuple(candidate_user_ids)
                                 ),
                                 HHAuthorizationSession.status.in_(
                                     (
@@ -815,22 +797,121 @@ class HHSessions:
                             .with_for_update()
                         )
                     )
-                    for authorization in active_authorizations:
-                        authorization.status = HHAuthorizationStatus.REVOKED
-                        authorization.revoked_at = now
-                        if authorization.runtime_id:
-                            authorization.destroy_pending = True
-                            authorization.destroy_last_error = None
-                for affected_user_id in newly_conflicted_user_ids:
-                    session.add(
-                        AuditEvent(
-                            user_id=affected_user_id,
-                            actor_user_id=None,
-                            event_type="hh_identity_conflict_quarantined",
-                            entity_type="user",
-                            entity_id=affected_user_id,
+                    affected_users = list(
+                        await session.scalars(
+                            select(User)
+                            .where(User.id.in_(tuple(candidate_user_ids)))
+                            .order_by(User.id)
+                            .with_for_update()
                         )
                     )
+                    locked_user_ids = {
+                        affected_user.id for affected_user in affected_users
+                    }
+                    affected_telegram_ids = {
+                        affected_user.telegram_id
+                        for affected_user in affected_users
+                    }
+
+                    affected_accounts = list(
+                        await session.scalars(
+                            select(HHAccount)
+                            .where(
+                                or_(
+                                    HHAccount.user_id.in_(
+                                        tuple(locked_user_ids)
+                                    ),
+                                    *account_pair_conditions,
+                                )
+                            )
+                            .order_by(HHAccount.id)
+                            .with_for_update()
+                        )
+                    )
+                    affected_trials = list(
+                        await session.scalars(
+                            select(TrialIdentity)
+                            .where(
+                                or_(
+                                    TrialIdentity.user_id.in_(
+                                        tuple(locked_user_ids)
+                                    ),
+                                    TrialIdentity.telegram_id.in_(
+                                        tuple(affected_telegram_ids)
+                                    ),
+                                    *trial_pair_conditions,
+                                )
+                            )
+                            .order_by(TrialIdentity.id)
+                            .with_for_update()
+                        )
+                    )
+                    discovered_user_ids = {
+                        account.user_id for account in affected_accounts
+                    }
+                    discovered_user_ids.update(
+                        trial.user_id
+                        for trial in affected_trials
+                        if trial.user_id is not None
+                    )
+                    if not discovered_user_ids.issubset(locked_user_ids):
+                        raise _HHIdentityQuarantineRetry()
+
+                    now = await session.scalar(
+                        select(func.clock_timestamp())
+                    )
+                    newly_conflicted_user_ids = []
+                    for affected_user in affected_users:
+                        if affected_user.identity_conflicted_at is None:
+                            affected_user.identity_conflicted_at = now
+                            newly_conflicted_user_ids.append(
+                                affected_user.id
+                            )
+                    for account in affected_accounts:
+                        account.identity_conflicted_at = (
+                            account.identity_conflicted_at or now
+                        )
+                        account.state = HHAccountState.REAUTH_REQUIRED
+                        account.last_error_code = "identity_conflict"
+                        account.captcha_detected_at = None
+                        account.encrypted_session = None
+                        account.session_expires_at = None
+                        account.session_generation = 0
+                        account.session_ciphertext_hash = None
+                    for trial in affected_trials:
+                        trial.identity_conflicted_at = (
+                            trial.identity_conflicted_at or now
+                        )
+                    if locked_user_ids:
+                        await session.execute(
+                            update(SearchProfile)
+                            .where(
+                                SearchProfile.user_id.in_(
+                                    tuple(locked_user_ids)
+                                )
+                            )
+                            .values(is_active=False, next_run_at=None)
+                        )
+                        for authorization in active_authorizations:
+                            authorization.status = (
+                                HHAuthorizationStatus.REVOKED
+                            )
+                            authorization.revoked_at = now
+                            if authorization.runtime_id:
+                                authorization.destroy_pending = True
+                                authorization.destroy_last_error = None
+                    for affected_user_id in newly_conflicted_user_ids:
+                        session.add(
+                            AuditEvent(
+                                user_id=affected_user_id,
+                                actor_user_id=None,
+                                event_type=(
+                                    "hh_identity_conflict_quarantined"
+                                ),
+                                entity_type="user",
+                                entity_id=affected_user_id,
+                            )
+                        )
         return tuple(sorted(locked_user_ids))
 
     async def save_verified_storage_state(
@@ -862,12 +943,33 @@ class HHSessions:
             if account_identity is not None
             else None
         )
+        fingerprints = (
+            hh_account_identity_fingerprints(normalized_identity)
+            if normalized_identity is not None
+            else ()
+        )
         encrypted = encrypt_bytes(
             user_id, serialized, purpose=HH_STORAGE_PURPOSE
         )
         ciphertext_hash = hash_token(encrypted)
         async with self._session_factory() as session:
             async with session.begin():
+                for advisory_key in _identity_advisory_keys(
+                    (
+                        (fingerprint.version, fingerprint.digest)
+                        for fingerprint in fingerprints
+                    )
+                ):
+                    await session.execute(
+                        select(func.pg_advisory_xact_lock(advisory_key))
+                    )
+                await session.execute(
+                    select(
+                        func.pg_advisory_xact_lock(
+                            external_user_lock_key(user_id)
+                        )
+                    )
+                )
                 user = await session.scalar(
                     select(User).where(User.id == user_id).with_for_update()
                 )
@@ -877,7 +979,11 @@ class HHSessions:
                 if normalized_identity is not None:
                     account, fingerprint = (
                         await self._select_identity_fingerprint(
-                            session, user, normalized_identity
+                            session,
+                            user,
+                            normalized_identity,
+                            fingerprints=fingerprints,
+                            identity_locks_held=True,
                         )
                     )
                 else:
@@ -1133,6 +1239,13 @@ class HHSessions:
         async with self._session_factory() as session:
             async with session.begin():
                 await session.execute(select(func.pg_advisory_xact_lock(_GLOBAL_AUTH_LOCK)))
+                await session.execute(
+                    select(
+                        func.pg_advisory_xact_lock(
+                            external_user_lock_key(user_id)
+                        )
+                    )
+                )
                 user = await session.scalar(
                     select(User).where(User.id == user_id).with_for_update()
                 )
@@ -1212,6 +1325,13 @@ class HHSessions:
         accepted = False
         async with self._session_factory() as session:
             async with session.begin():
+                await session.execute(
+                    select(
+                        func.pg_advisory_xact_lock(
+                            external_user_lock_key(user_id)
+                        )
+                    )
+                )
                 authorization = await session.scalar(
                     select(HHAuthorizationSession)
                     .where(HHAuthorizationSession.id == authorization_id)
@@ -1312,6 +1432,9 @@ class HHSessions:
             normalized_identity = _normalized_hh_account_identity(
                 snapshot.account_identity
             )
+            fingerprints = hh_account_identity_fingerprints(
+                normalized_identity
+            )
             encrypted = encrypt_bytes(
                 user_id, serialized, purpose=HH_STORAGE_PURPOSE
             )
@@ -1319,6 +1442,24 @@ class HHSessions:
             saved = False
             async with self._session_factory() as session:
                 async with session.begin():
+                    for advisory_key in _identity_advisory_keys(
+                        (
+                            (fingerprint.version, fingerprint.digest)
+                            for fingerprint in fingerprints
+                        )
+                    ):
+                        await session.execute(
+                            select(
+                                func.pg_advisory_xact_lock(advisory_key)
+                            )
+                        )
+                    await session.execute(
+                        select(
+                            func.pg_advisory_xact_lock(
+                                external_user_lock_key(user_id)
+                            )
+                        )
+                    )
                     authorization = await session.scalar(
                         select(HHAuthorizationSession)
                         .where(HHAuthorizationSession.id == authorization_id)
@@ -1343,6 +1484,8 @@ class HHSessions:
                                 user,
                                 normalized_identity,
                                 required_account_generation=generation,
+                                fingerprints=fingerprints,
+                                identity_locks_held=True,
                             )
                         )
                     else:
@@ -1434,6 +1577,13 @@ class HHSessions:
     ):
         async with self._session_factory() as session:
             async with session.begin():
+                await session.execute(
+                    select(
+                        func.pg_advisory_xact_lock(
+                            external_user_lock_key(user_id)
+                        )
+                    )
+                )
                 authorization = await session.scalar(
                     select(HHAuthorizationSession)
                     .where(
@@ -1567,6 +1717,29 @@ class HHSessions:
         runtime_ids = []
         async with self._session_factory() as session:
             async with session.begin():
+                await session.execute(
+                    select(
+                        func.pg_advisory_xact_lock(
+                            external_user_lock_key(user_id)
+                        )
+                    )
+                )
+                active_authorizations = list(
+                    await session.scalars(
+                        select(HHAuthorizationSession)
+                        .where(
+                            HHAuthorizationSession.user_id == user_id,
+                            HHAuthorizationSession.status.in_(
+                                (
+                                    HHAuthorizationStatus.PENDING,
+                                    HHAuthorizationStatus.ACTIVE,
+                                )
+                            ),
+                        )
+                        .order_by(HHAuthorizationSession.id)
+                        .with_for_update()
+                    )
+                )
                 user = await session.scalar(
                     select(User).where(User.id == user_id).with_for_update()
                 )
@@ -1599,21 +1772,6 @@ class HHSessions:
                     .where(SearchProfile.user_id == user_id)
                     .values(is_active=False, next_run_at=None)
                 )
-                active_authorizations = list(
-                    await session.scalars(
-                        select(HHAuthorizationSession)
-                        .where(
-                            HHAuthorizationSession.user_id == user_id,
-                            HHAuthorizationSession.status.in_(
-                                (
-                                    HHAuthorizationStatus.PENDING,
-                                    HHAuthorizationStatus.ACTIVE,
-                                )
-                            ),
-                        )
-                        .with_for_update()
-                    )
-                )
                 now = await session.scalar(select(func.clock_timestamp()))
                 for authorization in active_authorizations:
                     authorization.status = HHAuthorizationStatus.REVOKED
@@ -1640,6 +1798,29 @@ class HHSessions:
         runtime_ids = []
         async with self._session_factory() as session:
             async with session.begin():
+                await session.execute(
+                    select(
+                        func.pg_advisory_xact_lock(
+                            external_user_lock_key(user_id)
+                        )
+                    )
+                )
+                authorizations = list(
+                    await session.scalars(
+                        select(HHAuthorizationSession)
+                        .where(
+                            HHAuthorizationSession.user_id == user_id,
+                            HHAuthorizationSession.status.in_(
+                                (
+                                    HHAuthorizationStatus.PENDING,
+                                    HHAuthorizationStatus.ACTIVE,
+                                )
+                            ),
+                        )
+                        .order_by(HHAuthorizationSession.id)
+                        .with_for_update()
+                    )
+                )
                 user = await session.scalar(
                     select(User).where(User.id == user_id).with_for_update()
                 )
@@ -1658,21 +1839,6 @@ class HHSessions:
                     account.session_expires_at = None
                     account.session_generation = 0
                     account.session_ciphertext_hash = None
-                authorizations = list(
-                    await session.scalars(
-                        select(HHAuthorizationSession)
-                        .where(
-                            HHAuthorizationSession.user_id == user_id,
-                            HHAuthorizationSession.status.in_(
-                                (
-                                    HHAuthorizationStatus.PENDING,
-                                    HHAuthorizationStatus.ACTIVE,
-                                )
-                            ),
-                        )
-                        .with_for_update()
-                    )
-                )
                 now = await session.scalar(select(func.clock_timestamp()))
                 for authorization in authorizations:
                     authorization.status = HHAuthorizationStatus.REVOKED
