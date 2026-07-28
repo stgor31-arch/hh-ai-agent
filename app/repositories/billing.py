@@ -184,8 +184,8 @@ class BillingRepository:
         user_id = internal_user_id(user_id)
         async with hold_user_external_boundary(
             self._session_factory, user_id
-        ):
-            yield
+        ) as connection:
+            yield connection
 
     async def quote_renewal(
         self,
@@ -370,7 +370,9 @@ class BillingRepository:
                 quote.pre_checkout_accepted_at = now
                 return self._public_quote(quote, invoice_payload)
 
-    async def apply_payment(self, payment_event) -> PaymentOutcome:
+    async def apply_payment(
+        self, payment_event, *, connection=None
+    ) -> PaymentOutcome:
         event = self._validated_event(payment_event)
         if event.provider != PaymentProvider.TELEGRAM_STARS:
             raise PaymentValidationError(
@@ -382,7 +384,8 @@ class BillingRepository:
                 _payment_lock_key(event.provider, event.charge_id),
             }
         )
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 for key in keys:
                     await session.execute(select(func.pg_advisory_xact_lock(key)))
@@ -791,7 +794,7 @@ class BillingRepository:
                 return payment
 
     async def confirm_compensated_stars_refund(
-        self, payment_event
+        self, payment_event, *, connection=None
     ) -> Payment:
         """Confirm the provider refund for a charge that granted no period."""
 
@@ -800,7 +803,8 @@ class BillingRepository:
             raise PaymentValidationError(
                 "compensated payment is only available for Telegram Stars"
             )
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 await session.execute(
                     select(
@@ -859,14 +863,15 @@ class BillingRepository:
                 return payment
 
     async def begin_refund(
-        self, user_id, provider, charge_id
+        self, user_id, provider, charge_id, *, connection=None
     ) -> RefundTarget:
         """Persist a retryable intent before crossing the provider boundary."""
 
         user_id = internal_user_id(user_id)
         provider = _provider(provider)
         charge_id = _required_text(charge_id, "charge ID")
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 await session.execute(
                     select(
@@ -939,7 +944,7 @@ class BillingRepository:
                 )
 
     async def validate_refunded_stars_payment(
-        self, payment_event
+        self, payment_event, *, connection=None
     ) -> Payment:
         """Validate Telegram refund update evidence without mutating entitlement."""
 
@@ -948,33 +953,38 @@ class BillingRepository:
             raise PaymentValidationError(
                 "refunded payment evidence must come from Telegram Stars"
             )
-        async with self._session_factory() as session:
-            payment = await session.scalar(
-                select(Payment).where(
-                    Payment.user_id == event.user_id,
-                    Payment.provider == event.provider,
-                    Payment.provider_charge_id == event.charge_id,
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
+            async with session.begin():
+                payment = await session.scalar(
+                    select(Payment).where(
+                        Payment.user_id == event.user_id,
+                        Payment.provider == event.provider,
+                        Payment.provider_charge_id == event.charge_id,
+                    )
                 )
-            )
-            if payment is None:
-                raise PaymentValidationError(
-                    "refunded payment charge is unavailable"
-                )
-            self._validate_duplicate(payment, event)
-            if payment.status not in (
-                PaymentState.PAID,
-                PaymentState.REFUND_PENDING,
-                PaymentState.REFUNDED,
-            ):
-                raise PaymentValidationError(
-                    "payment is not eligible for refund reconciliation"
-                )
-            return payment
+                if payment is None:
+                    raise PaymentValidationError(
+                        "refunded payment charge is unavailable"
+                    )
+                self._validate_duplicate(payment, event)
+                if payment.status not in (
+                    PaymentState.PAID,
+                    PaymentState.REFUND_PENDING,
+                    PaymentState.REFUNDED,
+                ):
+                    raise PaymentValidationError(
+                        "payment is not eligible for refund reconciliation"
+                    )
+                return payment
 
-    async def apply_refund(self, provider, charge_id) -> Subscription:
+    async def apply_refund(
+        self, provider, charge_id, *, connection=None
+    ) -> Subscription:
         provider = _provider(provider)
         charge_id = _required_text(charge_id, "charge ID")
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 await session.execute(
                     select(

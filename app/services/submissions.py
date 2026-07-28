@@ -106,8 +106,8 @@ class SubmissionService:
         user_id = internal_user_id(user_id)
         async with hold_user_external_boundary(
             self._session_factory, user_id
-        ):
-            yield
+        ) as connection:
+            yield connection
 
     async def approve_vacancy(
         self, user_id, vacancy_id, callback_id=None
@@ -359,10 +359,11 @@ class SubmissionService:
             letter_text=letter,
         )
 
-    async def recheck_claim_entitlement(self, claim):
+    async def recheck_claim_entitlement(self, claim, *, connection=None):
         """Use PostgreSQL time immediately before the irreversible HH action."""
 
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 _, vacancy, now = await self._claimed_rows(session, claim)
                 return await self._vacancy_entitled(
@@ -386,9 +387,12 @@ class SubmissionService:
                 vacancy.state = VacancyState.APPROVED
         return True
 
-    async def complete_submission(self, claim, evidence):
+    async def complete_submission(
+        self, claim, evidence, *, connection=None
+    ):
         payload = self._positive_evidence(evidence)
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 attempt, vacancy, now = await self._claimed_rows(session, claim)
                 attempt.state = SubmissionState.SUBMITTED
@@ -433,6 +437,7 @@ class SubmissionService:
         failure_code,
         *,
         retry_classification="terminal",
+        connection=None,
     ):
         if (
             not isinstance(failure_code, str)
@@ -441,7 +446,8 @@ class SubmissionService:
             raise ValueError("failure_code is invalid")
         if retry_classification not in _RETRY_CLASSIFICATIONS:
             raise ValueError("retry_classification is invalid")
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 attempt, vacancy, now = await self._claimed_rows(session, claim)
                 attempt.state = SubmissionState.FAILED

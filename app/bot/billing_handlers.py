@@ -138,8 +138,12 @@ class StarsBillingController:
             telegram_user_id=telegram_id,
             bot_id=bot.id,
         )
-        async with self._billing.hold_refund_boundary(user_id):
-            outcome = await self._billing.apply_payment(event)
+        async with self._billing.hold_refund_boundary(
+            user_id
+        ) as connection:
+            outcome = await self._billing.apply_payment(
+                event, connection=connection
+            )
             if (
                 outcome.compensated
                 and outcome.status == PaymentState.REFUND_PENDING
@@ -161,7 +165,7 @@ class StarsBillingController:
                     )
                 payment = (
                     await self._billing.confirm_compensated_stars_refund(
-                        event
+                        event, connection=connection
                     )
                 )
                 return PaymentOutcome(
@@ -187,22 +191,31 @@ class StarsBillingController:
             telegram_user_id=telegram_id,
             bot_id=bot.id,
         )
-        async with self._billing.hold_refund_boundary(user_id):
+        async with self._billing.hold_refund_boundary(
+            user_id
+        ) as connection:
             payment = await self._billing.validate_refunded_stars_payment(
-                event
+                event, connection=connection
             )
             if payment.subscription_id is None:
                 return await self._billing.confirm_compensated_stars_refund(
-                    event
+                    event, connection=connection
                 )
             return await self._billing.apply_refund(
-                PaymentProvider.TELEGRAM_STARS, event.charge_id
+                PaymentProvider.TELEGRAM_STARS,
+                event.charge_id,
+                connection=connection,
             )
 
     async def refund_stars_payment(self, user_id, charge_id, bot):
-        async with self._billing.hold_refund_boundary(user_id):
+        async with self._billing.hold_refund_boundary(
+            user_id
+        ) as connection:
             target = await self._billing.begin_refund(
-                user_id, PaymentProvider.TELEGRAM_STARS, charge_id
+                user_id,
+                PaymentProvider.TELEGRAM_STARS,
+                charge_id,
+                connection=connection,
             )
             if target.status != PaymentState.REFUNDED:
                 try:
@@ -221,7 +234,9 @@ class StarsBillingController:
                         "Telegram did not confirm the Stars refund"
                     )
             return await self._billing.apply_refund(
-                PaymentProvider.TELEGRAM_STARS, target.charge_id
+                PaymentProvider.TELEGRAM_STARS,
+                target.charge_id,
+                connection=connection,
             )
 
 

@@ -196,10 +196,13 @@ class EntitlementService:
                 vacancy.delivery_entitlement_kind = kind
                 return True
 
-    async def release_failed_delivery(self, user_id, vacancy_id):
+    async def release_failed_delivery(
+        self, user_id, vacancy_id, *, connection=None
+    ):
         user_id = internal_user_id(user_id)
         vacancy_id = _internal_vacancy_id(vacancy_id)
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 vacancy = await session.scalar(
                     select(Vacancy)

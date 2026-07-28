@@ -15,6 +15,7 @@ from app.enums import (
     EntitlementKind,
     HHAccountState,
     NotificationState,
+    PaymentState,
     SubmissionState,
     SubscriptionState,
     UserState,
@@ -25,6 +26,7 @@ from app.models import (
     Base,
     HHAccount,
     Notification,
+    Payment,
     Resume,
     ResumeSummaryProposal,
     ResumeSummaryVersion,
@@ -124,6 +126,65 @@ async def submission_database(monkeypatch):
         async with bootstrap.begin() as connection:
             await connection.execute(text('DROP SCHEMA "%s" CASCADE' % schema))
         await bootstrap.dispose()
+
+
+@pytest_asyncio.fixture
+async def tiny_pool_submission_database(monkeypatch):
+    schema = "task10_tiny_pool_%s" % uuid.uuid4().hex
+    bootstrap = create_async_engine(_test_database_url())
+    async with bootstrap.begin() as connection:
+        await connection.execute(text('CREATE SCHEMA "%s"' % schema))
+    engine = create_async_engine(
+        _test_database_url(),
+        connect_args={"server_settings": {"search_path": schema}},
+        pool_size=2,
+        max_overflow=0,
+        pool_timeout=5,
+    )
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    key = base64.urlsafe_b64encode(b"t" * 32).decode().rstrip("=")
+    identity_key = base64.urlsafe_b64encode(b"i" * 32).decode().rstrip("=")
+    monkeypatch.setattr(
+        security,
+        "get_settings",
+        lambda: type(
+            "Settings",
+            (),
+            {
+                "session_encryption_keys": "v1:%s" % key,
+                "session_encryption_active_version": "v1",
+                "hh_identity_hmac_keys": "v1:%s" % identity_key,
+                "hh_identity_hmac_active_version": "v1",
+            },
+        )(),
+    )
+    try:
+        yield factory
+    finally:
+        await engine.dispose()
+        async with bootstrap.begin() as connection:
+            await connection.execute(text('DROP SCHEMA "%s" CASCADE' % schema))
+        await bootstrap.dispose()
+
+
+async def _wait_for_checked_out(factory, count):
+    pool = factory.kw["bind"].pool
+    for _ in range(100):
+        if pool.checkedout() == count:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(
+        "expected %s checked-out connections, got %s"
+        % (count, pool.checkedout())
+    )
+
+
+async def _same_user_contender(factory, user_id, entered, release):
+    async with hold_user_external_boundary(factory, user_id):
+        entered.set()
+        await release.wait()
 
 
 async def _seed_delivered(factory, suffix=1):
@@ -862,6 +923,232 @@ async def test_cancelled_submit_once_releases_shared_external_boundary(
 
     assert entered_before_cancel is False
     assert contender_entered.is_set()
+
+
+@pytest.mark.asyncio
+async def test_tiny_pool_refund_finishes_with_two_same_user_waiters(
+    tiny_pool_submission_database,
+):
+    factory = tiny_pool_submission_database
+    user_id, vacancy_id = await _seed_delivered(factory, 44)
+    billing, _ = await _seed_paid_submission(
+        factory,
+        user_id,
+        vacancy_id,
+        "tiny-pool-refund",
+    )
+
+    class PausingRefundBot:
+        def __init__(self):
+            self.provider_finished = asyncio.Event()
+            self.allow_completion = asyncio.Event()
+
+        async def refund_star_payment(self, **kwargs):
+            self.provider_finished.set()
+            await self.allow_completion.wait()
+            return True
+
+    bot = PausingRefundBot()
+    refund = asyncio.create_task(
+        StarsBillingController(billing).refund_stars_payment(
+            user_id,
+            "tiny-pool-refund",
+            bot,
+        )
+    )
+    await asyncio.wait_for(bot.provider_finished.wait(), timeout=2)
+
+    contenders_release = asyncio.Event()
+    contender_entered = (asyncio.Event(), asyncio.Event())
+    contenders = [
+        asyncio.create_task(
+            _same_user_contender(
+                factory,
+                user_id,
+                contender_entered[index],
+                contenders_release,
+            )
+        )
+        for index in range(2)
+    ]
+    await _wait_for_checked_out(factory, 2)
+    bot.allow_completion.set()
+    done, _ = await asyncio.wait({refund}, timeout=0.5)
+    completed_without_pool_starvation = refund in done
+
+    if not completed_without_pool_starvation:
+        refund.cancel()
+        await asyncio.gather(refund, return_exceptions=True)
+    contenders_release.set()
+    await asyncio.wait_for(asyncio.gather(*contenders), timeout=2)
+
+    assert completed_without_pool_starvation is True
+    async with factory() as session:
+        payment = await session.scalar(
+            select(Payment).where(
+                Payment.provider_charge_id == "tiny-pool-refund"
+            )
+        )
+        subscription = await session.get(
+            Subscription, payment.subscription_id
+        )
+    assert payment.status == PaymentState.REFUNDED
+    assert subscription.state == SubscriptionState.REFUNDED
+    assert factory.kw["bind"].pool.checkedout() == 0
+
+
+@pytest.mark.asyncio
+async def test_tiny_pool_submission_persists_evidence_before_waiters_enter(
+    tiny_pool_submission_database,
+):
+    factory = tiny_pool_submission_database
+    user_id, vacancy_id = await _seed_delivered(factory, 45)
+    _, service = await _seed_paid_submission(
+        factory,
+        user_id,
+        vacancy_id,
+        "tiny-pool-submission",
+    )
+
+    class PausingSubmission(FakeHHSubmission):
+        def __init__(self):
+            super().__init__(
+                HHSubmissionEvidence(
+                    evidence_type="success_marker",
+                    marker="vacancy-response-success",
+                    response_id="tiny-pool-response",
+                )
+            )
+            self.hh_finished = asyncio.Event()
+            self.allow_completion = asyncio.Event()
+
+        async def submit_once(self, material):
+            evidence = await super().submit_once(material)
+            self.hh_finished.set()
+            await self.allow_completion.wait()
+            return evidence
+
+    adapter = PausingSubmission()
+    worker = asyncio.create_task(
+        run_approved_submission(
+            {
+                "submission_service": service,
+                "submission_hh_sessions": HHSessions(
+                    factory,
+                    public_base_url="https://service.example",
+                ),
+                "submission_browser": FakeBrowser(),
+                "submission_adapter_factory": lambda context: adapter,
+                "submission_claim_seconds": 60,
+            },
+            user_id,
+            vacancy_id,
+        )
+    )
+    await asyncio.wait_for(adapter.hh_finished.wait(), timeout=2)
+
+    contenders_release = asyncio.Event()
+    contender_entered = (asyncio.Event(), asyncio.Event())
+    contenders = [
+        asyncio.create_task(
+            _same_user_contender(
+                factory,
+                user_id,
+                contender_entered[index],
+                contenders_release,
+            )
+        )
+        for index in range(2)
+    ]
+    await _wait_for_checked_out(factory, 2)
+    adapter.allow_completion.set()
+    done, _ = await asyncio.wait({worker}, timeout=0.5)
+    completed_without_pool_starvation = worker in done
+
+    if not completed_without_pool_starvation:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+    contenders_release.set()
+    await asyncio.wait_for(asyncio.gather(*contenders), timeout=2)
+
+    assert completed_without_pool_starvation is True
+    assert await worker is True
+    async with factory() as session:
+        attempt = await session.scalar(
+            select(SubmissionAttempt).where(
+                SubmissionAttempt.vacancy_id == vacancy_id
+            )
+        )
+        vacancy = await session.get(Vacancy, vacancy_id)
+    assert attempt.state == SubmissionState.SUBMITTED
+    assert attempt.hh_evidence["response_id"] == "tiny-pool-response"
+    assert vacancy.state == VacancyState.SUBMITTED
+    assert factory.kw["bind"].pool.checkedout() == 0
+
+
+@pytest.mark.asyncio
+async def test_tiny_pool_cancelled_holder_releases_lock_and_connections(
+    tiny_pool_submission_database,
+):
+    factory = tiny_pool_submission_database
+    user_id, vacancy_id = await _seed_delivered(factory, 46)
+    _, service = await _seed_paid_submission(
+        factory,
+        user_id,
+        vacancy_id,
+        "tiny-pool-cancel",
+    )
+
+    class CancelledSubmission(FakeHHSubmission):
+        def __init__(self):
+            super().__init__()
+            self.entered = asyncio.Event()
+
+        async def submit_once(self, material):
+            self.entered.set()
+            await asyncio.Event().wait()
+
+    adapter = CancelledSubmission()
+    worker = asyncio.create_task(
+        run_approved_submission(
+            {
+                "submission_service": service,
+                "submission_hh_sessions": HHSessions(
+                    factory,
+                    public_base_url="https://service.example",
+                ),
+                "submission_browser": FakeBrowser(),
+                "submission_adapter_factory": lambda context: adapter,
+                "submission_claim_seconds": 60,
+            },
+            user_id,
+            vacancy_id,
+        )
+    )
+    await asyncio.wait_for(adapter.entered.wait(), timeout=2)
+
+    contenders_release = asyncio.Event()
+    contender_entered = (asyncio.Event(), asyncio.Event())
+    contenders = [
+        asyncio.create_task(
+            _same_user_contender(
+                factory,
+                user_id,
+                contender_entered[index],
+                contenders_release,
+            )
+        )
+        for index in range(2)
+    ]
+    await _wait_for_checked_out(factory, 2)
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+
+    contenders_release.set()
+    await asyncio.wait_for(asyncio.gather(*contenders), timeout=2)
+    assert all(event.is_set() for event in contender_entered)
+    assert factory.kw["bind"].pool.checkedout() == 0
 
 
 @pytest.mark.asyncio
@@ -1607,8 +1894,8 @@ class CrashAfterTelegramEvidence:
     async def reserve_trial_card(self, *args):
         return await self.real.reserve_trial_card(*args)
 
-    async def release_failed_delivery(self, *args):
-        return await self.real.release_failed_delivery(*args)
+    async def release_failed_delivery(self, *args, **kwargs):
+        return await self.real.release_failed_delivery(*args, **kwargs)
 
     async def record_card_delivery(self, *args, **kwargs):
         if not self.failed:

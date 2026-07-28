@@ -65,14 +65,22 @@ async def run_approved_submission(ctx, user_id, vacancy_id):
         )
         adapter = ctx["submission_adapter_factory"](browser_context)
         if claim.recovery:
-            evidence = await adapter.check_success_evidence(material)
-            if evidence is None:
-                await service.fail_submission(
-                    claim,
-                    "submission_recovery_unconfirmed",
-                    retry_classification="manual_review",
+            async with service.hold_submission_boundary(
+                claim.user_id
+            ) as connection:
+                evidence = await adapter.check_success_evidence(material)
+                if evidence is None:
+                    await service.fail_submission(
+                        claim,
+                        "submission_recovery_unconfirmed",
+                        retry_classification="manual_review",
+                        connection=connection,
+                    )
+                    return False
+                await service.complete_submission(
+                    claim, evidence, connection=connection
                 )
-                return False
+                return True
         else:
             available = await adapter.recheck_available(material)
             if available is not True:
@@ -82,12 +90,17 @@ async def run_approved_submission(ctx, user_id, vacancy_id):
                     retry_classification="terminal",
                 )
                 return False
-            async with service.hold_submission_boundary(claim.user_id):
-                if not await service.recheck_claim_entitlement(claim):
+            async with service.hold_submission_boundary(
+                claim.user_id
+            ) as connection:
+                if not await service.recheck_claim_entitlement(
+                    claim, connection=connection
+                ):
                     await service.fail_submission(
                         claim,
                         "entitlement_expired",
                         retry_classification="terminal",
+                        connection=connection,
                     )
                     return False
                 evidence = await adapter.submit_once(material)
@@ -96,10 +109,13 @@ async def run_approved_submission(ctx, user_id, vacancy_id):
                         claim,
                         "submission_unconfirmed",
                         retry_classification="manual_review",
+                        connection=connection,
                     )
                     return False
-        await service.complete_submission(claim, evidence)
-        return True
+                await service.complete_submission(
+                    claim, evidence, connection=connection
+                )
+                return True
     except Exception as exc:
         # A stale/terminal claim may already have been resolved by the branch above.
         from app.services.submissions import SubmissionClaimLost

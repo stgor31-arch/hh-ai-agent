@@ -749,11 +749,15 @@ async def test_already_refunded_error_reconciles_crash_after_provider_success(
     class CrashOnceBilling(BillingRepository):
         crash = True
 
-        async def confirm_compensated_stars_refund(self, event):
+        async def confirm_compensated_stars_refund(
+            self, event, *, connection=None
+        ):
             if self.crash:
                 self.crash = False
                 raise RuntimeError("synthetic crash after provider success")
-            return await super().confirm_compensated_stars_refund(event)
+            return await super().confirm_compensated_stars_refund(
+                event, connection=connection
+            )
 
     billing = CrashOnceBilling(
         stars_database,
@@ -1227,20 +1231,31 @@ async def test_stars_refund_holds_user_external_boundary_through_provider_and_db
             assert supplied_user_id == user_id
             state["held"] = True
             try:
-                yield
+                yield "pinned-connection"
             finally:
                 state["held"] = False
 
-        async def begin_refund(self, supplied_user_id, provider, charge_id):
+        async def begin_refund(
+            self,
+            supplied_user_id,
+            provider,
+            charge_id,
+            *,
+            connection=None,
+        ):
             assert state["held"] is True
+            assert connection == "pinned-connection"
             return SimpleNamespace(
                 telegram_user_id=777,
                 charge_id=charge_id,
                 status=PaymentState.REFUND_PENDING,
             )
 
-        async def apply_refund(self, provider, charge_id):
+        async def apply_refund(
+            self, provider, charge_id, *, connection=None
+        ):
             assert state["held"] is True
+            assert connection == "pinned-connection"
             return "refunded"
 
     class BoundaryBot:

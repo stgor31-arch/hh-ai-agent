@@ -331,12 +331,18 @@ class NotificationService:
         ) as boundary_connection:
             try:
                 await self._begin_external_send(
-                    user_id, vacancy_id, "vacancy_card", claim_id
+                    user_id,
+                    vacancy_id,
+                    "vacancy_card",
+                    claim_id,
+                    connection=boundary_connection,
                 )
             except CardLimitReached:
                 if reserved:
                     await self._entitlements.release_failed_delivery(
-                        user_id, vacancy_id
+                        user_id,
+                        vacancy_id,
+                        connection=boundary_connection,
                     )
                 await self._mark_failure(
                     user_id,
@@ -345,6 +351,7 @@ class NotificationService:
                     claim_id,
                     "identity_conflict",
                     retryable=False,
+                    connection=boundary_connection,
                 )
                 return False
             except NotificationClaimLost:
@@ -355,6 +362,7 @@ class NotificationService:
                     vacancy_id,
                     "vacancy_card",
                     claim_id,
+                    connection=boundary_connection,
                 )
                 return False
 
@@ -368,6 +376,7 @@ class NotificationService:
                     vacancy_id,
                     "vacancy_card",
                     claim_id,
+                    connection=boundary_connection,
                 )
                 return False
             try:
@@ -379,6 +388,7 @@ class NotificationService:
                     vacancy_id,
                     message_id,
                     claim_id=claim_id,
+                    connection=boundary_connection,
                 )
                 evidence_stored = True
                 await self._entitlements.record_card_delivery(
@@ -398,6 +408,7 @@ class NotificationService:
                         claim_id,
                         "delivery_reconcile_failed",
                         retryable=True,
+                        connection=boundary_connection,
                     )
                 else:
                     await self._mark_uncertain(
@@ -405,6 +416,7 @@ class NotificationService:
                         vacancy_id,
                         "vacancy_card",
                         claim_id,
+                        connection=boundary_connection,
                     )
                 return False
 
@@ -415,6 +427,7 @@ class NotificationService:
                     message_id,
                     "vacancy_card",
                     claim_id,
+                    connection=boundary_connection,
                 )
             except NotificationClaimLost:
                 return False
@@ -569,8 +582,10 @@ class NotificationService:
         *,
         kind="vacancy_card",
         claim_id,
+        connection=None,
     ):
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 notification = await session.scalar(
                     select(Notification)
@@ -601,9 +616,17 @@ class NotificationService:
                 )
 
     async def _mark_sent(
-        self, user_id, vacancy_id, message_id, kind, claim_id
+        self,
+        user_id,
+        vacancy_id,
+        message_id,
+        kind,
+        claim_id,
+        *,
+        connection=None,
     ):
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 notification = await session.scalar(
                     select(Notification)
@@ -849,9 +872,10 @@ class NotificationService:
                 return claim_id, notification.telegram_message_id
 
     async def _begin_external_send(
-        self, user_id, vacancy_id, kind, claim_id
+        self, user_id, vacancy_id, kind, claim_id, *, connection=None
     ):
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 if kind == "vacancy_card":
                     user = await session.scalar(
@@ -885,8 +909,17 @@ class NotificationService:
                 notification.next_attempt_at = None
         return True
 
-    async def _mark_uncertain(self, user_id, vacancy_id, kind, claim_id):
-        async with self._session_factory() as session:
+    async def _mark_uncertain(
+        self,
+        user_id,
+        vacancy_id,
+        kind,
+        claim_id,
+        *,
+        connection=None,
+    ):
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 notification = await session.scalar(
                     select(Notification)
@@ -916,8 +949,10 @@ class NotificationService:
         error_code,
         *,
         retryable,
+        connection=None,
     ):
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 notification = await session.scalar(
                     select(Notification)
