@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+from aiogram.methods import RefundStarPayment
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -16,9 +18,9 @@ from app.enums import PaymentProvider, PaymentState, SubscriptionState, UserStat
 from app.models import Base, BillingQuote, Payment, Subscription, User
 from app.repositories.billing import (
     BillingRepository,
-    ChargedWithoutEntitlement,
-    PaymentAlreadyRefunded,
+    CompensatingRefundPending,
 )
+from app.services.advisory_locks import hold_identity_quarantine_boundary
 
 
 LAUNCH_STARS = 37
@@ -113,6 +115,7 @@ class FakeMessage:
 
 class FakePreCheckout:
     def __init__(self, telegram_id, quote, **overrides):
+        self.id = overrides.get("query_id", "precheckout-%s" % uuid.uuid4())
         self.from_user = SimpleNamespace(id=telegram_id)
         self.currency = overrides.get("currency", quote.currency)
         self.total_amount = overrides.get("total_amount", quote.gross_amount)
@@ -155,7 +158,11 @@ async def test_native_invoice_uses_xtr_configured_amount_and_no_provider_token(
     assert invoice["prices"][0].amount == LAUNCH_STARS
     assert invoice["payload"] == quote.invoice_payload
     assert "provider_token" not in invoice
-    assert "~~700 ₽~~ 290 ₽" in invoice["description"]
+    assert invoice["start_parameter"]
+    assert "~~" not in invoice["description"]
+    assert "Обычная цена 700 ₽, цена запуска 290 ₽" in invoice["description"]
+    assert "Период:" not in invoice["description"]
+    assert "30 дней с момента активации" in invoice["description"]
     assert "%s XTR" % LAUNCH_STARS in invoice["description"]
 
 
@@ -204,6 +211,37 @@ async def test_pre_checkout_validation_never_activates_access(
     async with stars_database() as session:
         assert await session.scalar(select(func.count(Subscription.id))) == 0
         assert await session.scalar(select(func.count(Payment.id))) == 0
+
+
+@pytest.mark.asyncio
+async def test_pre_checkout_id_is_persisted_and_only_same_replay_is_accepted(
+    stars_database, user, billing
+):
+    bot = FakeBot()
+    controller = StarsBillingController(billing)
+    quote = await controller.send_invoice(
+        FakeMessage(user.telegram_id), user.id, bot
+    )
+    original = FakePreCheckout(
+        user.telegram_id, quote, query_id="telegram-precheckout-1"
+    )
+    replay = FakePreCheckout(
+        user.telegram_id, quote, query_id="telegram-precheckout-1"
+    )
+    second = FakePreCheckout(
+        user.telegram_id, quote, query_id="telegram-precheckout-2"
+    )
+
+    assert await controller.handle_pre_checkout(
+        original, user.id, bot
+    ) is True
+    assert await controller.handle_pre_checkout(replay, user.id, bot) is True
+    assert await controller.handle_pre_checkout(second, user.id, bot) is False
+
+    async with stars_database() as session:
+        row = await session.get(BillingQuote, quote.id)
+        assert row.pre_checkout_query_id == "telegram-precheckout-1"
+        assert row.pre_checkout_accepted_at is not None
 
 
 @pytest.mark.asyncio
@@ -351,11 +389,12 @@ async def test_successful_payment_is_the_only_stars_activation_boundary(
         successful_payment=_successful_payment(quote),
     )
 
-    subscription = await controller.handle_successful_payment(
+    outcome = await controller.handle_successful_payment(
         message, user.id, bot
     )
 
-    assert subscription.state == SubscriptionState.ACTIVE
+    assert outcome.status == PaymentState.PAID
+    assert outcome.subscription.state == SubscriptionState.ACTIVE
     async with stars_database() as session:
         assert await session.scalar(select(func.count(Subscription.id))) == 1
         payment = await session.scalar(select(Payment))
@@ -363,6 +402,116 @@ async def test_successful_payment_is_the_only_stars_activation_boundary(
         assert payment.provider_charge_id == "stars-success"
         assert payment.currency == "XTR"
         assert payment.gross_amount == LAUNCH_STARS
+
+
+@pytest.mark.asyncio
+async def test_two_distinct_charges_for_one_quote_record_and_refund_extra(
+    stars_database, user, billing
+):
+    invoice_bot = FakeBot()
+    controller = StarsBillingController(billing)
+    quote = await controller.send_invoice(
+        FakeMessage(user.telegram_id), user.id, invoice_bot
+    )
+    assert await controller.handle_pre_checkout(
+        FakePreCheckout(
+            user.telegram_id,
+            quote,
+            query_id="double-charge-precheckout",
+        ),
+        user.id,
+        invoice_bot,
+    ) is True
+    first = _successful_payment(quote, charge_id="double-charge-first")
+    second = _successful_payment(quote, charge_id="double-charge-extra")
+
+    active = await controller.handle_successful_payment(
+        FakeMessage(user.telegram_id, successful_payment=first),
+        user.id,
+        invoice_bot,
+    )
+    assert active.status == PaymentState.PAID
+
+    failed_refund_bot = FakeBot(refund_result=False)
+    with pytest.raises(ValueError):
+        await controller.handle_successful_payment(
+            FakeMessage(user.telegram_id, successful_payment=second),
+            user.id,
+            failed_refund_bot,
+        )
+
+    async with stars_database() as session:
+        payments = list(
+            await session.scalars(
+                select(Payment).order_by(Payment.provider_charge_id)
+            )
+        )
+        assert len(payments) == 2
+        extra = next(
+            row
+            for row in payments
+            if row.provider_charge_id == "double-charge-extra"
+        )
+        assert extra.subscription_id is None
+        assert extra.status == PaymentState.REFUND_PENDING
+        assert await session.scalar(select(func.count(Subscription.id))) == 1
+
+    retry_bot = FakeBot()
+    refunded = await controller.handle_successful_payment(
+        FakeMessage(user.telegram_id, successful_payment=second),
+        user.id,
+        retry_bot,
+    )
+
+    assert refunded.status == PaymentState.REFUNDED
+    assert retry_bot.refunds == [
+        {
+            "user_id": user.telegram_id,
+            "telegram_payment_charge_id": "double-charge-extra",
+        }
+    ]
+    async with stars_database() as session:
+        assert (
+            await session.scalar(
+                select(func.count(Payment.id)).where(
+                    Payment.quote_id == quote.id
+                )
+            )
+            == 2
+        )
+        assert await session.scalar(select(func.count(Subscription.id))) == 1
+
+
+@pytest.mark.asyncio
+async def test_successful_payment_replay_during_refund_pending_is_not_active(
+    user, billing
+):
+    bot = FakeBot()
+    controller = StarsBillingController(billing)
+    quote = await controller.send_invoice(
+        FakeMessage(user.telegram_id), user.id, bot
+    )
+    successful = _successful_payment(
+        quote, charge_id="pending-success-replay"
+    )
+    active = await controller.handle_successful_payment(
+        FakeMessage(user.telegram_id, successful_payment=successful),
+        user.id,
+        bot,
+    )
+    assert active.status == PaymentState.PAID
+    await billing.begin_refund(
+        user.id, PaymentProvider.STARS, "pending-success-replay"
+    )
+
+    pending = await controller.handle_successful_payment(
+        FakeMessage(user.telegram_id, successful_payment=successful),
+        user.id,
+        bot,
+    )
+
+    assert pending.status == PaymentState.REFUND_PENDING
+    assert pending.subscription is not None
 
 
 @pytest.mark.asyncio
@@ -410,9 +559,11 @@ async def test_launch_expiry_after_pre_checkout_is_refunded_and_audited(
         ),
     )
 
-    with pytest.raises(ValueError):
-        await controller.handle_successful_payment(message, user.id, bot)
+    outcome = await controller.handle_successful_payment(
+        message, user.id, bot
+    )
 
+    assert outcome.status == PaymentState.REFUNDED
     assert bot.refunds == [
         {
             "user_id": user.telegram_id,
@@ -455,18 +606,18 @@ async def test_expired_quote_after_valid_pre_checkout_is_compensated(
             database_now = await session.scalar(select(func.clock_timestamp()))
             row.expires_at = database_now - timedelta(seconds=1)
 
-    with pytest.raises(ChargedWithoutEntitlement):
-        await controller.handle_successful_payment(
-            FakeMessage(
-                user.telegram_id,
-                successful_payment=_successful_payment(
-                    quote, charge_id="expired-after-precheckout"
-                ),
+    outcome = await controller.handle_successful_payment(
+        FakeMessage(
+            user.telegram_id,
+            successful_payment=_successful_payment(
+                quote, charge_id="expired-after-precheckout"
             ),
-            user.id,
-            bot,
-        )
+        ),
+        user.id,
+        bot,
+    )
 
+    assert outcome.status == PaymentState.REFUNDED
     assert bot.refunds == [
         {
             "user_id": user.telegram_id,
@@ -526,13 +677,13 @@ async def test_post_pre_checkout_identity_quarantine_compensation_is_retryable(
         assert payment.subscription_id is None
 
     retry_bot = FakeBot()
-    with pytest.raises(ChargedWithoutEntitlement):
-        await controller.handle_successful_payment(
-            FakeMessage(user.telegram_id, successful_payment=successful),
-            user.id,
-            retry_bot,
-        )
+    outcome = await controller.handle_successful_payment(
+        FakeMessage(user.telegram_id, successful_payment=successful),
+        user.id,
+        retry_bot,
+    )
 
+    assert outcome.status == PaymentState.REFUNDED
     assert len(failed_bot.refunds) == 1
     assert len(retry_bot.refunds) == 1
     async with stars_database() as session:
@@ -545,6 +696,161 @@ async def test_post_pre_checkout_identity_quarantine_compensation_is_retryable(
         assert payment.status.value == "refunded"
         assert payment.subscription_id is None
         assert await session.scalar(select(func.count(Subscription.id))) == 0
+
+
+@pytest.mark.asyncio
+async def test_compensating_refund_network_error_stays_durably_pending(
+    stars_database, user, billing
+):
+    quote = await StarsBillingController(billing).send_invoice(
+        FakeMessage(user.telegram_id), user.id, FakeBot()
+    )
+    async with stars_database() as session:
+        async with session.begin():
+            row = await session.get(User, user.id)
+            row.identity_conflicted_at = await session.scalar(
+                select(func.clock_timestamp())
+            )
+
+    class NetworkErrorBot(FakeBot):
+        async def refund_star_payment(self, **kwargs):
+            self.refunds.append(kwargs)
+            raise TelegramNetworkError(
+                RefundStarPayment(**kwargs),
+                "synthetic uncertain network failure",
+            )
+
+    with pytest.raises(CompensatingRefundPending):
+        await StarsBillingController(billing).handle_successful_payment(
+            FakeMessage(
+                user.telegram_id,
+                successful_payment=_successful_payment(
+                    quote, charge_id="network-error-compensation"
+                ),
+            ),
+            user.id,
+            NetworkErrorBot(),
+        )
+
+    async with stars_database() as session:
+        payment = await session.scalar(
+            select(Payment).where(
+                Payment.provider_charge_id == "network-error-compensation"
+            )
+        )
+        assert payment.status == PaymentState.REFUND_PENDING
+        assert payment.subscription_id is None
+
+
+@pytest.mark.asyncio
+async def test_already_refunded_error_reconciles_crash_after_provider_success(
+    stars_database, user
+):
+    class CrashOnceBilling(BillingRepository):
+        crash = True
+
+        async def confirm_compensated_stars_refund(self, event):
+            if self.crash:
+                self.crash = False
+                raise RuntimeError("synthetic crash after provider success")
+            return await super().confirm_compensated_stars_refund(event)
+
+    billing = CrashOnceBilling(
+        stars_database,
+        subscription_price_stars=LAUNCH_STARS,
+        regular_price_stars=REGULAR_STARS,
+    )
+    quote = await StarsBillingController(billing).send_invoice(
+        FakeMessage(user.telegram_id), user.id, FakeBot()
+    )
+    async with stars_database() as session:
+        async with session.begin():
+            row = await session.get(User, user.id)
+            row.identity_conflicted_at = await session.scalar(
+                select(func.clock_timestamp())
+            )
+    successful = _successful_payment(
+        quote, charge_id="already-refunded-reconcile"
+    )
+
+    with pytest.raises(RuntimeError, match="synthetic crash"):
+        await StarsBillingController(billing).handle_successful_payment(
+            FakeMessage(user.telegram_id, successful_payment=successful),
+            user.id,
+            FakeBot(),
+        )
+
+    class AlreadyRefundedBot(FakeBot):
+        async def refund_star_payment(self, **kwargs):
+            self.refunds.append(kwargs)
+            raise TelegramBadRequest(
+                RefundStarPayment(**kwargs),
+                "Bad Request: CHARGE_ALREADY_REFUNDED",
+            )
+
+    outcome = await StarsBillingController(
+        billing
+    ).handle_successful_payment(
+        FakeMessage(user.telegram_id, successful_payment=successful),
+        user.id,
+        AlreadyRefundedBot(),
+    )
+
+    assert outcome.status == PaymentState.REFUNDED
+    async with stars_database() as session:
+        payment = await session.scalar(
+            select(Payment).where(
+                Payment.provider_charge_id == "already-refunded-reconcile"
+            )
+        )
+        assert payment.status == PaymentState.REFUNDED
+
+
+@pytest.mark.asyncio
+async def test_manual_refund_already_refunded_error_reconciles_pending_period(
+    stars_database, user, billing
+):
+    controller = StarsBillingController(billing)
+    quote = await controller.send_invoice(
+        FakeMessage(user.telegram_id), user.id, FakeBot()
+    )
+    outcome = await controller.handle_successful_payment(
+        FakeMessage(
+            user.telegram_id,
+            successful_payment=_successful_payment(
+                quote, charge_id="manual-already-refunded"
+            ),
+        ),
+        user.id,
+        FakeBot(),
+    )
+    await billing.begin_refund(
+        user.id,
+        PaymentProvider.STARS,
+        "manual-already-refunded",
+    )
+
+    class AlreadyRefundedBot(FakeBot):
+        async def refund_star_payment(self, **kwargs):
+            raise TelegramBadRequest(
+                RefundStarPayment(**kwargs),
+                "Bad Request: CHARGE_ALREADY_REFUNDED",
+            )
+
+    reconciled = await controller.refund_stars_payment(
+        user.id,
+        "manual-already-refunded",
+        AlreadyRefundedBot(),
+    )
+
+    assert reconciled.id == outcome.subscription.id
+    async with stars_database() as session:
+        payment = await session.scalar(
+            select(Payment).where(
+                Payment.provider_charge_id == "manual-already-refunded"
+            )
+        )
+        assert payment.status == PaymentState.REFUNDED
 
 
 @pytest.mark.asyncio
@@ -582,16 +888,69 @@ async def test_concurrent_compensation_calls_stars_refund_once(
         return_exceptions=True,
     )
 
-    assert all(
-        isinstance(result, ChargedWithoutEntitlement)
-        for result in results
-    )
+    assert all(result.status == PaymentState.REFUNDED for result in results)
     assert bot.refunds == [
         {
             "user_id": user.telegram_id,
             "telegram_payment_charge_id": "concurrent-compensation",
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_identity_quarantine_linearizes_before_payment_activation(
+    stars_database, user, billing
+):
+    bot = FakeBot()
+    controller = StarsBillingController(billing)
+    quote = await controller.send_invoice(
+        FakeMessage(user.telegram_id), user.id, bot
+    )
+    acquired = asyncio.Event()
+    write_conflict = asyncio.Event()
+
+    async def quarantine():
+        async with hold_identity_quarantine_boundary(
+            stars_database,
+            (),
+            (user.id,),
+        ):
+            acquired.set()
+            await write_conflict.wait()
+            async with stars_database() as session:
+                async with session.begin():
+                    row = await session.get(User, user.id)
+                    row.identity_conflicted_at = await session.scalar(
+                        select(func.clock_timestamp())
+                    )
+
+    quarantine_task = asyncio.create_task(quarantine())
+    await asyncio.wait_for(acquired.wait(), timeout=2)
+    activation = asyncio.create_task(
+        controller.handle_successful_payment(
+            FakeMessage(
+                user.telegram_id,
+                successful_payment=_successful_payment(
+                    quote, charge_id="quarantine-before-activation"
+                ),
+            ),
+            user.id,
+            bot,
+        )
+    )
+    await asyncio.sleep(0.1)
+    async with stars_database() as session:
+        subscription_count_before_release = await session.scalar(
+            select(func.count(Subscription.id))
+        )
+    write_conflict.set()
+    await asyncio.wait_for(quarantine_task, timeout=2)
+    outcome = await asyncio.wait_for(activation, timeout=2)
+
+    assert subscription_count_before_release == 0
+    assert outcome.status == PaymentState.REFUNDED
+    async with stars_database() as session:
+        assert await session.scalar(select(func.count(Subscription.id))) == 0
 
 
 @pytest.mark.asyncio
@@ -634,7 +993,7 @@ async def test_stars_refund_calls_original_provider_then_revokes_affected_period
     bot = FakeBot()
     controller = StarsBillingController(billing)
     quote = await controller.send_invoice(FakeMessage(user.telegram_id), user.id, bot)
-    subscription = await controller.handle_successful_payment(
+    outcome = await controller.handle_successful_payment(
         FakeMessage(
             user.telegram_id,
             successful_payment=_successful_payment(
@@ -649,7 +1008,7 @@ async def test_stars_refund_calls_original_provider_then_revokes_affected_period
         user.id, "stars-refund-target", bot
     )
 
-    assert refunded.id == subscription.id
+    assert refunded.id == outcome.subscription.id
     assert bot.refunds == [
         {
             "user_id": user.telegram_id,
@@ -657,7 +1016,7 @@ async def test_stars_refund_calls_original_provider_then_revokes_affected_period
         }
     ]
     async with stars_database() as session:
-        row = await session.get(Subscription, subscription.id)
+        row = await session.get(Subscription, outcome.subscription.id)
         owner = await session.get(User, user.id)
         assert row.state == SubscriptionState.REFUNDED
         assert owner.launch_eligible is False
@@ -672,7 +1031,7 @@ async def test_duplicate_refund_does_not_call_provider_twice(
     quote = await controller.send_invoice(
         FakeMessage(user.telegram_id), user.id, bot
     )
-    subscription = await controller.handle_successful_payment(
+    outcome = await controller.handle_successful_payment(
         FakeMessage(
             user.telegram_id,
             successful_payment=_successful_payment(
@@ -690,8 +1049,8 @@ async def test_duplicate_refund_does_not_call_provider_twice(
         user.id, "duplicate-refund", bot
     )
 
-    assert first.id == subscription.id
-    assert second.id == subscription.id
+    assert first.id == outcome.subscription.id
+    assert second.id == outcome.subscription.id
     assert bot.refunds == [
         {
             "user_id": user.telegram_id,
@@ -721,13 +1080,13 @@ async def test_successful_payment_replay_after_refund_never_claims_active_access
         user.id, "refunded-success-replay", bot
     )
 
-    with pytest.raises(PaymentAlreadyRefunded):
-        await controller.handle_successful_payment(
-            FakeMessage(user.telegram_id, successful_payment=successful),
-            user.id,
-            bot,
-        )
+    outcome = await controller.handle_successful_payment(
+        FakeMessage(user.telegram_id, successful_payment=successful),
+        user.id,
+        bot,
+    )
 
+    assert outcome.status == PaymentState.REFUNDED
     assert len(bot.refunds) == 1
 
 
@@ -781,7 +1140,7 @@ async def test_refunded_payment_update_reconciles_durable_pending_refund(
     successful = _successful_payment(
         quote, charge_id="refund-update-reconcile"
     )
-    subscription = await controller.handle_successful_payment(
+    outcome = await controller.handle_successful_payment(
         FakeMessage(user.telegram_id, successful_payment=successful),
         user.id,
         bot,
@@ -801,7 +1160,7 @@ async def test_refunded_payment_update_reconciles_durable_pending_refund(
         bot,
     )
 
-    assert reconciled.id == subscription.id
+    assert reconciled.id == outcome.subscription.id
     async with stars_database() as session:
         payment = await session.scalar(
             select(Payment).where(

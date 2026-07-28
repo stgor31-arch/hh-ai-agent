@@ -344,6 +344,14 @@ def test_orm_billing_quotes_and_events_store_no_raw_invoice_secret():
         "quote_id",
         "provider_payment_charge_id",
     } <= set(Payment.__table__.columns.keys())
+    assert {
+        "pre_checkout_query_id",
+        "pre_checkout_accepted_at",
+    } <= set(BillingQuote.__table__.columns.keys())
+    assert all(
+        constraint.name != "uq_payment_quote"
+        for constraint in Payment.__table__.constraints
+    )
     assert "details" in PaymentEventRecord.__table__.columns
 
 
@@ -408,6 +416,7 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
                 "hh_authorization_sessions",
                 "search_jobs",
                 "vacancy_events",
+                "billing_quotes",
             )
         }
         indexes = {
@@ -492,6 +501,10 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
     assert "invoice_payload_hash" in columns["payments"]
     assert "invoice_payload" not in columns["payments"]
     assert "payload_encrypted" in columns["notifications"]
+    assert {
+        "pre_checkout_query_id",
+        "pre_checkout_accepted_at",
+    } <= columns["billing_quotes"]
     assert "claim_id" in columns["notifications"]
     assert {"payload", "telegram_chat_id"}.isdisjoint(columns["notifications"])
     assert "ix_notifications_delivery_queue" in indexes
@@ -700,6 +713,77 @@ def test_legacy_trial_migration_rebinds_stable_identity_without_reset(
         asyncio.run(seed_legacy())
         command.upgrade(config, "head")
         asyncio.run(reconnect_and_verify())
+    finally:
+        if asyncio.run(_schema_tables(database_url, schema)):
+            command.downgrade(config, "base")
+        asyncio.run(_drop_schema(database_url, schema))
+
+
+def test_0010_preserves_legacy_launch_eligibility_round_trip():
+    database_url = _test_database_url()
+    schema = "task10_legacy_launch_%s" % uuid.uuid4().hex
+    config = _alembic_config(database_url, schema)
+
+    async def seed_legacy():
+        engine = create_async_engine(
+            database_url,
+            connect_args={"server_settings": {"search_path": schema}},
+        )
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "INSERT INTO users "
+                        "(id, telegram_id, state, launch_eligible) "
+                        "VALUES (:true_id, 992101, 'ready', true), "
+                        "(:false_id, 992102, 'ready', false)"
+                    ),
+                    {
+                        "true_id": uuid.uuid4(),
+                        "false_id": uuid.uuid4(),
+                    },
+                )
+        finally:
+            await engine.dispose()
+
+    async def read_values():
+        engine = create_async_engine(
+            database_url,
+            connect_args={"server_settings": {"search_path": schema}},
+        )
+        try:
+            async with engine.connect() as connection:
+                return list(
+                    (
+                        await connection.execute(
+                            text(
+                                "SELECT telegram_id, launch_eligible "
+                                "FROM users ORDER BY telegram_id"
+                            )
+                        )
+                    ).all()
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_create_schema(database_url, schema))
+    try:
+        command.upgrade(config, "0009_trial_approval")
+        asyncio.run(seed_legacy())
+        assert asyncio.run(read_values()) == [
+            (992101, True),
+            (992102, False),
+        ]
+        command.upgrade(config, "0010_subscriptions_stars")
+        assert asyncio.run(read_values()) == [
+            (992101, True),
+            (992102, False),
+        ]
+        command.downgrade(config, "0009_trial_approval")
+        assert asyncio.run(read_values()) == [
+            (992101, True),
+            (992102, False),
+        ]
     finally:
         if asyncio.run(_schema_tables(database_url, schema)):
             command.downgrade(config, "base")
@@ -1302,4 +1386,36 @@ async def test_payment_cannot_reference_another_users_billing_quote(db_session):
     )
 
     with pytest.raises(IntegrityError):
+        await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_outstanding_billing_quote_prevents_hard_owner_deletion(db_session):
+    owner = User(telegram_id=1_207, state="deleted")
+    db_session.add(owner)
+    await db_session.flush()
+    now = datetime.now(timezone.utc)
+    db_session.add(
+        BillingQuote(
+            user_id=owner.id,
+            provider="telegram_stars",
+            currency="XTR",
+            gross_amount=41,
+            quoted_starts_at=now,
+            quoted_ends_at=now + timedelta(days=30),
+            promotional_price=True,
+            regular_reference_rub=700,
+            launch_reference_rub=290,
+            subscription_price_stars=41,
+            regular_price_stars=83,
+            invoice_payload_hash="e" * 64,
+            expected_telegram_id=owner.telegram_id,
+            expected_bot_id=1,
+            expires_at=now + timedelta(minutes=10),
+        )
+    )
+    await db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        await db_session.execute(delete(User).where(User.id == owner.id))
         await db_session.commit()

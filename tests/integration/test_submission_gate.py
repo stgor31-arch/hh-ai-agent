@@ -37,6 +37,9 @@ from app.models import (
     VacancyEvent,
 )
 from app.security import encrypt_bytes, hash_token
+from app.bot.billing_handlers import StarsBillingController
+from app.repositories.billing import BillingRepository, PaymentEvent
+from app.services.advisory_locks import hold_user_external_boundary
 from app.services.entitlements import EntitlementService
 from app.services.hh_sessions import (
     HH_STORAGE_PURPOSE,
@@ -254,6 +257,40 @@ async def _quarantine_seeded_user(factory, user_id):
         public_base_url="https://service.example",
     )
     return await service._quarantine_identity_conflict(conflict)
+
+
+async def _seed_paid_submission(factory, user_id, vacancy_id, charge_id):
+    billing = BillingRepository(
+        factory,
+        subscription_price_stars=41,
+        regular_price_stars=83,
+    )
+    async with factory() as session:
+        user = await session.get(User, user_id)
+    quote = await billing.quote_renewal(
+        user_id,
+        "telegram_stars",
+        expected_bot_id=900_001,
+    )
+    await billing.apply_payment(
+        PaymentEvent(
+            user_id=user_id,
+            provider="telegram_stars",
+            charge_id=charge_id,
+            invoice_payload=quote.invoice_payload,
+            currency="XTR",
+            gross_amount=quote.gross_amount,
+            telegram_user_id=user.telegram_id,
+            bot_id=900_001,
+        )
+    )
+    async with factory() as session:
+        async with session.begin():
+            vacancy = await session.get(Vacancy, vacancy_id)
+            vacancy.delivery_entitlement_kind = EntitlementKind.PAID
+    service = SubmissionService(factory)
+    await service.approve_vacancy(user_id, vacancy_id)
+    return billing, service
 
 
 @pytest.mark.asyncio
@@ -631,6 +668,200 @@ async def test_paid_entitlement_expiry_is_rechecked_before_submit_once(
 
     assert await run_approved_submission(ctx, user_id, vacancy_id) is False
     assert adapter.submit_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_refund_wins_before_submit_and_worker_performs_no_hh_action(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 41)
+    billing, service = await _seed_paid_submission(
+        submission_database,
+        user_id,
+        vacancy_id,
+        "refund-wins-submit",
+    )
+
+    class PausingRefundBot:
+        def __init__(self):
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def refund_star_payment(self, **kwargs):
+            self.entered.set()
+            await self.release.wait()
+            return True
+
+    adapter = FakeHHSubmission(
+        HHSubmissionEvidence(
+            evidence_type="success_marker",
+            marker="vacancy-response-success",
+        )
+    )
+    refund_bot = PausingRefundBot()
+    refund = asyncio.create_task(
+        StarsBillingController(billing).refund_stars_payment(
+            user_id,
+            "refund-wins-submit",
+            refund_bot,
+        )
+    )
+    await asyncio.wait_for(refund_bot.entered.wait(), timeout=2)
+    worker = asyncio.create_task(
+        run_approved_submission(
+            {
+                "submission_service": service,
+                "submission_hh_sessions": HHSessions(
+                    submission_database,
+                    public_base_url="https://service.example",
+                ),
+                "submission_browser": FakeBrowser(),
+                "submission_adapter_factory": lambda context: adapter,
+                "submission_claim_seconds": 60,
+            },
+            user_id,
+            vacancy_id,
+        )
+    )
+    await asyncio.sleep(0.1)
+    observed_before_release = adapter.submit_calls
+    refund_bot.release.set()
+
+    await asyncio.wait_for(refund, timeout=2)
+    assert await asyncio.wait_for(worker, timeout=2) is False
+    assert observed_before_release == 0
+    assert adapter.submit_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_submit_once_wins_and_refund_waits_for_hh_action(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 42)
+    billing, service = await _seed_paid_submission(
+        submission_database,
+        user_id,
+        vacancy_id,
+        "submit-wins-refund",
+    )
+
+    class PausingSubmission(FakeHHSubmission):
+        def __init__(self):
+            super().__init__(
+                HHSubmissionEvidence(
+                    evidence_type="success_marker",
+                    marker="vacancy-response-success",
+                )
+            )
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def submit_once(self, material):
+            self.entered.set()
+            await self.release.wait()
+            return await super().submit_once(material)
+
+    class ObservingRefundBot:
+        def __init__(self):
+            self.entered = asyncio.Event()
+
+        async def refund_star_payment(self, **kwargs):
+            self.entered.set()
+            return True
+
+    adapter = PausingSubmission()
+    worker = asyncio.create_task(
+        run_approved_submission(
+            {
+                "submission_service": service,
+                "submission_hh_sessions": HHSessions(
+                    submission_database,
+                    public_base_url="https://service.example",
+                ),
+                "submission_browser": FakeBrowser(),
+                "submission_adapter_factory": lambda context: adapter,
+                "submission_claim_seconds": 60,
+            },
+            user_id,
+            vacancy_id,
+        )
+    )
+    await asyncio.wait_for(adapter.entered.wait(), timeout=2)
+    refund_bot = ObservingRefundBot()
+    refund = asyncio.create_task(
+        StarsBillingController(billing).refund_stars_payment(
+            user_id,
+            "submit-wins-refund",
+            refund_bot,
+        )
+    )
+    await asyncio.sleep(0.1)
+    provider_entered_before_submit = refund_bot.entered.is_set()
+    adapter.release.set()
+
+    assert await asyncio.wait_for(worker, timeout=2) is True
+    await asyncio.wait_for(refund, timeout=2)
+    assert provider_entered_before_submit is False
+    assert adapter.submit_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_submit_once_releases_shared_external_boundary(
+    submission_database,
+):
+    user_id, vacancy_id = await _seed_delivered(submission_database, 43)
+    _, service = await _seed_paid_submission(
+        submission_database,
+        user_id,
+        vacancy_id,
+        "cancelled-submit-boundary",
+    )
+
+    class PausingSubmission(FakeHHSubmission):
+        def __init__(self):
+            super().__init__()
+            self.entered = asyncio.Event()
+
+        async def submit_once(self, material):
+            self.entered.set()
+            await asyncio.Event().wait()
+
+    adapter = PausingSubmission()
+    worker = asyncio.create_task(
+        run_approved_submission(
+            {
+                "submission_service": service,
+                "submission_hh_sessions": HHSessions(
+                    submission_database,
+                    public_base_url="https://service.example",
+                ),
+                "submission_browser": FakeBrowser(),
+                "submission_adapter_factory": lambda context: adapter,
+                "submission_claim_seconds": 60,
+            },
+            user_id,
+            vacancy_id,
+        )
+    )
+    await asyncio.wait_for(adapter.entered.wait(), timeout=2)
+    contender_entered = asyncio.Event()
+
+    async def contend():
+        async with hold_user_external_boundary(
+            submission_database, user_id
+        ):
+            contender_entered.set()
+
+    contender = asyncio.create_task(contend())
+    await asyncio.sleep(0.1)
+    entered_before_cancel = contender_entered.is_set()
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+    await asyncio.wait_for(contender, timeout=2)
+
+    assert entered_before_cancel is False
+    assert contender_entered.is_set()
 
 
 @pytest.mark.asyncio

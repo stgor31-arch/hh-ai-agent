@@ -37,6 +37,7 @@ REGULAR_REFERENCE_RUB = 700
 _PROMOTION_LIMIT = 100
 _PROMOTION_LOCK_KEY = 5_073_471_310_016_722_903
 _PAYMENT_LOCK_DOMAIN = b"hh-ai-agent:payment-event:v1:"
+_PRECHECKOUT_LOCK_DOMAIN = b"hh-ai-agent:precheckout-event:v1:"
 
 
 class BillingError(ValueError):
@@ -57,6 +58,17 @@ class ChargedWithoutEntitlement(BillingError):
 
 class PaymentAlreadyRefunded(BillingError):
     """A replayed successful-payment update belongs to a refunded period."""
+
+
+class CompensatingRefundPending(BillingError):
+    """A verified charge is durable but its provider refund is still pending."""
+
+
+@dataclass(frozen=True)
+class PaymentOutcome:
+    status: PaymentState
+    subscription: Optional[Subscription]
+    compensated: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,6 +138,13 @@ def _payment_lock_key(provider: PaymentProvider, charge_id: str) -> int:
         + provider.value.encode("ascii")
         + b":"
         + charge_id.encode("utf-8")
+    ).digest()
+    return _signed_bigint(int.from_bytes(digest[:8], "big"))
+
+
+def _precheckout_lock_key(query_id: str) -> int:
+    digest = hashlib.sha256(
+        _PRECHECKOUT_LOCK_DOMAIN + query_id.encode("utf-8")
     ).digest()
     return _signed_bigint(int.from_bytes(digest[:8], "big"))
 
@@ -248,23 +267,42 @@ class BillingRepository:
         gross_amount,
         telegram_user_id,
         bot_id,
+        pre_checkout_query_id,
     ) -> RenewalQuote:
         user_id = internal_user_id(user_id)
+        query_id = _required_text(
+            pre_checkout_query_id,
+            "pre-checkout query ID",
+        )
         async with self._session_factory() as session:
             async with session.begin():
-                await session.execute(
-                    select(func.pg_advisory_xact_lock(_PROMOTION_LOCK_KEY))
-                )
+                for key in sorted(
+                    {
+                        _PROMOTION_LOCK_KEY,
+                        _precheckout_lock_key(query_id),
+                    }
+                ):
+                    await session.execute(
+                        select(func.pg_advisory_xact_lock(key))
+                    )
                 user = await session.scalar(
                     select(User).where(User.id == user_id).with_for_update()
                 )
                 self._require_billable_user(user)
                 now = await session.scalar(select(func.clock_timestamp()))
                 quote = await session.scalar(
-                    select(BillingQuote).where(
+                    select(BillingQuote)
+                    .where(
                         BillingQuote.invoice_payload_hash
-                        == hash_token(_required_text(invoice_payload, "invoice payload"))
+                        == hash_token(
+                            _required_text(invoice_payload, "invoice payload")
+                        )
                     )
+                    .with_for_update()
+                )
+                replay = bool(
+                    quote is not None
+                    and quote.pre_checkout_query_id == query_id
                 )
                 self._validate_quote(
                     quote,
@@ -275,7 +313,15 @@ class BillingRepository:
                     telegram_user_id=telegram_user_id,
                     bot_id=bot_id,
                     now=now,
+                    allow_expired=replay,
+                    allow_consumed=replay,
                 )
+                if replay:
+                    return self._public_quote(quote, invoice_payload)
+                if quote.pre_checkout_query_id is not None:
+                    raise PaymentValidationError(
+                        "invoice quote is reserved by another pre-checkout"
+                    )
                 if quote.promotional_price:
                     latest_end = await self._latest_paid_end(session, user_id)
                     if user.launch_slot is None:
@@ -320,9 +366,11 @@ class BillingRepository:
                         )
                     quote.promotion_reserved_at = now
                     quote.promotion_reservation_expires_at = reservation_end
+                quote.pre_checkout_query_id = query_id
+                quote.pre_checkout_accepted_at = now
                 return self._public_quote(quote, invoice_payload)
 
-    async def apply_payment(self, payment_event) -> Subscription:
+    async def apply_payment(self, payment_event) -> PaymentOutcome:
         event = self._validated_event(payment_event)
         if event.provider != PaymentProvider.TELEGRAM_STARS:
             raise PaymentValidationError(
@@ -349,22 +397,20 @@ class BillingRepository:
                 )
                 if existing is not None:
                     self._validate_duplicate(existing, event)
-                    if existing.subscription_id is None:
-                        raise ChargedWithoutEntitlement(
-                            "verified charge is awaiting a compensating refund"
+                    subscription = None
+                    if existing.subscription_id is not None:
+                        subscription = await session.get(
+                            Subscription, existing.subscription_id
                         )
-                    if existing.status == PaymentState.REFUNDED:
-                        raise PaymentAlreadyRefunded(
-                            "verified charge was already refunded"
-                        )
-                    subscription = await session.get(
-                        Subscription, existing.subscription_id
+                        if subscription is None:
+                            raise PaymentValidationError(
+                                "payment subscription is unavailable"
+                            )
+                    return PaymentOutcome(
+                        status=existing.status,
+                        subscription=subscription,
+                        compensated=existing.subscription_id is None,
                     )
-                    if subscription is None:
-                        raise PaymentValidationError(
-                            "payment subscription is unavailable"
-                        )
-                    return subscription
 
                 user = await session.scalar(
                     select(User).where(User.id == event.user_id).with_for_update()
@@ -392,23 +438,69 @@ class BillingRepository:
                     bot_id=event.bot_id,
                     now=now,
                     allow_expired=True,
+                    allow_consumed=True,
                 )
+                if quote.consumed_at is not None:
+                    payment = await self._add_compensated_payment(
+                        session,
+                        event,
+                        quote,
+                        now,
+                        reason="quote_already_charged",
+                    )
+                    return PaymentOutcome(
+                        status=payment.status,
+                        subscription=None,
+                        compensated=True,
+                    )
                 if quote.expires_at <= now:
-                    raise ChargedWithoutEntitlement(
-                        "verified payment arrived after quote expiry"
+                    payment = await self._add_compensated_payment(
+                        session,
+                        event,
+                        quote,
+                        now,
+                        reason="quote_expired",
+                    )
+                    return PaymentOutcome(
+                        status=payment.status,
+                        subscription=None,
+                        compensated=True,
                     )
                 try:
                     self._require_billable_user(user)
-                except PaymentValidationError as exc:
-                    raise ChargedWithoutEntitlement(
-                        "verified payment owner became ineligible"
-                    ) from exc
+                except PaymentValidationError:
+                    payment = await self._add_compensated_payment(
+                        session,
+                        event,
+                        quote,
+                        now,
+                        reason="owner_ineligible",
+                    )
+                    return PaymentOutcome(
+                        status=payment.status,
+                        subscription=None,
+                        compensated=True,
+                    )
 
                 latest_end = await self._latest_paid_end(session, event.user_id)
                 if quote.promotional_price:
-                    await self._finalize_promotion(
-                        session, user, latest_end, now
-                    )
+                    try:
+                        await self._finalize_promotion(
+                            session, user, latest_end, now
+                        )
+                    except PromotionUnavailable:
+                        payment = await self._add_compensated_payment(
+                            session,
+                            event,
+                            quote,
+                            now,
+                            reason="promotion_unavailable",
+                        )
+                        return PaymentOutcome(
+                            status=payment.status,
+                            subscription=None,
+                            compensated=True,
+                        )
                 elif (
                     user.launch_slot is not None
                     and (latest_end is None or latest_end <= now)
@@ -484,7 +576,87 @@ class BillingRepository:
                         },
                     )
                 )
-                return subscription
+                return PaymentOutcome(
+                    status=PaymentState.PAID,
+                    subscription=subscription,
+                )
+
+    @staticmethod
+    async def _add_compensated_payment(
+        session,
+        event,
+        quote,
+        now,
+        *,
+        reason,
+    ) -> Payment:
+        payment = Payment(
+            id=uuid.uuid4(),
+            user_id=event.user_id,
+            quote_id=quote.id,
+            provider=event.provider,
+            provider_charge_id=event.charge_id,
+            provider_payment_charge_id=(
+                event.provider_payment_charge_id or None
+            ),
+            currency=event.currency,
+            gross_amount=event.gross_amount,
+            invoice_payload_hash=quote.invoice_payload_hash,
+            provider_payload={
+                "quote_id": str(quote.id),
+                "expected_bot_id": quote.expected_bot_id,
+                "expected_telegram_id": quote.expected_telegram_id,
+            },
+            status=PaymentState.REFUND_PENDING,
+            paid_at=now,
+        )
+        session.add(payment)
+        await session.flush()
+        quote.consumed_at = quote.consumed_at or now
+        session.add_all(
+            (
+                PaymentEventRecord(
+                    payment_id=payment.id,
+                    user_id=event.user_id,
+                    provider=event.provider,
+                    event_type="successful_payment",
+                    provider_charge_id=event.charge_id,
+                    occurred_at=now,
+                    details={
+                        "currency": event.currency,
+                        "gross_amount": event.gross_amount,
+                        "quote_id": str(quote.id),
+                        "compensated": True,
+                        "reason": reason,
+                    },
+                ),
+                PaymentEventRecord(
+                    payment_id=payment.id,
+                    user_id=event.user_id,
+                    provider=event.provider,
+                    event_type="refund_requested",
+                    provider_charge_id=event.charge_id,
+                    occurred_at=now,
+                    details={
+                        "compensated": True,
+                        "reason": reason,
+                    },
+                ),
+                AuditEvent(
+                    user_id=event.user_id,
+                    event_type="payment_compensating_refund_requested",
+                    entity_type="payment",
+                    entity_id=payment.id,
+                    details={
+                        "provider": event.provider.value,
+                        "currency": event.currency,
+                        "gross_amount": event.gross_amount,
+                        "reason": reason,
+                    },
+                ),
+            )
+        )
+        return payment
 
     async def begin_compensated_stars_refund(
         self, payment_event
@@ -553,6 +725,7 @@ class BillingRepository:
                     bot_id=event.bot_id,
                     now=now,
                     allow_expired=True,
+                    allow_consumed=True,
                 )
                 payment = Payment(
                     id=uuid.uuid4(),
@@ -576,7 +749,7 @@ class BillingRepository:
                 )
                 session.add(payment)
                 await session.flush()
-                quote.consumed_at = now
+                quote.consumed_at = quote.consumed_at or now
                 session.add_all(
                     (
                         PaymentEventRecord(
@@ -1022,12 +1195,13 @@ class BillingRepository:
         bot_id,
         now,
         allow_expired=False,
+        allow_consumed=False,
     ):
         if quote is None:
             raise PaymentValidationError("invoice payload is not recognized")
         if quote.user_id != user_id or quote.provider != provider:
             raise PaymentValidationError("invoice owner or provider mismatch")
-        if quote.consumed_at is not None:
+        if not allow_consumed and quote.consumed_at is not None:
             raise PaymentValidationError("invoice payload was already consumed")
         if not allow_expired and quote.expires_at <= now:
             raise PaymentValidationError("invoice quote expired")

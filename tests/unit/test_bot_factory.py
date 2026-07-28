@@ -17,7 +17,14 @@ os.environ.setdefault(
 os.environ.setdefault("HH_IDENTITY_HMAC_ACTIVE_VERSION", "v1")
 
 import app.bot.factory as bot_factory
+from aiogram import Bot
+from aiogram.types import Message
 from app.services.profile_editor import HHAreaResolver
+
+
+def test_aiogram_runtime_supports_stars_refund_updates():
+    assert callable(getattr(Bot, "refund_star_payment", None))
+    assert "refunded_payment" in Message.model_fields
 
 
 @pytest.mark.asyncio

@@ -179,7 +179,8 @@ async def test_duplicate_successful_payment_is_concurrently_idempotent(
         billing.apply_payment(event),
     )
 
-    assert first.id == second.id
+    assert first.status == PaymentState.PAID
+    assert first.subscription.id == second.subscription.id
     async with billing_database() as session:
         assert (
             await session.scalar(
@@ -223,8 +224,10 @@ async def test_robokassa_event_cannot_activate_before_task11_verifier(
 
     async with billing_database() as session:
         assert await session.scalar(select(func.count(Subscription.id))) == 1
-    assert stars_subscription.ends_at - stars_subscription.starts_at == timedelta(
-        days=30
+    assert (
+        stars_subscription.subscription.ends_at
+        - stars_subscription.subscription.starts_at
+        == timedelta(days=30)
     )
 
 
@@ -258,8 +261,12 @@ async def test_first_100_successful_users_are_allocated_under_concurrency(
         return_exceptions=True,
     )
 
-    assert sum(isinstance(result, Subscription) for result in results) == 1
-    assert sum(isinstance(result, PromotionUnavailable) for result in results) == 1
+    assert sum(
+        result.status == PaymentState.PAID for result in results
+    ) == 1
+    assert sum(
+        result.status == PaymentState.REFUND_PENDING for result in results
+    ) == 1
     async with billing_database() as session:
         assert (
             await session.scalar(
@@ -267,7 +274,7 @@ async def test_first_100_successful_users_are_allocated_under_concurrency(
             )
             == 100
         )
-        assert await session.scalar(select(func.count(Payment.id))) == 1
+        assert await session.scalar(select(func.count(Payment.id))) == 2
 
 
 @pytest.mark.asyncio
@@ -334,10 +341,10 @@ async def test_refund_revokes_only_the_payment_period_and_is_idempotent(
         PaymentProvider.STARS, "refund-first"
     )
 
-    assert refunded.id == first.id == duplicate.id
+    assert refunded.id == first.subscription.id == duplicate.id
     async with billing_database() as session:
-        first_row = await session.get(Subscription, first.id)
-        second_row = await session.get(Subscription, second.id)
+        first_row = await session.get(Subscription, first.subscription.id)
+        second_row = await session.get(Subscription, second.subscription.id)
         payments = list(
             (
                 await session.execute(

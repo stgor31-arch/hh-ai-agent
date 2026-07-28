@@ -82,21 +82,22 @@ async def run_approved_submission(ctx, user_id, vacancy_id):
                     retry_classification="terminal",
                 )
                 return False
-            if not await service.recheck_claim_entitlement(claim):
-                await service.fail_submission(
-                    claim,
-                    "entitlement_expired",
-                    retry_classification="terminal",
-                )
-                return False
-            evidence = await adapter.submit_once(material)
-            if evidence is None:
-                await service.fail_submission(
-                    claim,
-                    "submission_unconfirmed",
-                    retry_classification="manual_review",
-                )
-                return False
+            async with service.hold_submission_boundary(claim.user_id):
+                if not await service.recheck_claim_entitlement(claim):
+                    await service.fail_submission(
+                        claim,
+                        "entitlement_expired",
+                        retry_classification="terminal",
+                    )
+                    return False
+                evidence = await adapter.submit_once(material)
+                if evidence is None:
+                    await service.fail_submission(
+                        claim,
+                        "submission_unconfirmed",
+                        retry_classification="manual_review",
+                    )
+                    return False
         await service.complete_submission(claim, evidence)
         return True
     except Exception as exc:

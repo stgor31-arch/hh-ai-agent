@@ -3,6 +3,7 @@
 import json
 import re
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Optional
@@ -30,6 +31,7 @@ from app.models import (
 )
 from app.security import decrypt_bytes, encrypt_bytes
 from app.services.entitlements import EntitlementService
+from app.services.advisory_locks import hold_user_external_boundary
 from app.services.notifications import NOTIFICATION_PAYLOAD_PURPOSE
 from app.services.resumes import internal_user_id
 from app.workers.ai_jobs import VACANCY_LETTER_PURPOSE
@@ -98,6 +100,14 @@ class HHSubmissionEvidence:
 class SubmissionService:
     def __init__(self, session_factory):
         self._session_factory = session_factory
+
+    @asynccontextmanager
+    async def hold_submission_boundary(self, user_id):
+        user_id = internal_user_id(user_id)
+        async with hold_user_external_boundary(
+            self._session_factory, user_id
+        ):
+            yield
 
     async def approve_vacancy(
         self, user_id, vacancy_id, callback_id=None

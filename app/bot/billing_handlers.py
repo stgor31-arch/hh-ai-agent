@@ -4,6 +4,7 @@ import asyncio
 from html import escape
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import LabeledPrice, Message, PreCheckoutQuery
 
@@ -11,10 +12,19 @@ from app.enums import PaymentProvider, PaymentState
 from app.repositories.billing import (
     BillingError,
     BillingRepository,
-    ChargedWithoutEntitlement,
+    CompensatingRefundPending,
     PaymentEvent,
-    PromotionUnavailable,
+    PaymentOutcome,
 )
+
+
+def _is_already_refunded_error(error: TelegramAPIError) -> bool:
+    if not isinstance(error, TelegramBadRequest):
+        return False
+    message = getattr(error, "message", "")
+    return message.rsplit(":", 1)[-1].strip().upper() == (
+        "CHARGE_ALREADY_REFUNDED"
+    )
 
 
 def render_payment_support() -> str:
@@ -56,18 +66,16 @@ class StarsBillingController:
             expected_bot_id=bot.id,
         )
         reference_price = (
-            "Запуск: ~~700 ₽~~ 290 ₽ (справочно)."
+            "Обычная цена 700 ₽, цена запуска 290 ₽ (справочно)."
             if quote.promotional_price
             else "Обычная цена: 700 ₽ (справочно)."
         )
         description = (
-            "Подписка на 30 дней. %s "
-            "К оплате: %s XTR. Период: %s — %s UTC."
+            "Подписка на 30 дней с момента активации или окончания "
+            "текущего оплаченного периода. %s К оплате: %s XTR."
             % (
                 reference_price,
                 quote.gross_amount,
-                quote.starts_at.strftime("%d.%m.%Y"),
-                quote.ends_at.strftime("%d.%m.%Y"),
             )
         )
         await bot.send_invoice(
@@ -75,6 +83,7 @@ class StarsBillingController:
             title="Подписка на 30 дней",
             description=description,
             payload=quote.invoice_payload,
+            start_parameter="subscription-renewal",
             currency="XTR",
             prices=[
                 LabeledPrice(
@@ -96,6 +105,7 @@ class StarsBillingController:
                     gross_amount=query.total_amount,
                     telegram_user_id=telegram_id,
                     bot_id=bot.id,
+                    pre_checkout_query_id=query.id,
                 ),
                 timeout=self._pre_checkout_timeout_seconds,
             )
@@ -128,24 +138,38 @@ class StarsBillingController:
             telegram_user_id=telegram_id,
             bot_id=bot.id,
         )
-        try:
-            return await self._billing.apply_payment(event)
-        except (PromotionUnavailable, ChargedWithoutEntitlement):
-            async with self._billing.hold_refund_boundary(user_id):
-                intent = await self._billing.begin_compensated_stars_refund(
-                    event
-                )
-                if intent.status != PaymentState.REFUNDED:
+        async with self._billing.hold_refund_boundary(user_id):
+            outcome = await self._billing.apply_payment(event)
+            if (
+                outcome.compensated
+                and outcome.status == PaymentState.REFUND_PENDING
+            ):
+                try:
                     refunded = await bot.refund_star_payment(
                         user_id=telegram_id,
                         telegram_payment_charge_id=event.charge_id,
                     )
-                    if refunded is not True:
-                        raise BillingError(
-                            "Telegram did not confirm the compensating Stars refund"
-                        )
-                    await self._billing.confirm_compensated_stars_refund(event)
-            raise
+                except TelegramAPIError as error:
+                    if not _is_already_refunded_error(error):
+                        raise CompensatingRefundPending(
+                            "Telegram Stars compensating refund remains pending"
+                        ) from error
+                    refunded = True
+                if refunded is not True:
+                    raise CompensatingRefundPending(
+                        "Telegram did not confirm the compensating Stars refund"
+                    )
+                payment = (
+                    await self._billing.confirm_compensated_stars_refund(
+                        event
+                    )
+                )
+                return PaymentOutcome(
+                    status=payment.status,
+                    subscription=None,
+                    compensated=True,
+                )
+            return outcome
 
     async def handle_refunded_payment(self, message, user_id, bot):
         refunded = getattr(message, "refunded_payment", None)
@@ -181,12 +205,19 @@ class StarsBillingController:
                 user_id, PaymentProvider.TELEGRAM_STARS, charge_id
             )
             if target.status != PaymentState.REFUNDED:
-                refunded = await bot.refund_star_payment(
-                    user_id=target.telegram_user_id,
-                    telegram_payment_charge_id=target.charge_id,
-                )
+                try:
+                    refunded = await bot.refund_star_payment(
+                        user_id=target.telegram_user_id,
+                        telegram_payment_charge_id=target.charge_id,
+                    )
+                except TelegramAPIError as error:
+                    if not _is_already_refunded_error(error):
+                        raise CompensatingRefundPending(
+                            "Telegram Stars refund remains pending"
+                        ) from error
+                    refunded = True
                 if refunded is not True:
-                    raise BillingError(
+                    raise CompensatingRefundPending(
                         "Telegram did not confirm the Stars refund"
                     )
             return await self._billing.apply_refund(
@@ -210,21 +241,43 @@ def register_billing_handlers(
     @router.message(F.successful_payment)
     async def successful_payment(message: Message, user_id, bot) -> None:
         try:
-            subscription_row = await controller.handle_successful_payment(
+            outcome = await controller.handle_successful_payment(
                 message, user_id, bot
             )
+        except CompensatingRefundPending:
+            await message.answer(
+                "Платёж получен, возврат ожидает подтверждения. "
+                "Используйте /paysupport."
+            )
+            return
         except BillingError:
             await message.answer(
                 "Платёж не удалось подтвердить. Используйте /paysupport."
             )
             return
-        await message.answer(
-            "Оплата подтверждена. Подписка активна до %s UTC."
-            % escape(
-                subscription_row.ends_at.strftime("%d.%m.%Y %H:%M"),
-                quote=True,
+        if (
+            outcome.status == PaymentState.PAID
+            and outcome.subscription is not None
+        ):
+            await message.answer(
+                "Оплата подтверждена. Подписка активна до %s UTC."
+                % escape(
+                    outcome.subscription.ends_at.strftime(
+                        "%d.%m.%Y %H:%M"
+                    ),
+                    quote=True,
+                )
             )
-        )
+        elif outcome.status == PaymentState.REFUND_PENDING:
+            await message.answer(
+                "Платёж получен, возврат ожидает подтверждения. "
+                "Используйте /paysupport."
+            )
+        else:
+            await message.answer(
+                "Платёж возвращён и не активирует подписку. "
+                "Используйте /paysupport при вопросах."
+            )
 
     @router.message(F.refunded_payment)
     async def refunded_payment(message: Message, user_id, bot) -> None:

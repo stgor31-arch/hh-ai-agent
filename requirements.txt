@@ -1,5 +1,5 @@
 playwright
-aiogram
+aiogram>=3.22,<4
 python-dotenv
 requests
 aiohttp

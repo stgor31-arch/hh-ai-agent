@@ -914,6 +914,10 @@ class BillingQuote(CreatedAtMixin, Base):
         UniqueConstraint(
             "invoice_payload_hash", name="uq_billing_quotes_invoice_payload_hash"
         ),
+        UniqueConstraint(
+            "pre_checkout_query_id",
+            name="uq_billing_quotes_pre_checkout_query",
+        ),
         CheckConstraint("gross_amount > 0", name="ck_billing_quotes_positive_amount"),
         CheckConstraint(
             "quoted_ends_at > quoted_starts_at",
@@ -941,7 +945,7 @@ class BillingQuote(CreatedAtMixin, Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
     provider: Mapped[PaymentProvider] = mapped_column(
         _enum_type(PaymentProvider, "billing_quote_provider"), nullable=False
@@ -976,6 +980,10 @@ class BillingQuote(CreatedAtMixin, Base):
         DateTime(timezone=True)
     )
     promotion_reservation_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    pre_checkout_query_id: Mapped[Optional[str]] = mapped_column(String(255))
+    pre_checkout_accepted_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True)
     )
 
@@ -1022,7 +1030,6 @@ class Payment(UpdatedAtMixin, Base):
             name="uq_payment_provider_charge",
         ),
         UniqueConstraint("provider", "order_id", name="uq_payment_order"),
-        UniqueConstraint("quote_id", name="uq_payment_quote"),
         ForeignKeyConstraint(
             ["subscription_id", "user_id"],
             ["subscriptions.id", "subscriptions.user_id"],

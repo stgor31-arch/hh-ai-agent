@@ -15,6 +15,12 @@ class TenantContextMiddleware(BaseMiddleware):
 
     async def __call__(self, handler, event: Any, data: dict):
         telegram_id = getattr(getattr(event, "from_user", None), "id", None)
+        if (
+            isinstance(telegram_id, bool)
+            or not isinstance(telegram_id, int)
+            or telegram_id <= 0
+        ):
+            telegram_id = None
         text = getattr(event, "text", "") or ""
         command = text.split(maxsplit=1)
         is_start = bool(command) and command[0].split("@", 1)[0] == "/start"
@@ -27,6 +33,14 @@ class TenantContextMiddleware(BaseMiddleware):
         if user is None:
             await self._deny(event, "Доступ возможен только по приглашению.")
             return None
+        financial_evidence = bool(
+            getattr(event, "successful_payment", None) is not None
+            or getattr(event, "refunded_payment", None) is not None
+        )
+        if financial_evidence:
+            data["tenant_user"] = user
+            data["user_id"] = user.id
+            return await handler(event, data)
         if user.state in (UserState.SUSPENDED, UserState.DELETED):
             await self._deny(event, "Доступ к сервису ограничен.")
             return None

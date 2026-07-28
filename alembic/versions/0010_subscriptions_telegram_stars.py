@@ -32,7 +32,6 @@ def upgrade():
         "users",
         "launch_slot IS NULL OR launch_slot BETWEEN 1 AND 100",
     )
-    op.execute("UPDATE users SET launch_eligible = false")
     op.alter_column(
         "users",
         "launch_eligible",
@@ -109,6 +108,8 @@ def upgrade():
             "promotion_reservation_expires_at",
             sa.DateTime(timezone=True),
         ),
+        sa.Column("pre_checkout_query_id", sa.String(length=255)),
+        sa.Column("pre_checkout_accepted_at", sa.DateTime(timezone=True)),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -138,7 +139,7 @@ def upgrade():
             name="ck_billing_quotes_promotion_reservation",
         ),
         sa.ForeignKeyConstraint(
-            ["user_id"], ["users.id"], ondelete="CASCADE"
+            ["user_id"], ["users.id"], ondelete="RESTRICT"
         ),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint(
@@ -147,6 +148,10 @@ def upgrade():
         sa.UniqueConstraint(
             "invoice_payload_hash",
             name="uq_billing_quotes_invoice_payload_hash",
+        ),
+        sa.UniqueConstraint(
+            "pre_checkout_query_id",
+            name="uq_billing_quotes_pre_checkout_query",
         ),
     )
     op.create_index(
@@ -164,7 +169,6 @@ def upgrade():
         sa.Column("provider_payment_charge_id", sa.String(length=255)),
     )
     op.create_unique_constraint("uq_payments_id_user", "payments", ["id", "user_id"])
-    op.create_unique_constraint("uq_payment_quote", "payments", ["quote_id"])
     op.create_unique_constraint(
         "uq_payment_provider_charge",
         "payments",
@@ -310,7 +314,6 @@ def downgrade():
     op.drop_constraint(
         "uq_payment_provider_charge", "payments", type_="unique"
     )
-    op.drop_constraint("uq_payment_quote", "payments", type_="unique")
     op.drop_constraint("uq_payments_id_user", "payments", type_="unique")
     op.drop_column("payments", "provider_payment_charge_id")
     op.drop_column("payments", "quote_id")
