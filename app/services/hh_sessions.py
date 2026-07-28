@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 import secrets
 import uuid
@@ -56,6 +57,7 @@ HH_STORAGE_PURPOSE = "hh-storage-state-v1"
 _GLOBAL_AUTH_LOCK = 0x484841555448
 _QUARANTINE_ATTEMPTS = 3
 _RETRYABLE_TRANSACTION_SQLSTATES = frozenset(("40001", "40P01"))
+_LOGGER = logging.getLogger(__name__)
 
 HH_AUTH_ALLOWED_USER_STATES = (
     UserState.HH_PENDING,
@@ -1916,6 +1918,7 @@ class HHSessions:
     async def shutdown(self) -> None:
         """Revoke and destroy every runtime owned by this service deployment."""
 
+        primary_error = None
         try:
             async with self._session_factory() as session:
                 async with session.begin():
@@ -1943,9 +1946,21 @@ class HHSessions:
                             authorization.destroy_last_error = None
             if self._display_orchestrator is not None:
                 await self._reconcile_destroy_pending(limit=1000)
+        except BaseException as exc:
+            primary_error = exc
+            raise
         finally:
             if self._display_orchestrator is not None:
-                await self._display_orchestrator.aclose()
+                try:
+                    await self._display_orchestrator.aclose()
+                except BaseException as close_error:
+                    if primary_error is None:
+                        raise
+                    _LOGGER.error(
+                        "display orchestrator close failed while preserving "
+                        "the primary shutdown error: %s",
+                        close_error.__class__.__name__,
+                    )
 
     async def _reconcile_destroy_pending(
         self, *, limit=100, authorization_ids=None

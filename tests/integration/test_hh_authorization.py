@@ -1510,6 +1510,7 @@ class FakeDisplayOrchestrator:
         self.block_snapshot = False
         self.fail_destroy_once = set()
         self.fail_snapshot = False
+        self.close_error = None
 
     async def create(self, request):
         self.requests.append(request)
@@ -1545,6 +1546,8 @@ class FakeDisplayOrchestrator:
 
     async def aclose(self):
         self.closed = True
+        if self.close_error is not None:
+            raise self.close_error
 
 
 @pytest.mark.asyncio
@@ -2052,6 +2055,88 @@ async def test_shutdown_closes_display_when_destroy_reconciliation_fails(
         authorization = await session.scalar(select(HHAuthorizationSession))
     assert authorization.status == HHAuthorizationStatus.REVOKED
     assert authorization.destroy_pending is True
+
+
+@pytest.mark.asyncio
+async def test_shutdown_preserves_reconciliation_error_when_display_close_also_fails(
+    hh_session_factory,
+    monkeypatch,
+    caplog,
+):
+    async with hh_session_factory() as session:
+        async with session.begin():
+            user = User(telegram_id=61824, state=UserState.HH_PENDING)
+            session.add(user)
+            await session.flush()
+            session.add(
+                HHAuthorizationSession(
+                    user_id=user.id,
+                    generation=1,
+                    nonce_hash=security.hash_token(
+                        "shutdown-double-failure"
+                    ),
+                    runtime_id="runtime-double-failure",
+                    status=HHAuthorizationStatus.ACTIVE,
+                    expires_at=datetime.now(timezone.utc)
+                    + timedelta(minutes=5),
+                )
+            )
+
+    reconciliation_error = RuntimeError(
+        "distinct reconciliation database failure"
+    )
+    close_error = RuntimeError(
+        "sensitive display close failure must not be logged"
+    )
+    orchestrator = FakeDisplayOrchestrator()
+    orchestrator.close_error = close_error
+    service = HHSessions(
+        hh_session_factory,
+        public_base_url="https://accounts.example.test",
+        display_orchestrator=orchestrator,
+    )
+
+    async def fail_reconciliation(*, limit=100, authorization_ids=None):
+        raise reconciliation_error
+
+    monkeypatch.setattr(
+        service,
+        "_reconcile_destroy_pending",
+        fail_reconciliation,
+    )
+
+    with caplog.at_level("ERROR", logger="app.services.hh_sessions"):
+        with pytest.raises(RuntimeError) as raised:
+            await service.shutdown()
+
+    assert raised.value is reconciliation_error
+    assert orchestrator.closed is True
+    assert "RuntimeError" in caplog.text
+    assert str(close_error) not in caplog.text
+    async with hh_session_factory() as session:
+        authorization = await session.scalar(select(HHAuthorizationSession))
+    assert authorization.status == HHAuthorizationStatus.REVOKED
+    assert authorization.destroy_pending is True
+
+
+@pytest.mark.asyncio
+async def test_shutdown_propagates_display_close_error_after_reconciliation_succeeds(
+    hh_session_factory,
+):
+    close_error = RuntimeError("distinct display close failure")
+    orchestrator = FakeDisplayOrchestrator()
+    orchestrator.close_error = close_error
+    service = HHSessions(
+        hh_session_factory,
+        public_base_url="https://accounts.example.test",
+        display_orchestrator=orchestrator,
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        await service.shutdown()
+
+    assert raised.value is close_error
+    assert orchestrator.closed is True
 
 
 @pytest.mark.asyncio
