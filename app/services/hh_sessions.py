@@ -1916,33 +1916,36 @@ class HHSessions:
     async def shutdown(self) -> None:
         """Revoke and destroy every runtime owned by this service deployment."""
 
-        runtime_ids = []
-        async with self._session_factory() as session:
-            async with session.begin():
-                now = await session.scalar(select(func.clock_timestamp()))
-                active = list(
-                    await session.scalars(
-                        select(HHAuthorizationSession)
-                        .where(
-                            HHAuthorizationSession.status.in_(
-                                (
-                                    HHAuthorizationStatus.PENDING,
-                                    HHAuthorizationStatus.ACTIVE,
+        try:
+            async with self._session_factory() as session:
+                async with session.begin():
+                    now = await session.scalar(select(func.clock_timestamp()))
+                    active = list(
+                        await session.scalars(
+                            select(HHAuthorizationSession)
+                            .where(
+                                HHAuthorizationSession.status.in_(
+                                    (
+                                        HHAuthorizationStatus.PENDING,
+                                        HHAuthorizationStatus.ACTIVE,
+                                    )
                                 )
                             )
+                            .order_by(HHAuthorizationSession.id)
+                            .with_for_update()
                         )
-                        .with_for_update()
                     )
-                )
-                for authorization in active:
-                    authorization.status = HHAuthorizationStatus.REVOKED
-                    authorization.revoked_at = now
-                    if authorization.runtime_id:
-                        authorization.destroy_pending = True
-                        authorization.destroy_last_error = None
-        if self._display_orchestrator is not None:
-            await self._reconcile_destroy_pending(limit=1000)
-            await self._display_orchestrator.aclose()
+                    for authorization in active:
+                        authorization.status = HHAuthorizationStatus.REVOKED
+                        authorization.revoked_at = now
+                        if authorization.runtime_id:
+                            authorization.destroy_pending = True
+                            authorization.destroy_last_error = None
+            if self._display_orchestrator is not None:
+                await self._reconcile_destroy_pending(limit=1000)
+        finally:
+            if self._display_orchestrator is not None:
+                await self._display_orchestrator.aclose()
 
     async def _reconcile_destroy_pending(
         self, *, limit=100, authorization_ids=None

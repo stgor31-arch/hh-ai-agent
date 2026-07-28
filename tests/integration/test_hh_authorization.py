@@ -13,7 +13,7 @@ import pytest_asyncio
 from cryptography.fernet import InvalidToken
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import app.security as security
@@ -1504,6 +1504,7 @@ class FakeDisplayOrchestrator:
     def __init__(self):
         self.requests = []
         self.destroyed = []
+        self.closed = False
         self.snapshot_entered = asyncio.Event()
         self.snapshot_release = asyncio.Event()
         self.block_snapshot = False
@@ -1543,7 +1544,7 @@ class FakeDisplayOrchestrator:
         self.destroyed.append(runtime_id)
 
     async def aclose(self):
-        return None
+        self.closed = True
 
 
 @pytest.mark.asyncio
@@ -1784,6 +1785,273 @@ async def test_destroy_outbox_retries_failures_without_blocking_other_runtimes(
     assert first_row.destroy_pending is False
     assert first_row.destroyed_at is not None
     assert orchestrator.destroyed[-1] == "runtime-destroy-first"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_and_quarantine_lock_authorizations_in_primary_key_order(
+    hh_session_factory,
+):
+    """Shutdown must not deadlock quarantine by scanning authorization rows."""
+
+    low_id = uuid.UUID("00000000-0000-0000-0000-000000000001")
+    high_id = uuid.UUID("ffffffff-ffff-ffff-ffff-fffffffffff0")
+    first_user_id = uuid.uuid4()
+    second_user_id = uuid.uuid4()
+    first_hash = "1" * 64
+    second_hash = "2" * 64
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    async with hh_session_factory() as session:
+        async with session.begin():
+            session.add_all(
+                [
+                    User(
+                        id=first_user_id,
+                        telegram_id=61821,
+                        state=UserState.READY,
+                    ),
+                    User(
+                        id=second_user_id,
+                        telegram_id=61822,
+                        state=UserState.READY,
+                    ),
+                ]
+            )
+            await session.flush()
+            session.add_all(
+                [
+                    HHAccount(
+                        user_id=first_user_id,
+                        state=HHAccountState.CONNECTED,
+                        hh_identity_version="v1",
+                        hh_identity_hash=first_hash,
+                    ),
+                    HHAccount(
+                        user_id=second_user_id,
+                        state=HHAccountState.CONNECTED,
+                        hh_identity_version="v2",
+                        hh_identity_hash=second_hash,
+                    ),
+                ]
+            )
+            session.add(
+                HHAuthorizationSession(
+                    id=high_id,
+                    user_id=first_user_id,
+                    generation=1,
+                    nonce_hash=security.hash_token("shutdown-high-first"),
+                    runtime_id="runtime-shutdown-high",
+                    status=HHAuthorizationStatus.ACTIVE,
+                    expires_at=expires_at,
+                )
+            )
+            await session.flush()
+            session.add(
+                HHAuthorizationSession(
+                    id=low_id,
+                    user_id=second_user_id,
+                    generation=1,
+                    nonce_hash=security.hash_token("shutdown-low-second"),
+                    runtime_id="runtime-shutdown-low",
+                    status=HHAuthorizationStatus.ACTIVE,
+                    expires_at=expires_at,
+                )
+            )
+
+    async with hh_session_factory() as session:
+        async with session.begin():
+            await session.execute(text("SET LOCAL enable_indexscan = off"))
+            await session.execute(text("SET LOCAL enable_bitmapscan = off"))
+            scan_order = list(
+                await session.scalars(
+                    select(HHAuthorizationSession.id).where(
+                        HHAuthorizationSession.status
+                        == HHAuthorizationStatus.ACTIVE
+                    )
+                )
+            )
+    assert scan_order == [high_id, low_id]
+    assert scan_order != sorted(scan_order)
+
+    role = contextvars.ContextVar("shutdown_quarantine_role", default=None)
+    quarantine_holds_low = asyncio.Event()
+    release_quarantine = asyncio.Event()
+    shutdown_query_started = asyncio.Event()
+    quarantine_paused = False
+    shutdown_pid = {}
+    database_errors = []
+
+    def selected_entity(statement):
+        descriptions = getattr(statement, "column_descriptions", ())
+        return descriptions[0].get("entity") if descriptions else None
+
+    class InterleavingSession(AsyncSession):
+        async def scalars(self, statement, *args, **kwargs):
+            nonlocal quarantine_paused
+            authorization_lock = (
+                selected_entity(statement) is HHAuthorizationSession
+                and getattr(statement, "_for_update_arg", None) is not None
+            )
+            if (
+                role.get() == "quarantine"
+                and authorization_lock
+                and not quarantine_paused
+            ):
+                quarantine_paused = True
+                await self.execute(
+                    select(HHAuthorizationSession.id)
+                    .where(HHAuthorizationSession.id == low_id)
+                    .with_for_update()
+                )
+                quarantine_holds_low.set()
+                await release_quarantine.wait()
+            elif role.get() == "shutdown" and authorization_lock:
+                await self.execute(text("SET LOCAL enable_indexscan = off"))
+                await self.execute(text("SET LOCAL enable_bitmapscan = off"))
+                shutdown_pid["value"] = await self.scalar(
+                    select(func.pg_backend_pid())
+                )
+                shutdown_query_started.set()
+            try:
+                return await super().scalars(statement, *args, **kwargs)
+            except DBAPIError as exc:
+                database_errors.append(exc)
+                raise
+
+    interleaving_factory = async_sessionmaker(
+        hh_session_factory.kw["bind"],
+        class_=InterleavingSession,
+        expire_on_commit=False,
+    )
+    orchestrator = FakeDisplayOrchestrator()
+    service = HHSessions(
+        interleaving_factory,
+        public_base_url="https://accounts.example.test",
+        display_orchestrator=orchestrator,
+    )
+    conflict = _HHIdentityConflictDetected(
+        first_user_id,
+        (("v1", first_hash), ("v2", second_hash)),
+    )
+
+    async def quarantine():
+        token = role.set("quarantine")
+        try:
+            return await service._quarantine_identity_conflict(conflict)
+        finally:
+            role.reset(token)
+
+    async def shutdown():
+        token = role.set("shutdown")
+        try:
+            return await service.shutdown()
+        finally:
+            role.reset(token)
+
+    quarantine_task = asyncio.create_task(quarantine())
+    await asyncio.wait_for(quarantine_holds_low.wait(), timeout=2)
+    shutdown_task = asyncio.create_task(shutdown())
+    await asyncio.wait_for(shutdown_query_started.wait(), timeout=2)
+
+    deadline = asyncio.get_running_loop().time() + 2
+    while True:
+        async with hh_session_factory() as session:
+            blockers = await session.scalar(
+                text("SELECT pg_blocking_pids(:pid)"),
+                {"pid": shutdown_pid["value"]},
+            )
+        if blockers:
+            break
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError("shutdown did not block on quarantine")
+        await asyncio.sleep(0.01)
+
+    release_quarantine.set()
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            quarantine_task,
+            shutdown_task,
+            return_exceptions=True,
+        ),
+        timeout=5,
+    )
+
+    assert database_errors == []
+    assert not [result for result in results if isinstance(result, BaseException)]
+    assert results[0] == tuple(sorted((first_user_id, second_user_id)))
+    assert orchestrator.closed is True
+
+    async with hh_session_factory() as session:
+        users = list(
+            await session.scalars(
+                select(User)
+                .where(User.id.in_((first_user_id, second_user_id)))
+                .order_by(User.id)
+            )
+        )
+        authorizations = list(
+            await session.scalars(
+                select(HHAuthorizationSession).order_by(
+                    HHAuthorizationSession.id
+                )
+            )
+        )
+    assert all(user.identity_conflicted_at is not None for user in users)
+    assert all(
+        authorization.status == HHAuthorizationStatus.REVOKED
+        for authorization in authorizations
+    )
+
+
+@pytest.mark.asyncio
+async def test_shutdown_closes_display_when_destroy_reconciliation_fails(
+    hh_session_factory,
+    monkeypatch,
+):
+    async with hh_session_factory() as session:
+        async with session.begin():
+            user = User(telegram_id=61823, state=UserState.HH_PENDING)
+            session.add(user)
+            await session.flush()
+            session.add(
+                HHAuthorizationSession(
+                    user_id=user.id,
+                    generation=1,
+                    nonce_hash=security.hash_token(
+                        "shutdown-reconciliation-failure"
+                    ),
+                    runtime_id="runtime-reconciliation-failure",
+                    status=HHAuthorizationStatus.ACTIVE,
+                    expires_at=datetime.now(timezone.utc)
+                    + timedelta(minutes=5),
+                )
+            )
+
+    orchestrator = FakeDisplayOrchestrator()
+    service = HHSessions(
+        hh_session_factory,
+        public_base_url="https://accounts.example.test",
+        display_orchestrator=orchestrator,
+    )
+
+    async def fail_reconciliation(*, limit=100, authorization_ids=None):
+        raise RuntimeError("injected reconciliation database failure")
+
+    monkeypatch.setattr(
+        service,
+        "_reconcile_destroy_pending",
+        fail_reconciliation,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="injected reconciliation database failure",
+    ):
+        await service.shutdown()
+    assert orchestrator.closed is True
+    async with hh_session_factory() as session:
+        authorization = await session.scalar(select(HHAuthorizationSession))
+    assert authorization.status == HHAuthorizationStatus.REVOKED
+    assert authorization.destroy_pending is True
 
 
 @pytest.mark.asyncio
