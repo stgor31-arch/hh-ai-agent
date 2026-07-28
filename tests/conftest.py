@@ -1,6 +1,12 @@
+import os
+
 import pytest
 
 import database
+
+
+os.environ.setdefault("SUBSCRIPTION_PRICE_STARS", "41")
+os.environ.setdefault("REGULAR_PRICE_STARS", "83")
 
 
 @pytest.fixture

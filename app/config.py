@@ -70,6 +70,12 @@ class Settings(BaseSettings):
     max_active_profiles: int = Field(3, validation_alias="MAX_ACTIVE_PROFILES")
     trial_card_limit: int = Field(3, validation_alias="TRIAL_CARD_LIMIT")
     trial_response_limit: int = Field(3, validation_alias="TRIAL_RESPONSE_LIMIT")
+    subscription_price_stars: int = Field(
+        validation_alias="SUBSCRIPTION_PRICE_STARS", gt=0
+    )
+    regular_price_stars: int = Field(
+        validation_alias="REGULAR_PRICE_STARS", gt=0
+    )
     administrator_telegram_ids: Annotated[Tuple[int, ...], NoDecode] = Field(
         (), validation_alias="ADMIN_TELEGRAM_IDS"
     )
@@ -120,6 +126,8 @@ class Settings(BaseSettings):
             "max_active_profiles": "MAX_ACTIVE_PROFILES",
             "trial_card_limit": "TRIAL_CARD_LIMIT",
             "trial_response_limit": "TRIAL_RESPONSE_LIMIT",
+            "subscription_price_stars": "SUBSCRIPTION_PRICE_STARS",
+            "regular_price_stars": "REGULAR_PRICE_STARS",
             "administrator_telegram_ids": "ADMIN_TELEGRAM_IDS",
             "hh_auth_enabled": "HH_AUTH_ENABLED",
             "hh_display_orchestrator_url": "HH_DISPLAY_ORCHESTRATOR_URL",
@@ -216,6 +224,10 @@ class Settings(BaseSettings):
                 )
         if self.hh_auth_max_sessions_per_user > self.hh_auth_max_global_sessions:
             raise ValueError("HH per-user session cap cannot exceed global cap")
+        if self.regular_price_stars < self.subscription_price_stars:
+            raise ValueError(
+                "REGULAR_PRICE_STARS cannot be below SUBSCRIPTION_PRICE_STARS"
+            )
         return self
 
 

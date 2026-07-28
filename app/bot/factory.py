@@ -3,11 +3,13 @@
 from aiogram import Bot, Dispatcher, Router
 
 from app.bot.middleware import TenantContextMiddleware
+from app.bot.billing_handlers import StarsBillingController, register_billing_handlers
 from app.bot.onboarding import OnboardingService, register_onboarding_handlers
 from app.bot.settings_handlers import SettingsController, register_settings_handlers
 from app.config import get_settings
 from app.db import async_session_factory
 from app.repositories.profiles import ProfileRepository
+from app.repositories.billing import BillingRepository
 from app.repositories.users import UsersRepository
 from app.services.profile_editor import HHAreaResolver, ProfileEditor
 from app.services.hh_sessions import HHSessions
@@ -27,6 +29,7 @@ def create_dispatcher(
     users_repository=None,
     status_service=None,
     hh_sessions=None,
+    billing_repository=None,
 ) -> Dispatcher:
     """Build a dispatcher for the additive multi-user flow, not legacy routes."""
 
@@ -40,6 +43,9 @@ def create_dispatcher(
     router = Router(name="onboarding")
     router.message.outer_middleware(TenantContextMiddleware(repository))
     router.callback_query.outer_middleware(TenantContextMiddleware(repository))
+    router.pre_checkout_query.outer_middleware(
+        TenantContextMiddleware(repository)
+    )
     authorization_sessions = hh_sessions or HHSessions(
         async_session_factory,
         public_base_url=getattr(
@@ -65,6 +71,17 @@ def create_dispatcher(
     )
     register_vacancy_handlers(
         router, VacancyController(SubmissionService(async_session_factory))
+    )
+    register_billing_handlers(
+        router,
+        StarsBillingController(
+            billing_repository
+            or BillingRepository(
+                async_session_factory,
+                subscription_price_stars=settings.subscription_price_stars,
+                regular_price_stars=settings.regular_price_stars,
+            )
+        ),
     )
     register_settings_handlers(
         router,

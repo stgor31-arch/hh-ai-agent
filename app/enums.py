@@ -88,12 +88,14 @@ class SubscriptionState(StringEnum):
 
 class PaymentProvider(StringEnum):
     TELEGRAM_STARS = "telegram_stars"
+    STARS = "telegram_stars"
     ROBOKASSA = "robokassa"
 
 
 class PaymentState(StringEnum):
     PENDING = "pending"
     PAID = "paid"
+    REFUND_PENDING = "refund_pending"
     FAILED = "failed"
     CANCELLED = "cancelled"
     REFUNDED = "refunded"

@@ -32,7 +32,12 @@ async def test_dispatcher_injects_configured_administrator_allowlist(monkeypatch
     monkeypatch.setattr(
         bot_factory,
         "get_settings",
-        lambda: SimpleNamespace(administrator_telegram_ids=(501, 502), max_active_profiles=3),
+        lambda: SimpleNamespace(
+            administrator_telegram_ids=(501, 502),
+            max_active_profiles=3,
+            subscription_price_stars=41,
+            regular_price_stars=83,
+        ),
     )
     monkeypatch.setattr(bot_factory, "UsersRepository", CapturingRepository)
 
@@ -53,7 +58,12 @@ async def test_dispatcher_wires_a_live_bounded_hh_area_resolver(monkeypatch):
     monkeypatch.setattr(
         bot_factory,
         "get_settings",
-        lambda: SimpleNamespace(administrator_telegram_ids=(), max_active_profiles=3),
+        lambda: SimpleNamespace(
+            administrator_telegram_ids=(),
+            max_active_profiles=3,
+            subscription_price_stars=41,
+            regular_price_stars=83,
+        ),
     )
     monkeypatch.setattr(bot_factory, "ProfileEditor", CapturingEditor)
 
@@ -68,7 +78,11 @@ async def test_status_handlers_precede_pending_profile_edit_catch_all(monkeypatc
         bot_factory,
         "get_settings",
         lambda: SimpleNamespace(
-            administrator_telegram_ids=(), max_active_profiles=3, trial_card_limit=3
+            administrator_telegram_ids=(),
+            max_active_profiles=3,
+            trial_card_limit=3,
+            subscription_price_stars=41,
+            regular_price_stars=83,
         ),
     )
 

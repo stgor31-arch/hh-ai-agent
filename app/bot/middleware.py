@@ -38,4 +38,7 @@ class TenantContextMiddleware(BaseMiddleware):
     async def _deny(self, event: Any, text: str) -> None:
         answer = getattr(event, "answer", None)
         if answer is not None:
-            await answer(text)
+            if getattr(event, "invoice_payload", None) is not None:
+                await answer(ok=False, error_message=text)
+            else:
+                await answer(text)

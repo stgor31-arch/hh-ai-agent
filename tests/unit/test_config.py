@@ -28,9 +28,31 @@ def test_settings_accept_versioned_keys():
         session_encryption_active_version="v1",
         hh_identity_hmac_keys=IDENTITY_KEY,
         hh_identity_hmac_active_version="v1",
+        subscription_price_stars=41,
+        regular_price_stars=83,
     )
     assert settings.search_interval_seconds == 1800
     assert settings.default_timezone == "Europe/Moscow"
+    assert settings.subscription_price_stars == 41
+    assert settings.regular_price_stars == 83
+
+
+def test_settings_require_explicit_independent_stars_quotes(monkeypatch):
+    monkeypatch.delenv("SUBSCRIPTION_PRICE_STARS", raising=False)
+    monkeypatch.delenv("REGULAR_PRICE_STARS", raising=False)
+    with pytest.raises(ValidationError, match="SUBSCRIPTION_PRICE_STARS"):
+        Settings(
+            database_url="postgresql+asyncpg://u:p@db/app",
+            redis_url="redis://redis:6379/0",
+            telegram_bot_token="1:secret",
+            public_base_url="https://example.test",
+            session_encryption_keys=(
+                "v1:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE"
+            ),
+            session_encryption_active_version="v1",
+            hh_identity_hmac_keys=IDENTITY_KEY,
+            hh_identity_hmac_active_version="v1",
+        )
 
 
 def test_settings_require_dedicated_versioned_hh_identity_hmac_key(

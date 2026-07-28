@@ -21,9 +21,11 @@ import app.security as security
 import app.models as models
 from app.models import (
     Base,
+    BillingQuote,
     HHAccount,
     Notification,
     Payment,
+    PaymentEventRecord,
     HHLoginToken,
     HHAuthorizationSession,
     Resume,
@@ -53,7 +55,9 @@ EXPECTED_TABLES = {
     "vacancies",
     "submission_attempts",
     "subscriptions",
+    "billing_quotes",
     "payments",
+    "payment_event_records",
     "audit_events",
     "notifications",
     "hh_login_tokens",
@@ -333,6 +337,16 @@ def test_orm_invoice_payload_is_a_constrained_hash():
     )
 
 
+def test_orm_billing_quotes_and_events_store_no_raw_invoice_secret():
+    assert "invoice_payload_hash" in BillingQuote.__table__.columns
+    assert "invoice_payload" not in BillingQuote.__table__.columns
+    assert {
+        "quote_id",
+        "provider_payment_charge_id",
+    } <= set(Payment.__table__.columns.keys())
+    assert "details" in PaymentEventRecord.__table__.columns
+
+
 def test_orm_current_version_relationship_is_deferred_and_deletion_safe():
     constraint = next(
         constraint
@@ -521,6 +535,10 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
     ]
     assert foreign_keys["fk_payments_subscription_user"]["constrained_columns"] == [
         "subscription_id",
+        "user_id",
+    ]
+    assert foreign_keys["fk_payments_quote_user"]["constrained_columns"] == [
+        "quote_id",
         "user_id",
     ]
     assert foreign_keys["fk_search_profiles_current_version_user"]["options"] == {
@@ -1239,6 +1257,47 @@ async def test_payment_cannot_reference_another_users_subscription(db_session):
             provider_charge_id="cross-tenant-payment",
             currency="XTR",
             gross_amount=290,
+        )
+    )
+
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_payment_cannot_reference_another_users_billing_quote(db_session):
+    owner = User(telegram_id=1_205)
+    other_user = User(telegram_id=1_206)
+    db_session.add_all([owner, other_user])
+    await db_session.flush()
+    now = datetime.now(timezone.utc)
+    quote = BillingQuote(
+        user_id=owner.id,
+        provider="telegram_stars",
+        currency="XTR",
+        gross_amount=41,
+        quoted_starts_at=now,
+        quoted_ends_at=now + timedelta(days=30),
+        promotional_price=True,
+        regular_reference_rub=700,
+        launch_reference_rub=290,
+        subscription_price_stars=41,
+        regular_price_stars=83,
+        invoice_payload_hash="d" * 64,
+        expected_telegram_id=owner.telegram_id,
+        expected_bot_id=1,
+        expires_at=now + timedelta(minutes=10),
+    )
+    db_session.add(quote)
+    await db_session.flush()
+    db_session.add(
+        Payment(
+            user_id=other_user.id,
+            quote_id=quote.id,
+            provider="telegram_stars",
+            provider_charge_id="cross-tenant-quote",
+            currency="XTR",
+            gross_amount=41,
         )
     )
 
