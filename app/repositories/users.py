@@ -54,6 +54,16 @@ class UsersRepository:
                     expires_at=expires_at.astimezone(timezone.utc),
                 )
                 session.add(invitation)
+                session.add(
+                    AuditEvent(
+                        user_id=administrator.id,
+                        actor_user_id=administrator.id,
+                        event_type="invitation_created",
+                        entity_type="invitation",
+                        entity_id=invitation.id,
+                        details=None,
+                    )
+                )
         return raw_token
 
     async def redeem_invitation(self, raw_token: str, telegram_id: int) -> User:

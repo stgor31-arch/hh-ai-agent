@@ -118,6 +118,12 @@ class Settings(BaseSettings):
     administrator_telegram_ids: Annotated[Tuple[int, ...], NoDecode] = Field(
         (), validation_alias="ADMIN_TELEGRAM_IDS"
     )
+    trial_identity_retention_days: int = Field(
+        365,
+        ge=1,
+        le=3650,
+        validation_alias="TRIAL_IDENTITY_RETENTION_DAYS",
+    )
     hh_auth_enabled: bool = Field(False, validation_alias="HH_AUTH_ENABLED")
     hh_display_orchestrator_url: str = Field(
         "", validation_alias="HH_DISPLAY_ORCHESTRATOR_URL"
@@ -181,6 +187,7 @@ class Settings(BaseSettings):
             "billing_legal_reviewed": "BILLING_LEGAL_REVIEWED",
             "robokassa_receipts_configured": "ROBOKASSA_RECEIPTS_CONFIGURED",
             "administrator_telegram_ids": "ADMIN_TELEGRAM_IDS",
+            "trial_identity_retention_days": "TRIAL_IDENTITY_RETENTION_DAYS",
             "hh_auth_enabled": "HH_AUTH_ENABLED",
             "hh_display_orchestrator_url": "HH_DISPLAY_ORCHESTRATOR_URL",
             "hh_display_public_base_url": "HH_DISPLAY_PUBLIC_BASE_URL",

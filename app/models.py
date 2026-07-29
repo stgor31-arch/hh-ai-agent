@@ -259,7 +259,7 @@ class HHAccount(UpdatedAtMixin, Base):
 
 
 class TrialIdentity(UpdatedAtMixin, Base):
-    """Permanent anti-abuse binding for one Telegram and one HH identity."""
+    """Active anti-abuse binding for one Telegram and one HH identity."""
 
     __tablename__ = "trial_identities"
     __table_args__ = (
@@ -302,6 +302,51 @@ class TrialIdentity(UpdatedAtMixin, Base):
     )
     responses_submitted: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
+    )
+
+
+class AccountDeletionRequest(CreatedAtMixin, Base):
+    """Hashed, user-bound two-step deletion request and resumable tombstone."""
+
+    __tablename__ = "account_deletion_requests"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_account_deletion_requests_user"),
+        UniqueConstraint("token_hash", name="uq_account_deletion_requests_token"),
+        CheckConstraint(
+            "token_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_account_deletion_requests_token_hash",
+        ),
+        CheckConstraint(
+            "completed_token_hash IS NULL OR "
+            "completed_token_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_account_deletion_requests_completed_token_hash",
+        ),
+        CheckConstraint(
+            "trial_identity_digest IS NULL OR "
+            "trial_identity_digest ~ '^[0-9a-f]{64}$'",
+            name="ck_account_deletion_requests_trial_digest",
+        ),
+        Index("ix_account_deletion_requests_expires", "expires_at"),
+        Index(
+            "ix_account_deletion_requests_trial_expiry",
+            "trial_digest_expires_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    completed_token_hash: Mapped[Optional[str]] = mapped_column(String(64))
+    trial_identity_digest: Mapped[Optional[str]] = mapped_column(String(64))
+    trial_digest_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
     )
 
 

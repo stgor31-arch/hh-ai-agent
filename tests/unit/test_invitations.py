@@ -65,6 +65,26 @@ async def test_invitation_is_single_use(user_repo):
 
 
 @pytest.mark.asyncio
+async def test_invitation_creation_is_audited_without_raw_token(user_repo):
+    repository, factory, admin_user_id = user_repo
+
+    token = await repository.create_invitation(
+        admin_user_id, datetime.now(timezone.utc) + timedelta(minutes=5)
+    )
+
+    async with factory() as session:
+        event = await session.scalar(
+            select(AuditEvent).where(
+                AuditEvent.event_type == "invitation_created"
+            )
+        )
+    assert event.user_id == admin_user_id
+    assert event.actor_user_id == admin_user_id
+    assert event.details is None
+    assert token not in str(event.__dict__)
+
+
+@pytest.mark.asyncio
 async def test_invitation_persists_only_a_hash_and_audits_redemption(user_repo):
     repository, factory, admin_user_id = user_repo
     token = await repository.create_invitation(
@@ -75,7 +95,11 @@ async def test_invitation_persists_only_a_hash_and_audits_redemption(user_repo):
 
     async with factory() as session:
         invitation = await session.scalar(select(Invitation))
-        event = await session.scalar(select(AuditEvent))
+        event = await session.scalar(
+            select(AuditEvent).where(
+                AuditEvent.event_type == "invitation_redeemed"
+            )
+        )
     assert invitation.token_hash == hash_token(token)
     assert token not in invitation.token_hash
     assert invitation.redeemed_by_user_id == user.id

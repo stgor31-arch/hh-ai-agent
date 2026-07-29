@@ -48,6 +48,7 @@ EXPECTED_TABLES = {
     "invitations",
     "hh_accounts",
     "trial_identities",
+    "account_deletion_requests",
     "resumes",
     "search_profiles",
     "search_profile_versions",
