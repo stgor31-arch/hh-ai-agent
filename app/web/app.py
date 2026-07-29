@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy import text
 
@@ -110,12 +111,34 @@ def create_app(
         )
 
     @app.get("/health")
-    async def health() -> dict:
+    async def health():
         async with engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
-        redis = Redis.from_url(get_settings().redis_url)
+        redis = Redis.from_url(settings.redis_url)
         try:
             await redis.ping()
+            if settings.environment == "production":
+                worker_names = (
+                    "scheduler",
+                    "search-worker",
+                    "submission-worker",
+                    "ai-worker",
+                )
+                workers = {}
+                for name in worker_names:
+                    heartbeat = await redis.get("heartbeat:%s" % name)
+                    workers[name] = "ok" if heartbeat == b"ok" else "stale"
+                healthy = all(value == "ok" for value in workers.values())
+                payload = {
+                    "ok": healthy,
+                    "database": "ok",
+                    "redis": "ok",
+                    "workers": workers,
+                }
+                return JSONResponse(
+                    status_code=200 if healthy else 503,
+                    content=payload,
+                )
         finally:
             await redis.aclose()
         return {"ok": True, "database": "ok", "redis": "ok"}

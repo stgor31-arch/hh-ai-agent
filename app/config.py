@@ -3,6 +3,7 @@
 import base64
 import binascii
 from functools import lru_cache
+import ipaddress
 import re
 from typing import Annotated, Tuple
 from urllib.parse import urlsplit
@@ -50,6 +51,7 @@ class Settings(BaseSettings):
     )
 
     database_url: str = Field(validation_alias="DATABASE_URL")
+    environment: str = Field("development", validation_alias="ENVIRONMENT")
     redis_url: str = Field(validation_alias="REDIS_URL")
     telegram_bot_token: str = Field(validation_alias="TG_BOT_TOKEN")
     public_base_url: str = Field(validation_alias="PUBLIC_BASE_URL")
@@ -155,12 +157,32 @@ class Settings(BaseSettings):
     hh_auth_cleanup_interval_seconds: int = Field(
         60, ge=10, le=600, validation_alias="HH_AUTH_CLEANUP_INTERVAL_SECONDS"
     )
+    operator_name: str = Field(
+        "placeholder", validation_alias="OPERATOR_NAME"
+    )
+    operator_inn: str = Field("placeholder", validation_alias="OPERATOR_INN")
+    backup_enabled: bool = Field(False, validation_alias="BACKUP_ENABLED")
+    backup_restore_verified: bool = Field(
+        False, validation_alias="BACKUP_RESTORE_VERIFIED"
+    )
+    encryption_key_rotation_confirmed: bool = Field(
+        False, validation_alias="ENCRYPTION_KEY_ROTATION_CONFIRMED"
+    )
+    secure_cookies: bool = Field(False, validation_alias="SECURE_COOKIES")
+    tls_enabled: bool = Field(False, validation_alias="TLS_ENABLED")
+    trusted_proxy_cidrs: str = Field(
+        "", validation_alias="TRUSTED_PROXY_CIDRS"
+    )
+    secrets_files_read_only: bool = Field(
+        False, validation_alias="SECRETS_FILES_READ_ONLY"
+    )
 
     def __init__(self, **values):
         """Allow explicit field-name construction without adding env aliases."""
 
         aliases = {
             "database_url": "DATABASE_URL",
+            "environment": "ENVIRONMENT",
             "redis_url": "REDIS_URL",
             "telegram_bot_token": "TG_BOT_TOKEN",
             "public_base_url": "PUBLIC_BASE_URL",
@@ -204,6 +226,17 @@ class Settings(BaseSettings):
             "hh_auth_max_sessions_per_user": "HH_AUTH_MAX_SESSIONS_PER_USER",
             "hh_login_token_retention_seconds": "HH_LOGIN_TOKEN_RETENTION_SECONDS",
             "hh_auth_cleanup_interval_seconds": "HH_AUTH_CLEANUP_INTERVAL_SECONDS",
+            "operator_name": "OPERATOR_NAME",
+            "operator_inn": "OPERATOR_INN",
+            "backup_enabled": "BACKUP_ENABLED",
+            "backup_restore_verified": "BACKUP_RESTORE_VERIFIED",
+            "encryption_key_rotation_confirmed": (
+                "ENCRYPTION_KEY_ROTATION_CONFIRMED"
+            ),
+            "secure_cookies": "SECURE_COOKIES",
+            "tls_enabled": "TLS_ENABLED",
+            "trusted_proxy_cidrs": "TRUSTED_PROXY_CIDRS",
+            "secrets_files_read_only": "SECRETS_FILES_READ_ONLY",
         }
         for field_name, alias in aliases.items():
             if field_name in values and alias not in values:
@@ -258,6 +291,79 @@ class Settings(BaseSettings):
             public_host in ("localhost", "127.0.0.1", "::1")
             or public_host.endswith(".test")
         )
+        if self.environment not in ("development", "test", "production"):
+            raise ValueError("ENVIRONMENT is invalid")
+        if self.environment == "production":
+            public_url = urlsplit(self.public_base_url)
+            if (
+                public_url.scheme != "https"
+                or not public_url.hostname
+                or public_url.username is not None
+                or public_url.password is not None
+                or public_url.query
+                or public_url.fragment
+            ):
+                raise ValueError("production PUBLIC_BASE_URL must use HTTPS")
+            if not self.backup_enabled:
+                raise ValueError("production backups must be enabled")
+            if not self.backup_restore_verified:
+                raise ValueError("production backup restore must be verified")
+            if not self.encryption_key_rotation_confirmed:
+                raise ValueError("production encryption key rotation is required")
+            if not self.secure_cookies:
+                raise ValueError("production secure cookies are required")
+            if not self.tls_enabled:
+                raise ValueError("production TLS is required")
+            try:
+                proxy_networks = tuple(
+                    ipaddress.ip_network(item.strip(), strict=True)
+                    for item in self.trusted_proxy_cidrs.split(",")
+                    if item.strip()
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    "production trusted proxies are invalid"
+                ) from exc
+            if not proxy_networks or any(
+                not network.is_private
+                or (
+                    network.version == 4 and network.prefixlen < 24
+                )
+                or (
+                    network.version == 6 and network.prefixlen < 64
+                )
+                for network in proxy_networks
+            ):
+                raise ValueError("production trusted proxies are required")
+            if not self.secrets_files_read_only:
+                raise ValueError("production secret files must be read-only")
+            operator_values = (self.operator_name, self.operator_inn)
+            if any(
+                not value.strip()
+                or "placeholder" in value.casefold()
+                or "example" in value.casefold()
+                for value in operator_values
+            ) or not (
+                self.operator_inn.isdecimal()
+                and len(self.operator_inn) in (10, 12)
+            ):
+                raise ValueError("production operator values are required")
+            legal_urls = (
+                self.billing_offer_url,
+                self.billing_refund_url,
+                self.billing_privacy_url,
+                self.trial_identity_policy_url,
+            )
+            if any(
+                urlsplit(url).scheme != "https"
+                or not urlsplit(url).hostname
+                or urlsplit(url).hostname.endswith(".invalid")
+                or urlsplit(url).hostname.startswith("example.")
+                for url in legal_urls
+            ):
+                raise ValueError("production legal URLs are required")
+            if self.robokassa_test_mode:
+                raise ValueError("production test payment mode is forbidden")
         if production_origin:
             if not self.trial_identity_legal_reviewed:
                 raise ValueError("retention legal review is required")

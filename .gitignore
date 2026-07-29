@@ -13,3 +13,16 @@ env/
 .idea/
 .worktrees/
 .superpowers/
+.env.*
+!.env.example
+backups/
+browser-data/
+private/
+*.dump
+*.dump.*
+*.age
+*.key
+*.pem
+*.pgpass
+playwright-report/
+test-results/
