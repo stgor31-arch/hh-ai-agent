@@ -34,6 +34,7 @@ class VerifiedRobokassaPayment:
     amount: Decimal
     order_id: str
     receipt_reference: str = ""
+    test_mode: bool = False
 
 
 class RobokassaClient:
@@ -124,8 +125,8 @@ class RobokassaClient:
             amount = Decimal(out_sum)
             if (
                 inv_id <= 0
+                or not amount.is_finite()
                 or amount != PRICE
-                or out_sum != format(amount, ".2f")
                 or not (8 <= len(order_id) <= 64)
             ):
                 raise ValueError
@@ -141,4 +142,5 @@ class RobokassaClient:
             amount=amount,
             order_id=order_id,
             receipt_reference=str(form.get("ReceiptId", ""))[:255],
+            test_mode=self.config.test_mode,
         )

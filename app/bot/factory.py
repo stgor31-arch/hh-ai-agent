@@ -79,34 +79,26 @@ def create_dispatcher(
         subscription_price_stars=settings.subscription_price_stars,
         regular_price_stars=settings.regular_price_stars,
     )
-    account_service = AccountBillingService(
-        async_session_factory,
-        billing,
-        RobokassaClient(
-            RobokassaConfig(
-                merchant_login=getattr(
-                    settings, "robokassa_merchant_login", "test-merchant"
-                ),
-                password1=getattr(settings, "robokassa_password1", "test-placeholder"),
-                password2=getattr(settings, "robokassa_password2", "test-placeholder"),
-                test_password1=getattr(settings, "robokassa_test_password1", "test-one"),
-                test_password2=getattr(settings, "robokassa_test_password2", "test-two"),
-                test_mode=getattr(settings, "robokassa_test_mode", True),
-                payment_method=getattr(
-                    settings, "robokassa_payment_method", "full_payment"
-                ),
-            )
-        ),
-        offer_url=getattr(
-            settings, "billing_offer_url", "https://example.invalid/offer"
-        ),
-        refund_url=getattr(
-            settings, "billing_refund_url", "https://example.invalid/refund"
-        ),
-        privacy_url=getattr(
-            settings, "billing_privacy_url", "https://example.invalid/privacy"
-        ),
-    )
+    account_service = None
+    if getattr(settings, "robokassa_enabled", False):
+        account_service = AccountBillingService(
+            async_session_factory,
+            billing,
+            RobokassaClient(
+                RobokassaConfig(
+                    merchant_login=settings.robokassa_merchant_login,
+                    password1=settings.robokassa_password1,
+                    password2=settings.robokassa_password2,
+                    test_password1=settings.robokassa_test_password1,
+                    test_password2=settings.robokassa_test_password2,
+                    test_mode=settings.robokassa_test_mode,
+                    payment_method=settings.robokassa_payment_method,
+                )
+            ),
+            offer_url=settings.billing_offer_url,
+            refund_url=settings.billing_refund_url,
+            privacy_url=settings.billing_privacy_url,
+        )
     register_billing_handlers(
         router,
         StarsBillingController(

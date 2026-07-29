@@ -12,7 +12,12 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from sqlalchemy import func, select
 
 from app.enums import PaymentProvider
-from app.models import AccountLoginToken, RobokassaOrder, Subscription
+from app.models import (
+    AccountCheckoutToken,
+    AccountLoginToken,
+    RobokassaOrder,
+    Subscription,
+)
 from app.repositories.billing import LAUNCH_REFERENCE_RUB
 from app.security import decrypt_bytes, encrypt_bytes, hash_token
 from app.services.advisory_locks import hold_user_external_boundary
@@ -42,9 +47,12 @@ def _headers(response):
     return response
 
 
-def _cookie(user_id):
+def _cookie(user_id, session_id):
     payload = json.dumps(
-        {"expires_at": int(time.time()) + ACCOUNT_COOKIE_TTL},
+        {
+            "expires_at": int(time.time()) + ACCOUNT_COOKIE_TTL,
+            "session_id": session_id,
+        },
         separators=(",", ":"),
     ).encode()
     return "%s.%s" % (
@@ -62,7 +70,9 @@ def _user_from_cookie(value):
         )
         if payload["expires_at"] < int(time.time()):
             raise ValueError
-        return user_id
+        if not isinstance(payload["session_id"], str):
+            raise ValueError
+        return user_id, payload["session_id"]
     except Exception as exc:
         raise HTTPException(401, "account session unavailable") from exc
 
@@ -159,6 +169,42 @@ class AccountBillingService:
             )
             return order, self.robokassa.checkout_link(parameters)
 
+    async def issue_checkout_token(self, user_id, session_id):
+        raw = secrets.token_urlsafe(32)
+        async with self.session_factory() as session:
+            async with session.begin():
+                now = await session.scalar(select(func.clock_timestamp()))
+                session.add(
+                    AccountCheckoutToken(
+                        user_id=user_id,
+                        token_hash=hash_token(raw),
+                        session_hash=hash_token(session_id),
+                        expires_at=now + ACCOUNT_TOKEN_TTL,
+                    )
+                )
+        return raw
+
+    async def consume_checkout_token(self, user_id, session_id, raw):
+        if not isinstance(raw, str) or not (20 <= len(raw) <= 512):
+            raise HTTPException(403, "checkout rejected")
+        async with self.session_factory() as session:
+            async with session.begin():
+                now = await session.scalar(select(func.clock_timestamp()))
+                token = await session.scalar(
+                    select(AccountCheckoutToken)
+                    .where(AccountCheckoutToken.token_hash == hash_token(raw))
+                    .with_for_update()
+                )
+                if (
+                    token is None
+                    or token.user_id != user_id
+                    or token.session_hash != hash_token(session_id)
+                    or token.consumed_at is not None
+                    or token.expires_at <= now
+                ):
+                    raise HTTPException(403, "checkout rejected")
+                token.consumed_at = now
+
     async def latest_order(self, user_id):
         async with self.session_factory() as session:
             return await session.scalar(
@@ -187,6 +233,7 @@ class AccountBillingService:
                 order_id=verified.order_id,
                 gross_amount=int(verified.amount * 100),
                 receipt_reference=verified.receipt_reference,
+                test_mode=verified.test_mode,
                 connection=connection,
             )
         return verified
@@ -198,10 +245,11 @@ def create_billing_router(service):
     @router.get("/account/exchange")
     async def exchange(token: str):
         user_id = await service.consume_account_token(token)
+        session_id = secrets.token_urlsafe(32)
         response = RedirectResponse("/account", status_code=303)
         response.set_cookie(
             ACCOUNT_COOKIE,
-            _cookie(user_id),
+            _cookie(user_id, session_id),
             max_age=ACCOUNT_COOKIE_TTL,
             secure=True,
             httponly=True,
@@ -212,7 +260,10 @@ def create_billing_router(service):
 
     @router.get("/account")
     async def account(request: Request):
-        user_id = _user_from_cookie(request.cookies.get(ACCOUNT_COOKIE, ""))
+        user_id, session_id = _user_from_cookie(
+            request.cookies.get(ACCOUNT_COOKIE, "")
+        )
+        csrf_token = await service.issue_checkout_token(user_id, session_id)
         async with service.session_factory() as session:
             end = await session.scalar(
                 select(func.max(Subscription.ends_at)).where(
@@ -224,16 +275,38 @@ def create_billing_router(service):
             "<!doctype html><title>Подписка</title><h1>Подписка</h1>"
             "<p>Активна до: %s</p>"
             "<form method=post action=/account/robokassa/checkout>"
+            '<input type="hidden" name="csrf_token" value="%s">'
             "<button>Оплатить 290 ₽ через Робокассу</button></form>"
             "<p>Оплата Stars доступна в Telegram.</p>"
             '<a href="%s">Оферта</a> <a href="%s">Возврат</a> '
             '<a href="%s">Конфиденциальность</a>'
-        ) % (end or "не активна", offer, refund, privacy)
+        ) % (end or "не активна", csrf_token, offer, refund, privacy)
         return _headers(HTMLResponse(html))
 
     @router.post("/account/robokassa/checkout")
     async def checkout(request: Request):
-        user_id = _user_from_cookie(request.cookies.get(ACCOUNT_COOKIE, ""))
+        user_id, session_id = _user_from_cookie(
+            request.cookies.get(ACCOUNT_COOKIE, "")
+        )
+        body = await request.body()
+        if len(body) > 2048:
+            raise HTTPException(403, "checkout rejected")
+        try:
+            form = dict(
+                parse_qsl(
+                    body.decode("ascii"),
+                    keep_blank_values=True,
+                    strict_parsing=True,
+                    max_num_fields=4,
+                )
+            )
+        except (UnicodeDecodeError, ValueError):
+            raise HTTPException(403, "checkout rejected")
+        if set(form) != {"csrf_token"}:
+            raise HTTPException(403, "checkout rejected")
+        await service.consume_checkout_token(
+            user_id, session_id, form["csrf_token"]
+        )
         _, url = await service.create_robokassa_order(user_id)
         return _headers(RedirectResponse(url, status_code=303))
 

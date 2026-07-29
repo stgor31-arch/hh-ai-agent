@@ -79,9 +79,43 @@ def upgrade():
         "robokassa_orders",
         ["user_id", "created_at"],
     )
+    op.create_table(
+        "account_checkout_tokens",
+        sa.Column("id", UUID(as_uuid=True), primary_key=True),
+        sa.Column(
+            "user_id",
+            UUID(as_uuid=True),
+            sa.ForeignKey("users.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column("token_hash", sa.String(64), nullable=False),
+        sa.Column("session_hash", sa.String(64), nullable=False),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("consumed_at", sa.DateTime(timezone=True)),
+        sa.Column(
+            "created_at", sa.DateTime(timezone=True),
+            server_default=sa.func.now(), nullable=False,
+        ),
+        sa.UniqueConstraint("token_hash", name="uq_account_checkout_tokens_hash"),
+        sa.CheckConstraint(
+            "token_hash ~ '^[0-9a-f]{64}$' AND "
+            "session_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_account_checkout_tokens_hashes",
+        ),
+    )
+    op.create_index(
+        "ix_account_checkout_tokens_user_expires",
+        "account_checkout_tokens",
+        ["user_id", "expires_at"],
+    )
 
 
 def downgrade():
+    op.drop_index(
+        "ix_account_checkout_tokens_user_expires",
+        table_name="account_checkout_tokens",
+    )
+    op.drop_table("account_checkout_tokens")
     op.drop_index(
         "ix_robokassa_orders_user_created", table_name="robokassa_orders"
     )

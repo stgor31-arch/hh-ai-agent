@@ -79,3 +79,13 @@ def test_result_rejects_unexpected_custom_parameter(robokassa):
 
     with pytest.raises(InvalidRobokassaSignature):
         robokassa.verify_result_notification(signed)
+
+
+def test_result_accepts_provider_decimal_scale_but_signs_raw_value(robokassa):
+    signed = robokassa.sign_result_fixture(
+        out_sum="290.000000", inv_id=42, order_id="ord_A1xx"
+    )
+    assert robokassa.verify_result_notification(signed).amount == Decimal("290.000000")
+    signed["OutSum"] = "290.00"
+    with pytest.raises(InvalidRobokassaSignature):
+        robokassa.verify_result_notification(signed)

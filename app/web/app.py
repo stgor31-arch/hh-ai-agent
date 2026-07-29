@@ -73,7 +73,10 @@ def create_app(
                 await sessions.shutdown()
 
     app = FastAPI(title="HH Approval Service", lifespan=lifespan)
-    if hasattr(settings, "subscription_price_stars"):
+    if (
+        hasattr(settings, "subscription_price_stars")
+        and getattr(settings, "robokassa_enabled", False)
+    ):
         billing = BillingRepository(
             async_session_factory,
             subscription_price_stars=settings.subscription_price_stars,

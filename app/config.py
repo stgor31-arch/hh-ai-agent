@@ -91,8 +91,11 @@ class Settings(BaseSettings):
     robokassa_test_password2: str = Field(
         "test-two", validation_alias="ROBOKASSA_TEST_PASSWORD2"
     )
+    robokassa_enabled: bool = Field(
+        False, validation_alias="ROBOKASSA_ENABLED"
+    )
     robokassa_test_mode: bool = Field(
-        True, validation_alias="ROBOKASSA_TEST_MODE"
+        False, validation_alias="ROBOKASSA_TEST_MODE"
     )
     robokassa_payment_method: str = Field(
         "full_payment", validation_alias="ROBOKASSA_PAYMENT_METHOD"
@@ -170,6 +173,7 @@ class Settings(BaseSettings):
             "robokassa_test_password1": "ROBOKASSA_TEST_PASSWORD1",
             "robokassa_test_password2": "ROBOKASSA_TEST_PASSWORD2",
             "robokassa_test_mode": "ROBOKASSA_TEST_MODE",
+            "robokassa_enabled": "ROBOKASSA_ENABLED",
             "robokassa_payment_method": "ROBOKASSA_PAYMENT_METHOD",
             "billing_offer_url": "BILLING_OFFER_URL",
             "billing_refund_url": "BILLING_REFUND_URL",
@@ -276,7 +280,7 @@ class Settings(BaseSettings):
             raise ValueError(
                 "REGULAR_PRICE_STARS cannot be below SUBSCRIPTION_PRICE_STARS"
             )
-        if not self.robokassa_test_mode:
+        if self.robokassa_enabled and not self.robokassa_test_mode:
             secrets = (
                 self.robokassa_merchant_login,
                 self.robokassa_password1,

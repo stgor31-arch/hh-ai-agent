@@ -269,6 +269,7 @@ class BillingRepository:
         order_id,
         gross_amount,
         receipt_reference="",
+        test_mode,
         connection,
     ) -> PaymentOutcome:
         """Activate a verified tenant-owned Robokassa order on the pinned connection."""
@@ -309,16 +310,19 @@ class BillingRepository:
                         or existing.gross_amount != gross_amount
                         or existing.currency != "RUB"
                         or existing.provider_charge_id != str(inv_id)
-                        or existing.status != PaymentState.PAID
+                        or existing.status
+                        not in (PaymentState.PAID, PaymentState.REFUND_PENDING)
                     ):
                         raise PaymentValidationError("Robokassa replay mismatch")
-                    subscription = await session.get(
-                        Subscription, existing.subscription_id
-                    )
-                    if subscription is None:
-                        raise PaymentValidationError(
-                            "Robokassa subscription is unavailable"
+                    subscription = None
+                    if existing.subscription_id is not None:
+                        subscription = await session.get(
+                            Subscription, existing.subscription_id
                         )
+                        if subscription is None:
+                            raise PaymentValidationError(
+                                "Robokassa subscription is unavailable"
+                            )
                     return PaymentOutcome(existing.status, subscription)
                 quote = await session.scalar(
                     select(BillingQuote)
@@ -329,7 +333,6 @@ class BillingRepository:
                     select(User).where(User.id == user_id).with_for_update()
                 )
                 now = await session.scalar(select(func.clock_timestamp()))
-                self._require_billable_user(user)
                 self._validate_quote(
                     quote,
                     user_id=user_id,
@@ -342,34 +345,55 @@ class BillingRepository:
                     allow_expired=True,
                 )
                 latest_end = await self._latest_paid_end(session, user_id)
-                if quote.promotional_price:
-                    await self._finalize_promotion(session, user, latest_end, now)
-                starts_at = max(v for v in (now, latest_end) if v is not None)
-                subscription = Subscription(
-                    user_id=user_id,
-                    kind=EntitlementKind.PAID,
-                    state=SubscriptionState.ACTIVE,
-                    starts_at=starts_at,
-                    ends_at=starts_at + SUBSCRIPTION_PERIOD,
-                    promotional_price=quote.promotional_price,
-                )
-                session.add(subscription)
-                await session.flush()
+                compensation_reason = "test_mode" if test_mode else None
+                if compensation_reason is None:
+                    try:
+                        self._require_billable_user(user)
+                        if quote.promotional_price:
+                            await self._finalize_promotion(
+                                session, user, latest_end, now
+                            )
+                    except (PaymentValidationError, PromotionUnavailable) as exc:
+                        compensation_reason = type(exc).__name__
+                subscription = None
+                starts_at = None
+                ends_at = None
+                status = PaymentState.REFUND_PENDING
+                if compensation_reason is None:
+                    starts_at = max(v for v in (now, latest_end) if v is not None)
+                    ends_at = starts_at + SUBSCRIPTION_PERIOD
+                    subscription = Subscription(
+                        user_id=user_id,
+                        kind=EntitlementKind.PAID,
+                        state=SubscriptionState.ACTIVE,
+                        starts_at=starts_at,
+                        ends_at=ends_at,
+                        promotional_price=quote.promotional_price,
+                    )
+                    session.add(subscription)
+                    await session.flush()
+                    status = PaymentState.PAID
                 payment = Payment(
                     id=uuid.uuid4(),
                     user_id=user_id,
-                    subscription_id=subscription.id,
+                    subscription_id=(
+                        subscription.id if subscription is not None else None
+                    ),
                     quote_id=quote.id,
                     provider=PaymentProvider.ROBOKASSA,
                     provider_charge_id=str(inv_id),
                     order_id=order_id,
                     currency="RUB",
                     gross_amount=gross_amount,
-                    provider_payload={"quote_id": str(quote.id)},
+                    provider_payload={
+                        "quote_id": str(quote.id),
+                        "compensation_reason": compensation_reason,
+                        "test_mode": bool(test_mode),
+                    },
                     entitlement_starts_at=starts_at,
-                    entitlement_ends_at=starts_at + SUBSCRIPTION_PERIOD,
+                    entitlement_ends_at=ends_at,
                     receipt_reference=(receipt_reference or None),
-                    status=PaymentState.PAID,
+                    status=status,
                     paid_at=now,
                 )
                 session.add(payment)
@@ -389,24 +413,36 @@ class BillingRepository:
                                 "currency": "RUB",
                                 "gross_amount": gross_amount,
                                 "quote_id": str(quote.id),
+                                "compensation_required": (
+                                    compensation_reason is not None
+                                ),
                             },
                         ),
                         AuditEvent(
                             user_id=user_id,
-                            event_type="payment_succeeded",
+                            event_type=(
+                                "payment_succeeded"
+                                if subscription is not None
+                                else "payment_compensation_required"
+                            ),
                             entity_type="payment",
                             entity_id=payment.id,
                             details={
                                 "provider": PaymentProvider.ROBOKASSA.value,
                                 "currency": "RUB",
                                 "gross_amount": gross_amount,
-                                "subscription_id": str(subscription.id),
+                                "subscription_id": (
+                                    str(subscription.id)
+                                    if subscription is not None
+                                    else None
+                                ),
+                                "compensation_reason": compensation_reason,
                             },
                         ),
                     )
                 )
                 await session.flush()
-                return PaymentOutcome(PaymentState.PAID, subscription)
+                return PaymentOutcome(status, subscription)
 
     async def validate_pre_checkout(
         self,

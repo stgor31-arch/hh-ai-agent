@@ -1137,6 +1137,32 @@ class RobokassaOrder(CreatedAtMixin, Base):
     receipt_reference: Mapped[Optional[str]] = mapped_column(String(255))
 
 
+class AccountCheckoutToken(CreatedAtMixin, Base):
+    """Single-use CSRF token bound to one encrypted account session."""
+
+    __tablename__ = "account_checkout_tokens"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_account_checkout_tokens_hash"),
+        CheckConstraint(
+            "token_hash ~ '^[0-9a-f]{64}$' AND "
+            "session_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_account_checkout_tokens_hashes",
+        ),
+        Index("ix_account_checkout_tokens_user_expires", "user_id", "expires_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    session_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
 class PaymentEventRecord(CreatedAtMixin, Base):
     """Append-only sanitized provider event audit."""
 
