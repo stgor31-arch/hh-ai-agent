@@ -131,32 +131,31 @@ def create_dispatcher(
         register_admin_handlers(
             router,
             AdminController(
-                AdminOperations(async_session_factory, repository),
+                AdminOperations(
+                    async_session_factory,
+                    repository,
+                    hh_sessions=authorization_sessions,
+                ),
                 administrator_telegram_ids=settings.administrator_telegram_ids,
             ),
         )
-    configured_identity_keys = getattr(settings, "hh_identity_hmac_keys", None)
-    if configured_identity_keys is None:
-        # Lightweight factory test doubles predate identity key configuration.
-        retention_key = b"factory-test-only-retention-key!!"
-    else:
-        identity_keys = dict(
-            entry.split(":", 1) for entry in configured_identity_keys.split(",")
-        )
-        encoded_retention_key = identity_keys[
-            settings.hh_identity_hmac_active_version
-        ]
-        encoded_retention_key += "=" * (-len(encoded_retention_key) % 4)
-        retention_key = base64.urlsafe_b64decode(
-            encoded_retention_key.encode("ascii")
-        )
+    identity_keys = dict(
+        entry.split(":", 1)
+        for entry in settings.hh_identity_hmac_keys.split(",")
+    )
+    encoded_retention_key = identity_keys[
+        settings.hh_identity_hmac_active_version
+    ]
+    encoded_retention_key += "=" * (-len(encoded_retention_key) % 4)
+    retention_key = base64.urlsafe_b64decode(
+        encoded_retention_key.encode("ascii")
+    )
     register_account_deletion_handlers(
         router,
         AccountDeletionService(
             async_session_factory,
-            trial_identity_retention_days=getattr(
-                settings, "trial_identity_retention_days", 365
-            ),
+            hh_sessions=authorization_sessions,
+            trial_identity_retention_days=settings.trial_identity_retention_days,
             trial_identity_hmac_key=retention_key,
         ),
     )

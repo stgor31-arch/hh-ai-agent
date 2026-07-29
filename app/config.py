@@ -119,10 +119,16 @@ class Settings(BaseSettings):
         (), validation_alias="ADMIN_TELEGRAM_IDS"
     )
     trial_identity_retention_days: int = Field(
-        365,
         ge=1,
         le=3650,
         validation_alias="TRIAL_IDENTITY_RETENTION_DAYS",
+    )
+    trial_identity_legal_reviewed: bool = Field(
+        False, validation_alias="TRIAL_IDENTITY_LEGAL_REVIEWED"
+    )
+    trial_identity_policy_url: str = Field(
+        "https://example.invalid/privacy",
+        validation_alias="TRIAL_IDENTITY_POLICY_URL",
     )
     hh_auth_enabled: bool = Field(False, validation_alias="HH_AUTH_ENABLED")
     hh_display_orchestrator_url: str = Field(
@@ -188,6 +194,8 @@ class Settings(BaseSettings):
             "robokassa_receipts_configured": "ROBOKASSA_RECEIPTS_CONFIGURED",
             "administrator_telegram_ids": "ADMIN_TELEGRAM_IDS",
             "trial_identity_retention_days": "TRIAL_IDENTITY_RETENTION_DAYS",
+            "trial_identity_legal_reviewed": "TRIAL_IDENTITY_LEGAL_REVIEWED",
+            "trial_identity_policy_url": "TRIAL_IDENTITY_POLICY_URL",
             "hh_auth_enabled": "HH_AUTH_ENABLED",
             "hh_display_orchestrator_url": "HH_DISPLAY_ORCHESTRATOR_URL",
             "hh_display_public_base_url": "HH_DISPLAY_PUBLIC_BASE_URL",
@@ -245,6 +253,23 @@ class Settings(BaseSettings):
             self.session_encryption_active_version,
             "SESSION_ENCRYPTION_KEYS",
         )
+        public_host = urlsplit(self.public_base_url).hostname or ""
+        production_origin = not (
+            public_host in ("localhost", "127.0.0.1", "::1")
+            or public_host.endswith(".test")
+        )
+        if production_origin:
+            if not self.trial_identity_legal_reviewed:
+                raise ValueError("retention legal review is required")
+            policy = urlsplit(self.trial_identity_policy_url)
+            if (
+                policy.scheme != "https"
+                or not policy.hostname
+                or policy.username is not None
+                or policy.password is not None
+                or policy.fragment
+            ):
+                raise ValueError("retention policy URL must be secure HTTPS")
         _validated_key_versions(
             self.hh_identity_hmac_keys,
             self.hh_identity_hmac_active_version,

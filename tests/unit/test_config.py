@@ -54,6 +54,61 @@ def test_robokassa_defaults_fail_closed_in_production_mode():
     assert settings.robokassa_enabled is False
 
 
+def test_trial_identity_retention_duration_has_no_silent_default(monkeypatch):
+    monkeypatch.delenv("TRIAL_IDENTITY_RETENTION_DAYS", raising=False)
+
+    with pytest.raises(
+        ValidationError, match="TRIAL_IDENTITY_RETENTION_DAYS"
+    ):
+        Settings(
+            database_url="postgresql+asyncpg://u:p@db/app",
+            redis_url="redis://redis:6379/0",
+            telegram_bot_token="1:secret",
+            public_base_url="https://example.test",
+            session_encryption_keys=(
+                "v1:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE"
+            ),
+            session_encryption_active_version="v1",
+            hh_identity_hmac_keys=IDENTITY_KEY,
+            hh_identity_hmac_active_version="v1",
+            subscription_price_stars=41,
+            regular_price_stars=83,
+        )
+
+
+def test_production_retention_requires_legal_approval_and_https_policy():
+    common = dict(
+        database_url="postgresql+asyncpg://u:p@db/app",
+        redis_url="redis://redis:6379/0",
+        telegram_bot_token="1:secret",
+        public_base_url="https://service.example.ru",
+        session_encryption_keys=(
+            "v1:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE"
+        ),
+        session_encryption_active_version="v1",
+        hh_identity_hmac_keys=IDENTITY_KEY,
+        hh_identity_hmac_active_version="v1",
+        subscription_price_stars=41,
+        regular_price_stars=83,
+        trial_identity_retention_days=365,
+    )
+    with pytest.raises(ValidationError, match="retention legal review"):
+        Settings(**common)
+    with pytest.raises(ValidationError, match="retention policy URL"):
+        Settings(
+            **common,
+            trial_identity_legal_reviewed=True,
+            trial_identity_policy_url="http://service.example.ru/privacy",
+        )
+
+    settings = Settings(
+        **common,
+        trial_identity_legal_reviewed=True,
+        trial_identity_policy_url="https://service.example.ru/privacy",
+    )
+    assert settings.trial_identity_retention_days == 365
+
+
 def test_enabling_production_robokassa_rejects_placeholder_configuration():
     with pytest.raises(ValidationError, match="production Robokassa credentials"):
         Settings(

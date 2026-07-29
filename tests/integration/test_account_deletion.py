@@ -22,6 +22,7 @@ from app.models import (
     AuditEvent,
     Base,
     HHAccount,
+    HHAuthorizationSession,
     HHLoginToken,
     Notification,
     Payment,
@@ -35,6 +36,7 @@ from app.models import (
     Vacancy,
 )
 from app.bot.admin_handlers import AdminOperations, AdminUnavailable
+from app.bot.middleware import TenantContextMiddleware
 from app.repositories.users import UsersRepository
 from app.security import hash_token
 from app.services.account_deletion import (
@@ -45,6 +47,32 @@ from app.services.advisory_locks import hold_user_external_boundary
 
 
 pytestmark = pytest.mark.asyncio
+
+
+class FakeHHSessions:
+    def __init__(self, *, pending=False):
+        self.pending = pending
+        self.calls = []
+
+    async def destroy_user_runtimes(self, user_id):
+        self.calls.append(user_id)
+        if self.pending:
+            from app.services.hh_sessions import HHRuntimeDestructionPending
+
+            raise HHRuntimeDestructionPending("runtime destruction pending")
+
+
+def _deletion_service(factory, *, pending=False, retention_days=365):
+    hh_sessions = FakeHHSessions(pending=pending)
+    return (
+        AccountDeletionService(
+            factory,
+            hh_sessions=hh_sessions,
+            trial_identity_retention_days=retention_days,
+            trial_identity_hmac_key=b"k" * 32,
+        ),
+        hh_sessions,
+    )
 
 
 @pytest_asyncio.fixture
@@ -118,16 +146,13 @@ async def _seed_sensitive_user(factory, telegram_id=12001):
 
 async def test_confirmed_deletion_removes_sensitive_artifacts(deletion_database):
     user = await _seed_sensitive_user(deletion_database)
-    service = AccountDeletionService(
-        deletion_database,
-        trial_identity_retention_days=365,
-        trial_identity_hmac_key=b"k" * 32,
-    )
+    service, hh_sessions = _deletion_service(deletion_database)
 
     token = await service.request_deletion(user.id)
     result = await service.confirm_deletion(user.id, token)
 
     assert result.completed is True
+    assert hh_sessions.calls == [user.id]
     async with deletion_database() as session:
         stored_user = await session.get(User, user.id)
         account = await session.scalar(
@@ -166,11 +191,7 @@ async def test_deletion_token_is_hashed_bound_single_use_and_db_clock_expiry(
 ):
     first = await _seed_sensitive_user(deletion_database, telegram_id=12002)
     second = await _seed_sensitive_user(deletion_database, telegram_id=12003)
-    service = AccountDeletionService(
-        deletion_database,
-        trial_identity_retention_days=365,
-        trial_identity_hmac_key=b"k" * 32,
-    )
+    service, _ = _deletion_service(deletion_database)
     token = await service.request_deletion(first.id)
     async with deletion_database() as session:
         request = await session.scalar(
@@ -191,11 +212,7 @@ async def test_expired_db_clock_token_cannot_suspend_or_delete(
     deletion_database,
 ):
     user = await _seed_sensitive_user(deletion_database, telegram_id=12006)
-    service = AccountDeletionService(
-        deletion_database,
-        trial_identity_retention_days=365,
-        trial_identity_hmac_key=b"k" * 32,
-    )
+    service, _ = _deletion_service(deletion_database)
     token = await service.request_deletion(user.id)
     async with deletion_database() as session:
         async with session.begin():
@@ -220,11 +237,7 @@ async def test_deletion_serializes_with_external_boundary_without_tiny_pool_dead
     deletion_database,
 ):
     user = await _seed_sensitive_user(deletion_database, telegram_id=12004)
-    service = AccountDeletionService(
-        deletion_database,
-        trial_identity_retention_days=365,
-        trial_identity_hmac_key=b"k" * 32,
-    )
+    service, _ = _deletion_service(deletion_database)
     token = await service.request_deletion(user.id)
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -245,27 +258,59 @@ async def test_deletion_serializes_with_external_boundary_without_tiny_pool_dead
     assert result.completed is True
 
 
+async def test_cancelled_boundary_wait_releases_pool_and_resumes_same_request(
+    deletion_database,
+):
+    user = await _seed_sensitive_user(deletion_database, telegram_id=12009)
+    service, _ = _deletion_service(deletion_database)
+    token = await service.request_deletion(user.id)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def outbound():
+        async with hold_user_external_boundary(deletion_database, user.id):
+            entered.set()
+            await release.wait()
+
+    holder = asyncio.create_task(outbound())
+    await entered.wait()
+    confirmation = asyncio.create_task(
+        service.confirm_deletion(user.id, token)
+    )
+    await asyncio.sleep(0.05)
+    confirmation.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await confirmation
+    release.set()
+    await holder
+
+    resumed = await asyncio.wait_for(
+        service.confirm_deletion(user.id, token), timeout=3
+    )
+    assert resumed.completed is True
+
+
 async def test_trial_identity_retention_requires_bounded_explicit_policy_and_cleanup(
     deletion_database,
 ):
     with pytest.raises(ValueError):
         AccountDeletionService(
             deletion_database,
+            hh_sessions=FakeHHSessions(),
             trial_identity_retention_days=None,
             trial_identity_hmac_key=b"k" * 32,
         )
     with pytest.raises(ValueError):
         AccountDeletionService(
             deletion_database,
+            hh_sessions=FakeHHSessions(),
             trial_identity_retention_days=0,
             trial_identity_hmac_key=b"k" * 32,
         )
 
     user = await _seed_sensitive_user(deletion_database, telegram_id=12005)
-    service = AccountDeletionService(
-        deletion_database,
-        trial_identity_retention_days=30,
-        trial_identity_hmac_key=b"k" * 32,
+    service, _ = _deletion_service(
+        deletion_database, retention_days=30
     )
     await service.confirm_deletion(user.id, await service.request_deletion(user.id))
     async with deletion_database() as session:
@@ -287,6 +332,76 @@ async def test_trial_identity_retention_requires_bounded_explicit_policy_and_cle
             )
         )
     assert request.trial_identity_digest is None
+
+
+async def test_deletion_stays_pending_until_runtime_destroy_is_acknowledged(
+    deletion_database,
+):
+    user = await _seed_sensitive_user(deletion_database, telegram_id=12007)
+    service, hh_sessions = _deletion_service(
+        deletion_database, pending=True
+    )
+    token = await service.request_deletion(user.id)
+
+    pending = await service.confirm_deletion(user.id, token)
+
+    assert pending.completed is False
+    async with deletion_database() as session:
+        stored_user = await session.get(User, user.id)
+        request = await session.scalar(
+            select(AccountDeletionRequest).where(
+                AccountDeletionRequest.user_id == user.id
+            )
+        )
+        account = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == user.id)
+        )
+    assert stored_user.state == UserState.SUSPENDED
+    assert stored_user.deleted_at is None
+    assert request.stopped_at is not None
+    assert request.completed_at is None
+    assert account.encrypted_session is None
+
+    hh_sessions.pending = False
+    completed = await service.confirm_deletion(user.id, token)
+    assert completed.completed is True
+    assert hh_sessions.calls == [user.id, user.id]
+
+
+async def test_consumed_token_does_not_expire_while_waiting_for_boundary(
+    deletion_database,
+):
+    user = await _seed_sensitive_user(deletion_database, telegram_id=12008)
+    service, _ = _deletion_service(deletion_database)
+    token = await service.request_deletion(user.id)
+    initiated = asyncio.Event()
+    release = asyncio.Event()
+    original_stop = service._stop_new_work
+
+    async def delayed_stop(user_id, digest):
+        initiated.set()
+        await release.wait()
+        await original_stop(user_id, digest)
+
+    service._stop_new_work = delayed_stop
+    confirmation = asyncio.create_task(
+        service.confirm_deletion(user.id, token)
+    )
+    await initiated.wait()
+    async with deletion_database() as session:
+        async with session.begin():
+            request = await session.scalar(
+                select(AccountDeletionRequest)
+                .where(AccountDeletionRequest.user_id == user.id)
+                .with_for_update()
+            )
+            assert request.consumed_at is not None
+            request.expires_at = (
+                await session.scalar(select(func.clock_timestamp()))
+            ) - timedelta(seconds=1)
+    release.set()
+    result = await asyncio.wait_for(confirmation, timeout=3)
+    assert result.completed is True
 
 
 async def test_admin_retry_is_tenant_bound_idempotent_and_compare_and_set(
@@ -331,12 +446,25 @@ async def test_admin_retry_is_tenant_bound_idempotent_and_compare_and_set(
                 state=SearchJobState.FAILED,
                 failure_code="TRANSIENT",
             )
-            session.add(job)
+            second_job = SearchJob(
+                user_id=owner.id,
+                profile_id=profile.id,
+                profile_version_id=version.id,
+                scheduled_slot=(
+                    await session.scalar(select(func.clock_timestamp()))
+                )
+                + timedelta(minutes=1),
+                state=SearchJobState.FAILED,
+                failure_code="TRANSIENT",
+            )
+            session.add_all((job, second_job))
         job_id = job.id
+        second_job_id = second_job.id
 
     operations = AdminOperations(
         deletion_database,
         UsersRepository(deletion_database, administrator_telegram_ids=(12901,)),
+        hh_sessions=FakeHHSessions(),
     )
     first, second = await asyncio.gather(
         operations.retry_failed_job(
@@ -351,6 +479,18 @@ async def test_admin_retry_is_tenant_bound_idempotent_and_compare_and_set(
         await operations.retry_failed_job(
             admin.id, other.id, job_id, "cross-tenant-key"
         )
+    with pytest.raises(AdminUnavailable):
+        await operations.retry_failed_job(
+            admin.id, owner.id, second_job_id, "same-retry-key"
+        )
+    async with deletion_database() as session:
+        async with session.begin():
+            stored_owner = await session.get(User, owner.id)
+            stored_owner.state = UserState.SUSPENDED
+    with pytest.raises(AdminUnavailable):
+        await operations.retry_failed_job(
+            admin.id, owner.id, second_job_id, "new-key"
+        )
     async with deletion_database() as session:
         stored = await session.get(SearchJob, job_id)
         events = list(
@@ -363,3 +503,163 @@ async def test_admin_retry_is_tenant_bound_idempotent_and_compare_and_set(
     assert stored.state == SearchJobState.SCHEDULED
     assert len(events) == 1
     assert events[0].details is None
+
+
+async def test_admin_suspend_uses_external_boundary_and_atomically_revokes_work(
+    deletion_database,
+):
+    admin = User(telegram_id=12911, state=UserState.READY)
+    owner = User(telegram_id=12912, state=UserState.READY)
+    async with deletion_database() as session:
+        async with session.begin():
+            session.add_all((admin, owner))
+            await session.flush()
+            resume = Resume(
+                user_id=owner.id,
+                hh_resume_id="suspend-resume",
+                title="Suspend",
+            )
+            profile = SearchProfile(
+                user_id=owner.id, name="Suspend", is_active=True
+            )
+            session.add_all((resume, profile))
+            await session.flush()
+            version = SearchProfileVersion(
+                user_id=owner.id,
+                profile_id=profile.id,
+                version=1,
+                queries=["sales"],
+                target_titles=["Sales"],
+                hh_area_id="77",
+                hh_area_name="Москва",
+                minimum_salary_rub=290000,
+                include_without_salary=False,
+                work_formats=[],
+                resume_id=resume.id,
+            )
+            session.add(version)
+            await session.flush()
+            profile.current_version_id = version.id
+            job = SearchJob(
+                user_id=owner.id,
+                profile_id=profile.id,
+                profile_version_id=version.id,
+                scheduled_slot=await session.scalar(
+                    select(func.clock_timestamp())
+                ),
+                state=SearchJobState.RUNNING,
+                claim_id=uuid.uuid4(),
+            )
+            session.add(job)
+            session.add(
+                HHAccount(
+                    user_id=owner.id,
+                    state=HHAccountState.CONNECTED,
+                    encrypted_session="private",
+                )
+            )
+            session.add(
+                HHAuthorizationSession(
+                    user_id=owner.id,
+                    generation=1,
+                    nonce_hash="f" * 64,
+                    status="active",
+                    expires_at=(
+                        await session.scalar(select(func.clock_timestamp()))
+                    )
+                    + timedelta(minutes=15),
+                )
+            )
+    hh_sessions = FakeHHSessions()
+    operations = AdminOperations(
+        deletion_database,
+        UsersRepository(
+            deletion_database, administrator_telegram_ids=(12911,)
+        ),
+        hh_sessions=hh_sessions,
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def outbound():
+        async with hold_user_external_boundary(deletion_database, owner.id):
+            entered.set()
+            await release.wait()
+
+    holder = asyncio.create_task(outbound())
+    await entered.wait()
+    suspension = asyncio.create_task(
+        operations.suspend_user(admin.id, owner.id)
+    )
+    await asyncio.sleep(0.05)
+    assert not suspension.done()
+    release.set()
+    await asyncio.wait_for(suspension, timeout=3)
+    await holder
+
+    async with deletion_database() as session:
+        stored = await session.get(User, owner.id)
+        profile = await session.scalar(
+            select(SearchProfile).where(SearchProfile.user_id == owner.id)
+        )
+        account = await session.scalar(
+            select(HHAccount).where(HHAccount.user_id == owner.id)
+        )
+        job = await session.scalar(
+            select(SearchJob).where(SearchJob.user_id == owner.id)
+        )
+        authorization = await session.scalar(
+            select(HHAuthorizationSession).where(
+                HHAuthorizationSession.user_id == owner.id
+            )
+        )
+        audit = await session.scalar(
+            select(AuditEvent).where(
+                AuditEvent.event_type == "user_suspended"
+            )
+        )
+    assert stored.state == UserState.SUSPENDED
+    assert profile.is_active is False
+    assert account.encrypted_session is None
+    assert job.state == SearchJobState.FAILED
+    assert job.claim_id is None
+    assert authorization.status.value == "revoked"
+    assert audit.details is None
+    assert hh_sessions.calls == [owner.id]
+
+
+async def test_middleware_allows_only_pending_deletion_commands_for_suspended_owner(
+    deletion_database,
+):
+    owner = await _seed_sensitive_user(deletion_database, telegram_id=12921)
+    service, _ = _deletion_service(deletion_database, pending=True)
+    token = await service.request_deletion(owner.id)
+    await service.confirm_deletion(owner.id, token)
+    replacement_token = await service.request_deletion(owner.id)
+    middleware = TenantContextMiddleware(UsersRepository(deletion_database))
+    handled = []
+
+    async def handler(event, data):
+        handled.append(data["user_id"])
+        return "handled"
+
+    confirm = type(
+        "Event",
+        (),
+        {
+            "from_user": type("TelegramUser", (), {"id": 12921})(),
+            "text": "/confirm_delete " + replacement_token,
+        },
+    )()
+    ordinary = type(
+        "Event",
+        (),
+        {
+            "from_user": type("TelegramUser", (), {"id": 12921})(),
+            "text": "/status",
+            "answer": None,
+        },
+    )()
+    assert await middleware(handler, confirm, {}) == "handled"
+    assert await middleware(handler, ordinary, {}) is None
+    assert handled == [owner.id]

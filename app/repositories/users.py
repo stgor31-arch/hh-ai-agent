@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.enums import UserState
-from app.models import AuditEvent, Invitation, User
+from app.models import AccountDeletionRequest, AuditEvent, Invitation, User
 from app.security import hash_token
 
 
@@ -129,6 +129,19 @@ class UsersRepository:
         async with self._session_factory() as owned_session:
             return await owned_session.scalar(
                 select(User).where(User.telegram_id == telegram_id)
+            )
+
+    async def has_pending_deletion(self, user_id) -> bool:
+        """Return only the coarse resumable-deletion authorization state."""
+
+        async with self._session_factory() as session:
+            return bool(
+                await session.scalar(
+                    select(AccountDeletionRequest.id).where(
+                        AccountDeletionRequest.user_id == user_id,
+                        AccountDeletionRequest.completed_at.is_(None),
+                    )
+                )
             )
 
     async def accept_consent(

@@ -28,6 +28,8 @@ def upgrade():
         sa.Column("token_hash", sa.String(64), nullable=False),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("consumed_at", sa.DateTime(timezone=True)),
+        sa.Column("stopped_at", sa.DateTime(timezone=True)),
+        sa.Column("external_destroyed_at", sa.DateTime(timezone=True)),
         sa.Column("completed_at", sa.DateTime(timezone=True)),
         sa.Column("completed_token_hash", sa.String(64)),
         sa.Column("trial_identity_digest", sa.String(64)),
@@ -57,6 +59,11 @@ def upgrade():
             "trial_identity_digest IS NULL OR "
             "trial_identity_digest ~ '^[0-9a-f]{64}$'",
             name="ck_account_deletion_requests_trial_digest",
+        ),
+        sa.CheckConstraint(
+            "(trial_identity_digest IS NULL) = "
+            "(trial_digest_expires_at IS NULL)",
+            name="ck_account_deletion_requests_trial_digest_pair",
         ),
     )
     op.create_index(

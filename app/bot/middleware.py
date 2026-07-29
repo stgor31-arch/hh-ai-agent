@@ -42,6 +42,20 @@ class TenantContextMiddleware(BaseMiddleware):
             data["user_id"] = user.id
             return await handler(event, data)
         if user.state in (UserState.SUSPENDED, UserState.DELETED):
+            deletion_command = (
+                bool(command)
+                and command[0].split("@", 1)[0]
+                in ("/delete_me", "/confirm_delete")
+            )
+            pending_deletion = (
+                user.state == UserState.SUSPENDED
+                and deletion_command
+                and await self._users_repository.has_pending_deletion(user.id)
+            )
+            if pending_deletion:
+                data["tenant_user"] = user
+                data["user_id"] = user.id
+                return await handler(event, data)
             await self._deny(event, "Доступ к сервису ограничен.")
             return None
 

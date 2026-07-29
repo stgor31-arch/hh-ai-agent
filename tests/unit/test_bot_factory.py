@@ -44,6 +44,11 @@ async def test_dispatcher_injects_configured_administrator_allowlist(monkeypatch
             max_active_profiles=3,
             subscription_price_stars=41,
             regular_price_stars=83,
+            hh_identity_hmac_keys=(
+                "v1:aWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWk"
+            ),
+            hh_identity_hmac_active_version="v1",
+            trial_identity_retention_days=365,
         ),
     )
     monkeypatch.setattr(bot_factory, "UsersRepository", CapturingRepository)
@@ -70,6 +75,11 @@ async def test_dispatcher_wires_a_live_bounded_hh_area_resolver(monkeypatch):
             max_active_profiles=3,
             subscription_price_stars=41,
             regular_price_stars=83,
+            hh_identity_hmac_keys=(
+                "v1:aWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWk"
+            ),
+            hh_identity_hmac_active_version="v1",
+            trial_identity_retention_days=365,
         ),
     )
     monkeypatch.setattr(bot_factory, "ProfileEditor", CapturingEditor)
@@ -90,6 +100,11 @@ async def test_status_handlers_precede_pending_profile_edit_catch_all(monkeypatc
             trial_card_limit=3,
             subscription_price_stars=41,
             regular_price_stars=83,
+            hh_identity_hmac_keys=(
+                "v1:aWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWk"
+            ),
+            hh_identity_hmac_active_version="v1",
+            trial_identity_retention_days=365,
         ),
     )
 

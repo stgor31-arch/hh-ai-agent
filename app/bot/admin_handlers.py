@@ -7,10 +7,29 @@ from datetime import datetime, timedelta, timezone
 from aiogram import Router
 from aiogram.filters import Command
 from aiogram.types import Message
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.enums import SearchJobState, UserState
-from app.models import AuditEvent, HHAccount, SearchJob, Subscription, User
+from app.enums import (
+    HHAuthorizationStatus,
+    NotificationState,
+    SearchJobState,
+    SubmissionState,
+    UserState,
+)
+from app.models import (
+    AuditEvent,
+    HHAccount,
+    HHAuthorizationSession,
+    Notification,
+    SearchJob,
+    SearchProfile,
+    SubmissionAttempt,
+    Subscription,
+    User,
+)
+from app.services.advisory_locks import hold_user_external_boundary
+from app.services.hh_sessions import HHRuntimeDestructionPending
 
 
 _ERROR_CODE = re.compile(r"^[A-Z0-9_:-]{1,64}$")
@@ -23,9 +42,10 @@ class AdminUnavailable(Exception):
 class AdminOperations:
     """Concurrency-safe tenant administration backed by PostgreSQL."""
 
-    def __init__(self, session_factory, users_repository):
+    def __init__(self, session_factory, users_repository, *, hh_sessions):
         self._session_factory = session_factory
         self._users_repository = users_repository
+        self._hh_sessions = hh_sessions
 
     async def create_invitation(self, actor_user_id, expires_at):
         return await self._users_repository.create_invitation(
@@ -33,28 +53,137 @@ class AdminOperations:
         )
 
     async def suspend_user(self, actor_user_id, target_user_id):
-        async with self._session_factory() as session:
-            async with session.begin():
-                target = await session.scalar(
-                    select(User)
-                    .where(User.id == target_user_id)
-                    .with_for_update()
-                )
-                if target is None or target.state == UserState.DELETED:
-                    raise AdminUnavailable("operation unavailable")
-                now = await session.scalar(select(func.clock_timestamp()))
-                target.state = UserState.SUSPENDED
-                target.suspended_at = now
-                session.add(
-                    AuditEvent(
-                        user_id=target.id,
-                        actor_user_id=actor_user_id,
-                        event_type="user_suspended",
-                        entity_type="user",
-                        entity_id=target.id,
-                        details=None,
+        async with hold_user_external_boundary(
+            self._session_factory, target_user_id
+        ) as connection:
+            session = AsyncSession(bind=connection, expire_on_commit=False)
+            try:
+                async with session.begin():
+                    authorizations = list(
+                        await session.scalars(
+                            select(HHAuthorizationSession)
+                            .where(
+                                HHAuthorizationSession.user_id
+                                == target_user_id
+                            )
+                            .order_by(HHAuthorizationSession.id)
+                            .with_for_update()
+                        )
                     )
-                )
+                    target = await session.scalar(
+                        select(User)
+                        .where(User.id == target_user_id)
+                        .with_for_update()
+                    )
+                    if target is None or target.state == UserState.DELETED:
+                        raise AdminUnavailable("operation unavailable")
+                    now = await session.scalar(select(func.clock_timestamp()))
+                    target.state = UserState.SUSPENDED
+                    target.suspended_at = now
+                    account = await session.scalar(
+                        select(HHAccount)
+                        .where(HHAccount.user_id == target_user_id)
+                        .with_for_update()
+                    )
+                    if account is not None:
+                        account.auth_generation += 1
+                        account.encrypted_session = None
+                        account.session_expires_at = None
+                        account.session_generation = 0
+                        account.session_ciphertext_hash = None
+                    for authorization in authorizations:
+                        if authorization.status in (
+                            HHAuthorizationStatus.PENDING,
+                            HHAuthorizationStatus.ACTIVE,
+                        ):
+                            authorization.status = (
+                                HHAuthorizationStatus.REVOKED
+                            )
+                            authorization.revoked_at = now
+                        if authorization.runtime_id:
+                            authorization.destroy_pending = True
+                            authorization.destroy_last_error = None
+                    await session.execute(
+                        update(SearchProfile)
+                        .where(SearchProfile.user_id == target_user_id)
+                        .values(is_active=False, next_run_at=None)
+                    )
+                    await session.execute(
+                        update(SearchJob)
+                        .where(
+                            SearchJob.user_id == target_user_id,
+                            SearchJob.state.in_(
+                                (
+                                    SearchJobState.SCHEDULED,
+                                    SearchJobState.QUEUED,
+                                    SearchJobState.RUNNING,
+                                )
+                            ),
+                        )
+                        .values(
+                            state=SearchJobState.FAILED,
+                            failure_code="USER_SUSPENDED",
+                            claim_id=None,
+                            claimed_at=None,
+                            lease_expires_at=None,
+                        )
+                    )
+                    await session.execute(
+                        update(SubmissionAttempt)
+                        .where(
+                            SubmissionAttempt.user_id == target_user_id,
+                            SubmissionAttempt.state.in_(
+                                (
+                                    SubmissionState.APPROVED,
+                                    SubmissionState.SUBMITTING,
+                                    SubmissionState.CLAIMED,
+                                )
+                            ),
+                        )
+                        .values(
+                            state=SubmissionState.CANCELLED,
+                            claim_id=None,
+                            claim_expires_at=None,
+                            error_class=None,
+                            error_detail=None,
+                        )
+                    )
+                    await session.execute(
+                        update(Notification)
+                        .where(
+                            Notification.user_id == target_user_id,
+                            Notification.status.in_(
+                                (
+                                    NotificationState.PENDING,
+                                    NotificationState.SENDING,
+                                    NotificationState.DELIVERY_UNCERTAIN,
+                                )
+                            ),
+                        )
+                        .values(
+                            status=NotificationState.DEAD,
+                            claim_id=None,
+                            payload_encrypted="suspended",
+                            last_error_code="USER_SUSPENDED",
+                        )
+                    )
+                    session.add(
+                        AuditEvent(
+                            user_id=target.id,
+                            actor_user_id=actor_user_id,
+                            event_type="user_suspended",
+                            entity_type="user",
+                            entity_id=target.id,
+                            details=None,
+                        )
+                    )
+            finally:
+                await session.close()
+        try:
+            await self._hh_sessions.destroy_user_runtimes(target_user_id)
+        except HHRuntimeDestructionPending:
+            return False
+        return True
 
     async def retry_failed_job(
         self, actor_user_id, target_user_id, job_id, idempotency_key
@@ -64,6 +193,13 @@ class AdminOperations:
         correlation = hash_token(idempotency_key)
         async with self._session_factory() as session:
             async with session.begin():
+                owner = await session.scalar(
+                    select(User)
+                    .where(User.id == target_user_id)
+                    .with_for_update()
+                )
+                if owner is None or owner.state != UserState.READY:
+                    raise AdminUnavailable("operation unavailable")
                 replay = await session.scalar(
                     select(AuditEvent).where(
                         AuditEvent.user_id == target_user_id,
@@ -72,7 +208,9 @@ class AdminOperations:
                     )
                 )
                 if replay is not None:
-                    return True
+                    if replay.entity_id == job_id:
+                        return True
+                    raise AdminUnavailable("idempotency key conflict")
                 job = await session.scalar(
                     select(SearchJob)
                     .where(
@@ -89,7 +227,9 @@ class AdminOperations:
                     )
                 )
                 if replay is not None:
-                    return True
+                    if replay.entity_id == job_id:
+                        return True
+                    raise AdminUnavailable("idempotency key conflict")
                 if job is None or job.state != SearchJobState.FAILED:
                     raise AdminUnavailable("operation unavailable")
                 job.state = SearchJobState.SCHEDULED
@@ -176,7 +316,7 @@ class AdminController:
 
     async def suspend_user(self, *, actor, target_user_id):
         self._authorize(actor)
-        await self._repository.suspend_user(
+        return await self._repository.suspend_user(
             actor.id, self._uuid(target_user_id)
         )
 
@@ -234,10 +374,15 @@ def register_admin_handlers(router: Router, controller: AdminController) -> None
         try:
             if len(parts) != 2:
                 raise AdminUnavailable("operation unavailable")
-            await controller.suspend_user(
+            destroyed = await controller.suspend_user(
                 actor=tenant_user, target_user_id=parts[1]
             )
-            await message.answer("Пользователь приостановлен.")
+            if destroyed is False:
+                await message.answer(
+                    "Пользователь приостановлен; отключение HH выполняется."
+                )
+            else:
+                await message.answer("Пользователь приостановлен.")
         except AdminUnavailable:
             await message.answer("Команда недоступна.")
 

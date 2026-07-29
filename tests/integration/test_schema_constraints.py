@@ -421,6 +421,7 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
                 "search_jobs",
                 "vacancy_events",
                 "billing_quotes",
+                "account_deletion_requests",
             )
         }
         indexes = {
@@ -430,6 +431,12 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
         checks = {
             check["name"]: check["sqltext"]
             for check in inspector.get_check_constraints("payments", schema=schema)
+        }
+        deletion_checks = {
+            check["name"]: check["sqltext"]
+            for check in inspector.get_check_constraints(
+                "account_deletion_requests", schema=schema
+            )
         }
         foreign_keys = {
             foreign_key["name"]: foreign_key
@@ -446,10 +453,16 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
             )
             for foreign_key in inspector.get_foreign_keys(table, schema=schema)
         }
-        return columns, indexes, checks, foreign_keys
+        return columns, indexes, checks, deletion_checks, foreign_keys
 
     async with migrated_engine.connect() as connection:
-        columns, indexes, checks, foreign_keys = await connection.run_sync(
+        (
+            columns,
+            indexes,
+            checks,
+            deletion_checks,
+            foreign_keys,
+        ) = await connection.run_sync(
             inspect_contract
         )
 
@@ -513,6 +526,13 @@ async def test_migration_columns_indexes_checks_and_composite_foreign_keys(
     assert {"payload", "telegram_chat_id"}.isdisjoint(columns["notifications"])
     assert "ix_notifications_delivery_queue" in indexes
     assert "ck_payments_invoice_payload_sha256" in checks
+    assert "ck_account_deletion_requests_trial_digest_pair" in deletion_checks
+    assert {
+        "stopped_at",
+        "external_destroyed_at",
+        "trial_identity_digest",
+        "trial_digest_expires_at",
+    } <= columns["account_deletion_requests"]
     assert {
         "auth_generation",
         "session_generation",

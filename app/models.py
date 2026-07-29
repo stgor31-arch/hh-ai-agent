@@ -326,6 +326,11 @@ class AccountDeletionRequest(CreatedAtMixin, Base):
             "trial_identity_digest ~ '^[0-9a-f]{64}$'",
             name="ck_account_deletion_requests_trial_digest",
         ),
+        CheckConstraint(
+            "(trial_identity_digest IS NULL) = "
+            "(trial_digest_expires_at IS NULL)",
+            name="ck_account_deletion_requests_trial_digest_pair",
+        ),
         Index("ix_account_deletion_requests_expires", "expires_at"),
         Index(
             "ix_account_deletion_requests_trial_expiry",
@@ -342,6 +347,10 @@ class AccountDeletionRequest(CreatedAtMixin, Base):
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    stopped_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    external_destroyed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     completed_token_hash: Mapped[Optional[str]] = mapped_column(String(64))
     trial_identity_digest: Mapped[Optional[str]] = mapped_column(String(64))

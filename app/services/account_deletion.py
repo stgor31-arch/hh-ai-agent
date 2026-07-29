@@ -48,6 +48,7 @@ from app.models import (
 )
 from app.security import hash_token
 from app.services.advisory_locks import hold_user_external_boundary
+from app.services.hh_sessions import HHRuntimeDestructionPending
 
 
 class DeletionTokenUnavailable(Exception):
@@ -66,6 +67,7 @@ class AccountDeletionService:
         self,
         session_factory,
         *,
+        hh_sessions,
         trial_identity_retention_days,
         trial_identity_hmac_key,
     ):
@@ -80,6 +82,7 @@ class AccountDeletionService:
         ) < 32:
             raise ValueError("trial identity HMAC key must be at least 32 bytes")
         self._session_factory = session_factory
+        self._hh_sessions = hh_sessions
         self._retention = timedelta(days=trial_identity_retention_days)
         self._hmac_key = trial_identity_hmac_key
 
@@ -116,7 +119,12 @@ class AccountDeletionService:
 
     async def confirm_deletion(self, user_id, raw_token):
         digest = hash_token(raw_token)
+        await self._claim_initiation(user_id, digest)
         await self._stop_new_work(user_id, digest)
+        try:
+            await self._hh_sessions.destroy_user_runtimes(user_id)
+        except HHRuntimeDestructionPending:
+            return DeletionResult(completed=False)
         async with hold_user_external_boundary(
             self._session_factory, user_id
         ) as connection:
@@ -129,33 +137,85 @@ class AccountDeletionService:
                     if request.completed_at is not None:
                         return DeletionResult(completed=True)
                     now = await session.scalar(select(func.clock_timestamp()))
+                    request.external_destroyed_at = now
                     await self._purge(session, user_id, request, now)
             finally:
                 await session.close()
         return DeletionResult(completed=True)
 
-    async def _stop_new_work(self, user_id, digest):
+    async def _claim_initiation(self, user_id, digest):
         async with self._session_factory() as session:
             async with session.begin():
                 request = await self._valid_request(
                     session, user_id, digest, lock=True
                 )
-                if request.completed_at is not None:
-                    return
-                user = await session.scalar(
-                    select(User).where(User.id == user_id).with_for_update()
-                )
-                if user is None:
-                    raise DeletionTokenUnavailable("deletion unavailable")
-                user.state = UserState.SUSPENDED
-                user.suspended_at = await session.scalar(
-                    select(func.clock_timestamp())
-                )
-                await session.execute(
-                    update(SearchProfile)
-                    .where(SearchProfile.user_id == user_id)
-                    .values(is_active=False, next_run_at=None)
-                )
+                if request.completed_at is None and request.consumed_at is None:
+                    request.consumed_at = await session.scalar(
+                        select(func.clock_timestamp())
+                    )
+
+    async def _stop_new_work(self, user_id, digest):
+        async with hold_user_external_boundary(
+            self._session_factory, user_id
+        ) as connection:
+            session = AsyncSession(bind=connection, expire_on_commit=False)
+            try:
+                async with session.begin():
+                    request = await self._valid_request(
+                        session, user_id, digest, lock=True
+                    )
+                    if request.completed_at is not None:
+                        return
+                    authorizations = list(
+                        await session.scalars(
+                            select(HHAuthorizationSession)
+                            .where(HHAuthorizationSession.user_id == user_id)
+                            .order_by(HHAuthorizationSession.id)
+                            .with_for_update()
+                        )
+                    )
+                    user = await session.scalar(
+                        select(User).where(User.id == user_id).with_for_update()
+                    )
+                    if user is None:
+                        raise DeletionTokenUnavailable(
+                            "deletion unavailable"
+                        )
+                    now = await session.scalar(select(func.clock_timestamp()))
+                    user.state = UserState.SUSPENDED
+                    user.suspended_at = now
+                    request.stopped_at = request.stopped_at or now
+                    account = await session.scalar(
+                        select(HHAccount)
+                        .where(HHAccount.user_id == user_id)
+                        .with_for_update()
+                    )
+                    if account is not None:
+                        account.auth_generation += 1
+                        account.encrypted_session = None
+                        account.session_expires_at = None
+                        account.session_generation = 0
+                        account.session_ciphertext_hash = None
+                    for authorization in authorizations:
+                        if authorization.status in (
+                            HHAuthorizationStatus.PENDING,
+                            HHAuthorizationStatus.ACTIVE,
+                        ):
+                            authorization.status = (
+                                HHAuthorizationStatus.REVOKED
+                            )
+                            authorization.revoked_at = now
+                        if authorization.runtime_id:
+                            authorization.destroy_pending = True
+                            authorization.destroy_last_error = None
+                    await session.execute(
+                        update(SearchProfile)
+                        .where(SearchProfile.user_id == user_id)
+                        .values(is_active=False, next_run_at=None)
+                    )
+                    await self._cancel_pending_work(session, user_id)
+            finally:
+                await session.close()
 
     async def _valid_request(self, session, user_id, digest, *, lock):
         statement = select(AccountDeletionRequest).where(
@@ -171,30 +231,13 @@ class AccountDeletionService:
             if request.completed_token_hash != digest:
                 raise DeletionTokenUnavailable("deletion unavailable")
             return request
-        if request.token_hash != digest or request.expires_at <= now:
+        if request.token_hash != digest or (
+            request.consumed_at is None and request.expires_at <= now
+        ):
             raise DeletionTokenUnavailable("deletion unavailable")
         return request
 
-    async def _purge(self, session, user_id, request, now):
-        identity = await session.scalar(
-            select(TrialIdentity)
-            .where(TrialIdentity.user_id == user_id)
-            .with_for_update()
-        )
-        if identity is not None:
-            material = (
-                "%s:%s:%s"
-                % (
-                    identity.telegram_id,
-                    identity.hh_identity_version or "",
-                    identity.hh_identity_hash or "",
-                )
-            ).encode()
-            request.trial_identity_digest = hmac.new(
-                self._hmac_key, material, hashlib.sha256
-            ).hexdigest()
-            request.trial_digest_expires_at = now + self._retention
-
+    async def _cancel_pending_work(self, session, user_id):
         await session.execute(
             update(SearchJob)
             .where(
@@ -209,7 +252,7 @@ class AccountDeletionService:
             )
             .values(
                 state=SearchJobState.FAILED,
-                failure_code="ACCOUNT_DELETED",
+                failure_code="ACCOUNT_DELETION_PENDING",
                 claim_id=None,
                 claimed_at=None,
                 lease_expires_at=None,
@@ -252,17 +295,41 @@ class AccountDeletionService:
             .values(
                 status=NotificationState.DEAD,
                 claim_id=None,
-                payload_encrypted="deleted",
-                last_error_code="ACCOUNT_DELETED",
+                payload_encrypted="deletion-pending",
+                last_error_code="ACCOUNT_DELETION_PENDING",
             )
         )
+
+    async def _purge(self, session, user_id, request, now):
+        if request.external_destroyed_at is None:
+            raise RuntimeError("external runtime destruction is unconfirmed")
+        identity = await session.scalar(
+            select(TrialIdentity)
+            .where(TrialIdentity.user_id == user_id)
+            .with_for_update()
+        )
+        if identity is not None:
+            material = (
+                "%s:%s:%s"
+                % (
+                    identity.telegram_id,
+                    identity.hh_identity_version or "",
+                    identity.hh_identity_hash or "",
+                )
+            ).encode()
+            request.trial_identity_digest = hmac.new(
+                self._hmac_key, material, hashlib.sha256
+            ).hexdigest()
+            request.trial_digest_expires_at = now + self._retention
+
+        await self._cancel_pending_work(session, user_id)
         await session.execute(
             update(HHAuthorizationSession)
             .where(HHAuthorizationSession.user_id == user_id)
             .values(
-                status=HHAuthorizationStatus.REVOKED,
-                revoked_at=now,
-                destroy_pending=True,
+                runtime_id=None,
+                destroy_pending=False,
+                destroy_last_error=None,
             )
         )
         account = await session.scalar(
@@ -351,7 +418,6 @@ class AccountDeletionService:
         user.privacy_version = None
         user.consent_version = None
         user.consented_at = None
-        request.consumed_at = now
         request.completed_at = now
         request.completed_token_hash = request.token_hash
         request.token_hash = hash_token("completed:" + str(request.id))
@@ -404,8 +470,14 @@ def register_account_deletion_handlers(
             await message.answer("Подтверждение недоступно.")
             return
         try:
-            await service.confirm_deletion(user_id, parts[1])
+            result = await service.confirm_deletion(user_id, parts[1])
         except DeletionTokenUnavailable:
             await message.answer("Подтверждение недоступно или истекло.")
             return
-        await message.answer("Аккаунт и данные поиска удалены.")
+        if result.completed:
+            await message.answer("Аккаунт и данные поиска удалены.")
+        else:
+            await message.answer(
+                "Удаление начато. Завершаем отключение HH.ru; "
+                "повторите эту команду позже."
+            )

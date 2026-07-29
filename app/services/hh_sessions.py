@@ -118,6 +118,10 @@ class HHBrowserUnavailable(HHAuthenticationIncomplete):
     """No isolated interactive browser is configured for the web login route."""
 
 
+class HHRuntimeDestructionPending(RuntimeError):
+    """At least one owned browser runtime lacks positive destruction evidence."""
+
+
 class PageProtocol(Protocol):
     def locator(self, selector: str):
         ...
@@ -1856,6 +1860,64 @@ class HHSessions:
         await self._close_interactive_logins(user_id)
         await self._reconcile_destroy_pending()
 
+    async def destroy_user_runtimes(self, user_id) -> None:
+        """Revoke, positively destroy and scrub every runtime for one owner."""
+
+        user_id = _internal_user_id(user_id)
+        await self._close_interactive_logins(user_id)
+        async with self._session_factory() as session:
+            async with session.begin():
+                authorizations = list(
+                    await session.scalars(
+                        select(HHAuthorizationSession)
+                        .where(HHAuthorizationSession.user_id == user_id)
+                        .order_by(HHAuthorizationSession.id)
+                        .with_for_update()
+                    )
+                )
+                now = await session.scalar(select(func.clock_timestamp()))
+                authorization_ids = []
+                for authorization in authorizations:
+                    if authorization.status in (
+                        HHAuthorizationStatus.PENDING,
+                        HHAuthorizationStatus.ACTIVE,
+                    ):
+                        authorization.status = HHAuthorizationStatus.REVOKED
+                        authorization.revoked_at = now
+                    if authorization.runtime_id is not None:
+                        authorization.destroy_pending = True
+                        authorization.destroy_last_error = None
+                        authorization_ids.append(authorization.id)
+        if authorization_ids:
+            await self._reconcile_destroy_pending(
+                limit=len(authorization_ids),
+                authorization_ids=authorization_ids,
+            )
+        async with self._session_factory() as session:
+            async with session.begin():
+                authorizations = list(
+                    await session.scalars(
+                        select(HHAuthorizationSession)
+                        .where(HHAuthorizationSession.user_id == user_id)
+                        .order_by(HHAuthorizationSession.id)
+                        .with_for_update()
+                    )
+                )
+                if any(
+                    authorization.runtime_id is not None
+                    and (
+                        authorization.destroy_pending
+                        or authorization.destroyed_at is None
+                    )
+                    for authorization in authorizations
+                ):
+                    raise HHRuntimeDestructionPending(
+                        "runtime destruction is pending"
+                    )
+                for authorization in authorizations:
+                    authorization.runtime_id = None
+                    authorization.destroy_last_error = None
+
     async def cleanup_expired(self, *, limit=100) -> int:
         """Bound token retention and destroy expired display runtimes."""
 
@@ -1994,7 +2056,7 @@ class HHSessions:
             try:
                 await self._display_orchestrator.destroy(runtime_id)
             except Exception as exc:
-                error = str(exc)[:500] or exc.__class__.__name__
+                error = exc.__class__.__name__[:128]
             async with self._session_factory() as session:
                 async with session.begin():
                     authorization = await session.scalar(

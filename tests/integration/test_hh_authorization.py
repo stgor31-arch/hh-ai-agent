@@ -48,6 +48,7 @@ from app.services.hh_sessions import (
     HHAuthenticationIncomplete,
     HHBrowserUnavailable,
     HHCaptchaRequired,
+    HHRuntimeDestructionPending,
     HHSessionStateInvalid,
     HHSessions,
     _HHIdentityConflictDetected,
@@ -1548,6 +1549,62 @@ class FakeDisplayOrchestrator:
         self.closed = True
         if self.close_error is not None:
             raise self.close_error
+
+
+@pytest.mark.asyncio
+async def test_destroy_user_runtimes_requires_ack_and_scrubs_runtime_metadata(
+    hh_session_factory,
+):
+    async with hh_session_factory() as session:
+        async with session.begin():
+            user = User(telegram_id=61809, state=UserState.SUSPENDED)
+            session.add(user)
+            await session.flush()
+            authorization = HHAuthorizationSession(
+                user_id=user.id,
+                generation=1,
+                nonce_hash="a" * 64,
+                runtime_id="runtime-delete",
+                status=HHAuthorizationStatus.ACTIVE,
+                expires_at=await session.scalar(select(func.clock_timestamp()))
+                + timedelta(minutes=15),
+            )
+            session.add(authorization)
+        user_id = user.id
+    orchestrator = FakeDisplayOrchestrator()
+    orchestrator.fail_destroy_once.add("runtime-delete")
+    service = HHSessions(
+        hh_session_factory,
+        public_base_url="https://accounts.example.test",
+        display_orchestrator=orchestrator,
+    )
+
+    with pytest.raises(HHRuntimeDestructionPending):
+        await service.destroy_user_runtimes(user_id)
+
+    async with hh_session_factory() as session:
+        pending = await session.scalar(
+            select(HHAuthorizationSession).where(
+                HHAuthorizationSession.user_id == user_id
+            )
+        )
+    assert pending.destroy_pending is True
+    assert pending.runtime_id == "runtime-delete"
+    assert pending.destroy_last_error == "RuntimeError"
+
+    await service.destroy_user_runtimes(user_id)
+
+    async with hh_session_factory() as session:
+        destroyed = await session.scalar(
+            select(HHAuthorizationSession).where(
+                HHAuthorizationSession.user_id == user_id
+            )
+        )
+    assert orchestrator.destroyed == ["runtime-delete"]
+    assert destroyed.destroy_pending is False
+    assert destroyed.destroyed_at is not None
+    assert destroyed.runtime_id is None
+    assert destroyed.destroy_last_error is None
 
 
 @pytest.mark.asyncio

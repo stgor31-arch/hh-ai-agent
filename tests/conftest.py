@@ -7,6 +7,7 @@ import database
 
 os.environ.setdefault("SUBSCRIPTION_PRICE_STARS", "41")
 os.environ.setdefault("REGULAR_PRICE_STARS", "83")
+os.environ.setdefault("TRIAL_IDENTITY_RETENTION_DAYS", "365")
 
 
 @pytest.fixture
