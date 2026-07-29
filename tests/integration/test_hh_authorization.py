@@ -1512,8 +1512,17 @@ class FakeDisplayOrchestrator:
         self.fail_destroy_once = set()
         self.fail_snapshot = False
         self.close_error = None
+        self.create_entered = asyncio.Event()
+        self.create_release = asyncio.Event()
+        self.block_create = False
+        self.fail_create = False
 
     async def create(self, request):
+        self.create_entered.set()
+        if self.block_create:
+            await self.create_release.wait()
+        if self.fail_create:
+            raise RuntimeError("injected create failure")
         self.requests.append(request)
         return DisplaySessionHandle(
             runtime_id="runtime-%s" % len(self.requests),
@@ -1605,6 +1614,71 @@ async def test_destroy_user_runtimes_requires_ack_and_scrubs_runtime_metadata(
     assert destroyed.destroyed_at is not None
     assert destroyed.runtime_id is None
     assert destroyed.destroy_last_error is None
+
+
+@pytest.mark.asyncio
+async def test_runtime_creation_boundary_precedes_destroy_without_pool_starvation(
+    hh_session_factory,
+):
+    async with hh_session_factory() as session:
+        async with session.begin():
+            user = User(telegram_id=61808, state=UserState.HH_PENDING)
+            session.add(user)
+        user_id = user.id
+    orchestrator = FakeDisplayOrchestrator()
+    orchestrator.block_create = True
+    service = HHSessions(
+        hh_session_factory,
+        public_base_url="https://accounts.example.test",
+        display_orchestrator=orchestrator,
+    )
+    creation = asyncio.create_task(service.begin_web_login(user_id, "z" * 32))
+    await orchestrator.create_entered.wait()
+    destruction = asyncio.create_task(service.destroy_user_runtimes(user_id))
+    await asyncio.sleep(0.05)
+    assert not destruction.done()
+
+    orchestrator.create_release.set()
+    handle = await asyncio.wait_for(creation, timeout=3)
+    await asyncio.wait_for(destruction, timeout=3)
+
+    assert orchestrator.destroyed == [handle.runtime_id]
+    async with hh_session_factory() as session:
+        authorization = await session.scalar(
+            select(HHAuthorizationSession).where(
+                HHAuthorizationSession.user_id == user_id
+            )
+        )
+    assert authorization.runtime_id is None
+    assert authorization.destroy_pending is False
+
+
+@pytest.mark.asyncio
+async def test_cancelled_runtime_create_is_reaped_before_boundary_release(
+    hh_session_factory,
+):
+    async with hh_session_factory() as session:
+        async with session.begin():
+            user = User(telegram_id=61807, state=UserState.HH_PENDING)
+            session.add(user)
+        user_id = user.id
+    orchestrator = FakeDisplayOrchestrator()
+    orchestrator.block_create = True
+    service = HHSessions(
+        hh_session_factory,
+        public_base_url="https://accounts.example.test",
+        display_orchestrator=orchestrator,
+    )
+    creation = asyncio.create_task(service.begin_web_login(user_id, "y" * 32))
+    await orchestrator.create_entered.wait()
+    creation.cancel()
+    orchestrator.create_release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(creation, timeout=3)
+
+    await service.destroy_user_runtimes(user_id)
+    assert orchestrator.destroyed == ["runtime-1"]
 
 
 @pytest.mark.asyncio

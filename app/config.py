@@ -265,6 +265,9 @@ class Settings(BaseSettings):
             if (
                 policy.scheme != "https"
                 or not policy.hostname
+                or policy.hostname.endswith(".invalid")
+                or policy.hostname.startswith("example.")
+                or "placeholder" in policy.hostname
                 or policy.username is not None
                 or policy.password is not None
                 or policy.fragment

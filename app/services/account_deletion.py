@@ -110,6 +110,13 @@ class AccountDeletionService:
                     )
                     session.add(request)
                 else:
+                    if (
+                        request.consumed_at is not None
+                        and request.stopped_at is None
+                    ):
+                        raise DeletionTokenUnavailable(
+                            "deletion initiation is in progress"
+                        )
                     request.token_hash = digest
                     request.expires_at = now + timedelta(minutes=15)
                     request.consumed_at = None
@@ -131,6 +138,24 @@ class AccountDeletionService:
             session = AsyncSession(bind=connection, expire_on_commit=False)
             try:
                 async with session.begin():
+                    await session.scalars(
+                        select(HHAuthorizationSession)
+                        .where(HHAuthorizationSession.user_id == user_id)
+                        .order_by(HHAuthorizationSession.id)
+                        .with_for_update()
+                    )
+                    user = await session.scalar(
+                        select(User).where(User.id == user_id).with_for_update()
+                    )
+                    if user is None:
+                        raise DeletionTokenUnavailable(
+                            "deletion unavailable"
+                        )
+                    await session.scalar(
+                        select(HHAccount)
+                        .where(HHAccount.user_id == user_id)
+                        .with_for_update()
+                    )
                     request = await self._valid_request(
                         session, user_id, digest, lock=True
                     )
@@ -146,9 +171,18 @@ class AccountDeletionService:
     async def _claim_initiation(self, user_id, digest):
         async with self._session_factory() as session:
             async with session.begin():
+                user = await session.scalar(
+                    select(User).where(User.id == user_id).with_for_update()
+                )
+                if user is None:
+                    raise DeletionTokenUnavailable("deletion unavailable")
                 request = await self._valid_request(
                     session, user_id, digest, lock=True
                 )
+                if request.completed_at is not None:
+                    return
+                if user.state == UserState.DELETED:
+                    raise DeletionTokenUnavailable("deletion unavailable")
                 if request.completed_at is None and request.consumed_at is None:
                     request.consumed_at = await session.scalar(
                         select(func.clock_timestamp())
@@ -161,11 +195,6 @@ class AccountDeletionService:
             session = AsyncSession(bind=connection, expire_on_commit=False)
             try:
                 async with session.begin():
-                    request = await self._valid_request(
-                        session, user_id, digest, lock=True
-                    )
-                    if request.completed_at is not None:
-                        return
                     authorizations = list(
                         await session.scalars(
                             select(HHAuthorizationSession)
@@ -181,15 +210,20 @@ class AccountDeletionService:
                         raise DeletionTokenUnavailable(
                             "deletion unavailable"
                         )
-                    now = await session.scalar(select(func.clock_timestamp()))
-                    user.state = UserState.SUSPENDED
-                    user.suspended_at = now
-                    request.stopped_at = request.stopped_at or now
                     account = await session.scalar(
                         select(HHAccount)
                         .where(HHAccount.user_id == user_id)
                         .with_for_update()
                     )
+                    request = await self._valid_request(
+                        session, user_id, digest, lock=True
+                    )
+                    if request.completed_at is not None:
+                        return
+                    now = await session.scalar(select(func.clock_timestamp()))
+                    user.state = UserState.SUSPENDED
+                    user.suspended_at = now
+                    request.stopped_at = request.stopped_at or now
                     if account is not None:
                         account.auth_generation += 1
                         account.encrypted_session = None

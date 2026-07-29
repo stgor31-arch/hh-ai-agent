@@ -1,4 +1,5 @@
 import json
+import asyncio
 import uuid
 from datetime import datetime, timezone
 
@@ -6,6 +7,7 @@ import httpx
 import pytest
 
 from app.services.hh_display import (
+    DisplayDestructionPending,
     DisplaySessionRequest,
     HTTPDisplayOrchestrator,
 )
@@ -81,4 +83,100 @@ async def test_orchestrator_rejects_cross_origin_display_url():
                 expires_at=datetime.now(timezone.utc),
             )
         )
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_destroy_202_forever_is_pending_not_positive_ack():
+    requests = []
+
+    async def handler(request):
+        requests.append(request.method)
+        return httpx.Response(202)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    orchestrator = HTTPDisplayOrchestrator(
+        "http://127.0.0.1:8099",
+        "x" * 32,
+        "https://display.example.test",
+        client=client,
+        destroy_poll_attempts=2,
+        destroy_poll_interval_seconds=0,
+    )
+
+    with pytest.raises(DisplayDestructionPending):
+        await orchestrator.destroy("runtime-123")
+
+    assert requests == ["DELETE", "GET", "GET"]
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_destroy_202_then_404_is_positive_absence_evidence():
+    statuses = iter((202, 200, 404))
+
+    async def handler(_request):
+        return httpx.Response(next(statuses))
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    orchestrator = HTTPDisplayOrchestrator(
+        "http://127.0.0.1:8099",
+        "x" * 32,
+        "https://display.example.test",
+        client=client,
+        destroy_poll_attempts=3,
+        destroy_poll_interval_seconds=0,
+    )
+
+    await orchestrator.destroy("runtime-123")
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_destroy_poll_cancellation_propagates_without_positive_ack():
+    entered = asyncio.Event()
+
+    async def handler(request):
+        if request.method == "DELETE":
+            return httpx.Response(202)
+        entered.set()
+        await asyncio.Event().wait()
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    orchestrator = HTTPDisplayOrchestrator(
+        "http://127.0.0.1:8099",
+        "x" * 32,
+        "https://display.example.test",
+        client=client,
+        destroy_poll_attempts=3,
+        destroy_poll_interval_seconds=0,
+    )
+    task = asyncio.create_task(orchestrator.destroy("runtime-123"))
+    await entered.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_destroy_poll_timeout_propagates_without_positive_ack():
+    async def handler(request):
+        if request.method == "DELETE":
+            return httpx.Response(202)
+        raise httpx.ReadTimeout("injected timeout", request=request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    orchestrator = HTTPDisplayOrchestrator(
+        "http://127.0.0.1:8099",
+        "x" * 32,
+        "https://display.example.test",
+        client=client,
+        destroy_poll_attempts=2,
+        destroy_poll_interval_seconds=0,
+    )
+
+    with pytest.raises(httpx.ReadTimeout):
+        await orchestrator.destroy("runtime-123")
     await client.aclose()

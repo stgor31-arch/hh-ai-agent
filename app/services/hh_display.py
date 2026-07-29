@@ -5,6 +5,7 @@ display gateway.  This client handles lifecycle metadata and the final browser
 snapshot only; it never proxies VNC/CDP traffic.
 """
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -54,6 +55,10 @@ class DisplayOrchestrator(Protocol):
         ...
 
 
+class DisplayDestructionPending(RuntimeError):
+    """The orchestrator has not provided positive runtime absence evidence."""
+
+
 class HTTPDisplayOrchestrator:
     """Call a private, separately privileged container orchestrator."""
 
@@ -64,6 +69,8 @@ class HTTPDisplayOrchestrator:
         public_display_origin: str,
         *,
         client: Optional[httpx.AsyncClient] = None,
+        destroy_poll_attempts: int = 5,
+        destroy_poll_interval_seconds: float = 0.2,
     ):
         parts = urlsplit(base_url)
         if (
@@ -92,6 +99,22 @@ class HTTPDisplayOrchestrator:
             follow_redirects=False,
         )
         self._owns_client = client is None
+        if (
+            isinstance(destroy_poll_attempts, bool)
+            or not isinstance(destroy_poll_attempts, int)
+            or not 1 <= destroy_poll_attempts <= 20
+        ):
+            raise ValueError("destroy poll attempts must be between 1 and 20")
+        if (
+            isinstance(destroy_poll_interval_seconds, bool)
+            or not isinstance(destroy_poll_interval_seconds, (int, float))
+            or not 0 <= destroy_poll_interval_seconds <= 5
+        ):
+            raise ValueError("destroy poll interval is outside safe bounds")
+        self._destroy_poll_attempts = destroy_poll_attempts
+        self._destroy_poll_interval_seconds = float(
+            destroy_poll_interval_seconds
+        )
 
     def _headers(self):
         return {
@@ -152,12 +175,31 @@ class HTTPDisplayOrchestrator:
 
     async def destroy(self, runtime_id: str) -> None:
         self._validate_runtime_id(runtime_id)
+        resource_url = "%s/v1/hh-sessions/%s" % (
+            self._base_url,
+            runtime_id,
+        )
         response = await self._client.delete(
-            "%s/v1/hh-sessions/%s" % (self._base_url, runtime_id),
+            resource_url,
             headers=self._headers(),
         )
-        if response.status_code not in (200, 202, 204, 404):
+        if response.status_code in (200, 204, 404):
+            return
+        if response.status_code != 202:
             response.raise_for_status()
+        for _ in range(self._destroy_poll_attempts):
+            await asyncio.sleep(self._destroy_poll_interval_seconds)
+            status = await self._client.get(
+                resource_url,
+                headers=self._headers(),
+            )
+            if status.status_code == 404:
+                return
+            if status.status_code not in (200, 202):
+                status.raise_for_status()
+        raise DisplayDestructionPending(
+            "runtime destruction lacks positive absence evidence"
+        )
 
     async def aclose(self) -> None:
         if self._owns_client:

@@ -100,6 +100,12 @@ def test_production_retention_requires_legal_approval_and_https_policy():
             trial_identity_legal_reviewed=True,
             trial_identity_policy_url="http://service.example.ru/privacy",
         )
+    with pytest.raises(ValidationError, match="retention policy URL"):
+        Settings(
+            **common,
+            trial_identity_legal_reviewed=True,
+            trial_identity_policy_url="https://example.invalid/privacy",
+        )
 
     settings = Settings(
         **common,

@@ -44,6 +44,8 @@ from app.services.account_deletion import (
     DeletionTokenUnavailable,
 )
 from app.services.advisory_locks import hold_user_external_boundary
+from app.services.hh_display import DisplaySessionHandle
+from app.services.hh_sessions import HHSessions
 
 
 pytestmark = pytest.mark.asyncio
@@ -60,6 +62,34 @@ class FakeHHSessions:
             from app.services.hh_sessions import HHRuntimeDestructionPending
 
             raise HHRuntimeDestructionPending("runtime destruction pending")
+
+
+class BlockingDisplayOrchestrator:
+    def __init__(self):
+        self.create_entered = asyncio.Event()
+        self.create_release = asyncio.Event()
+        self.destroyed = []
+
+    async def create(self, request):
+        self.create_entered.set()
+        await self.create_release.wait()
+        return DisplaySessionHandle(
+            runtime_id="runtime-deletion-race",
+            display_url=(
+                "https://display.example.test/session/runtime-deletion-race"
+                "#access=display-access-token-123456"
+            ),
+            authorization_session_id=request.authorization_session_id,
+        )
+
+    async def destroy(self, runtime_id):
+        self.destroyed.append(runtime_id)
+
+    async def snapshot(self, runtime_id):
+        raise AssertionError(runtime_id)
+
+    async def aclose(self):
+        return None
 
 
 def _deletion_service(factory, *, pending=False, retention_days=365):
@@ -402,6 +432,72 @@ async def test_consumed_token_does_not_expire_while_waiting_for_boundary(
     release.set()
     result = await asyncio.wait_for(confirmation, timeout=3)
     assert result.completed is True
+
+
+async def test_deletion_waits_for_inflight_runtime_create_then_destroys_it(
+    deletion_database,
+):
+    user = await _seed_sensitive_user(deletion_database, telegram_id=12010)
+    orchestrator = BlockingDisplayOrchestrator()
+    hh_sessions = HHSessions(
+        deletion_database,
+        public_base_url="https://accounts.example.test",
+        display_orchestrator=orchestrator,
+    )
+    service = AccountDeletionService(
+        deletion_database,
+        hh_sessions=hh_sessions,
+        trial_identity_retention_days=365,
+        trial_identity_hmac_key=b"k" * 32,
+    )
+    token = await service.request_deletion(user.id)
+    creation = asyncio.create_task(
+        hh_sessions.begin_web_login(user.id, "r" * 32)
+    )
+    await orchestrator.create_entered.wait()
+    deletion = asyncio.create_task(
+        service.confirm_deletion(user.id, token)
+    )
+    await asyncio.sleep(0.05)
+    assert not deletion.done()
+
+    orchestrator.create_release.set()
+    await asyncio.wait_for(creation, timeout=3)
+    result = await asyncio.wait_for(deletion, timeout=3)
+
+    assert result.completed is True
+    assert orchestrator.destroyed == ["runtime-deletion-race"]
+
+
+async def test_replacement_and_confirmation_share_user_then_request_lock_order(
+    deletion_database,
+):
+    user = await _seed_sensitive_user(deletion_database, telegram_id=12011)
+    service, _ = _deletion_service(deletion_database)
+    token = await service.request_deletion(user.id)
+    initiated = asyncio.Event()
+    release = asyncio.Event()
+    original_stop = service._stop_new_work
+
+    async def delayed_stop(user_id, digest):
+        initiated.set()
+        await release.wait()
+        await original_stop(user_id, digest)
+
+    service._stop_new_work = delayed_stop
+    confirmation = asyncio.create_task(
+        service.confirm_deletion(user.id, token)
+    )
+    await initiated.wait()
+    replacement = asyncio.create_task(service.request_deletion(user.id))
+    replacement_result = await asyncio.gather(
+        replacement, return_exceptions=True
+    )
+    assert isinstance(replacement_result[0], DeletionTokenUnavailable)
+    release.set()
+    assert (
+        await asyncio.wait_for(confirmation, timeout=3)
+    ).completed is True
 
 
 async def test_admin_retry_is_tenant_bound_idempotent_and_compare_and_set(

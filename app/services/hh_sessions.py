@@ -41,6 +41,7 @@ from app.security import (
 from app.services.advisory_locks import (
     external_user_lock_key,
     hold_identity_quarantine_boundary,
+    hold_user_external_boundary,
 )
 from app.services.hh_display import (
     DisplayOrchestrator,
@@ -1242,140 +1243,156 @@ class HHSessions:
         if not isinstance(nonce, str) or not (20 <= len(nonce) <= 128):
             raise HHBrowserUnavailable("interactive HH browser is unavailable")
         authorization_id = uuid.uuid4()
-        async with self._session_factory() as session:
-            async with session.begin():
-                await session.execute(select(func.pg_advisory_xact_lock(_GLOBAL_AUTH_LOCK)))
-                await session.execute(
-                    select(
-                        func.pg_advisory_xact_lock(
-                            external_user_lock_key(user_id)
-                        )
-                    )
-                )
-                user = await session.scalar(
-                    select(User).where(User.id == user_id).with_for_update()
-                )
-                if user is None or user.state not in HH_AUTH_ALLOWED_USER_STATES:
-                    raise HHBrowserUnavailable("interactive HH browser is unavailable")
-                now = await session.scalar(select(func.clock_timestamp()))
-                active_filter = (
-                    HHAuthorizationSession.status.in_(
-                        (
-                            HHAuthorizationStatus.PENDING,
-                            HHAuthorizationStatus.ACTIVE,
-                        )
-                    ),
-                    HHAuthorizationSession.expires_at > now,
-                )
-                global_count = await session.scalar(
-                    select(func.count(HHAuthorizationSession.id)).where(*active_filter)
-                )
-                owner_count = await session.scalar(
-                    select(func.count(HHAuthorizationSession.id)).where(
-                        HHAuthorizationSession.user_id == user_id,
-                        *active_filter,
-                    )
-                )
-                if (
-                    global_count >= self._max_global_sessions
-                    or owner_count >= self._max_sessions_per_user
-                ):
-                    raise HHBrowserUnavailable("interactive HH browser capacity unavailable")
-                account = await session.scalar(
-                    select(HHAccount)
-                    .where(HHAccount.user_id == user_id)
-                    .with_for_update()
-                )
-                if account is None:
-                    account = HHAccount(user_id=user_id)
-                    session.add(account)
-                    await session.flush()
-                account.auth_generation += 1
-                generation = account.auth_generation
-                expires_at = now + LOGIN_TOKEN_TTL
-                authorization = HHAuthorizationSession(
-                    id=authorization_id,
-                    user_id=user_id,
-                    generation=generation,
-                    nonce_hash=hash_token(nonce),
-                    status=HHAuthorizationStatus.PENDING,
-                    expires_at=expires_at,
-                )
-                session.add(authorization)
-                session.add(
-                    AuditEvent(
-                        user_id=user_id,
-                        actor_user_id=user_id,
-                        event_type="hh_display_reserved",
-                        entity_type="hh_authorization_session",
-                        entity_id=authorization_id,
-                        details={"generation": generation},
-                    )
-                )
-
-        try:
-            handle = await self._display_orchestrator.create(
-                DisplaySessionRequest(
-                    authorization_session_id=authorization_id,
-                    user_id=user_id,
-                    generation=generation,
-                    expires_at=expires_at,
-                )
-            )
-        except Exception as exc:
-            await self._fail_authorization_start(
-                authorization_id, user_id, generation
-            )
-            raise HHBrowserUnavailable("interactive HH browser is unavailable") from exc
-
+        handle = None
+        creation_error = None
+        cancelled = False
         accepted = False
-        async with self._session_factory() as session:
-            async with session.begin():
-                await session.execute(
-                    select(
-                        func.pg_advisory_xact_lock(
-                            external_user_lock_key(user_id)
+        needs_destroy = False
+        async with hold_user_external_boundary(
+            self._session_factory,
+            user_id,
+            identity_keys=(_GLOBAL_AUTH_LOCK,),
+        ) as connection:
+            async with self._session_factory(bind=connection) as session:
+                async with session.begin():
+                    user = await session.scalar(
+                        select(User).where(User.id == user_id).with_for_update()
+                    )
+                    if (
+                        user is None
+                        or user.state not in HH_AUTH_ALLOWED_USER_STATES
+                    ):
+                        raise HHBrowserUnavailable(
+                            "interactive HH browser is unavailable"
+                        )
+                    now = await session.scalar(select(func.clock_timestamp()))
+                    active_filter = (
+                        HHAuthorizationSession.status.in_(
+                            (
+                                HHAuthorizationStatus.PENDING,
+                                HHAuthorizationStatus.ACTIVE,
+                            )
+                        ),
+                        HHAuthorizationSession.expires_at > now,
+                    )
+                    global_count = await session.scalar(
+                        select(func.count(HHAuthorizationSession.id)).where(
+                            *active_filter
                         )
                     )
-                )
-                authorization = await session.scalar(
-                    select(HHAuthorizationSession)
-                    .where(HHAuthorizationSession.id == authorization_id)
-                    .with_for_update()
-                )
-                account = await session.scalar(
-                    select(HHAccount)
-                    .where(HHAccount.user_id == user_id)
-                    .with_for_update()
-                )
-                now = await session.scalar(select(func.clock_timestamp()))
-                if (
-                    authorization is not None
-                    and authorization.status == HHAuthorizationStatus.PENDING
-                    and authorization.generation == generation
-                    and authorization.expires_at > now
-                    and account is not None
-                    and account.auth_generation == generation
-                ):
-                    authorization.runtime_id = handle.runtime_id
-                    authorization.status = HHAuthorizationStatus.ACTIVE
-                    accepted = True
-        if not accepted:
-            async with self._session_factory() as session:
-                async with session.begin():
-                    authorization = await session.get(
-                        HHAuthorizationSession,
-                        authorization_id,
-                        with_for_update=True,
+                    owner_count = await session.scalar(
+                        select(func.count(HHAuthorizationSession.id)).where(
+                            HHAuthorizationSession.user_id == user_id,
+                            *active_filter,
+                        )
                     )
-                    if authorization is not None:
+                    if (
+                        global_count >= self._max_global_sessions
+                        or owner_count >= self._max_sessions_per_user
+                    ):
+                        raise HHBrowserUnavailable(
+                            "interactive HH browser capacity unavailable"
+                        )
+                    account = await session.scalar(
+                        select(HHAccount)
+                        .where(HHAccount.user_id == user_id)
+                        .with_for_update()
+                    )
+                    if account is None:
+                        account = HHAccount(user_id=user_id)
+                        session.add(account)
+                        await session.flush()
+                    account.auth_generation += 1
+                    generation = account.auth_generation
+                    expires_at = now + LOGIN_TOKEN_TTL
+                    session.add(
+                        HHAuthorizationSession(
+                            id=authorization_id,
+                            user_id=user_id,
+                            generation=generation,
+                            nonce_hash=hash_token(nonce),
+                            status=HHAuthorizationStatus.PENDING,
+                            expires_at=expires_at,
+                        )
+                    )
+                    session.add(
+                        AuditEvent(
+                            user_id=user_id,
+                            actor_user_id=user_id,
+                            event_type="hh_display_reserved",
+                            entity_type="hh_authorization_session",
+                            entity_id=authorization_id,
+                            details={"generation": generation},
+                        )
+                    )
+
+            create_task = asyncio.create_task(
+                self._display_orchestrator.create(
+                    DisplaySessionRequest(
+                        authorization_session_id=authorization_id,
+                        user_id=user_id,
+                        generation=generation,
+                        expires_at=expires_at,
+                    )
+                )
+            )
+            try:
+                handle = await asyncio.shield(create_task)
+            except asyncio.CancelledError:
+                cancelled = True
+                try:
+                    handle = await create_task
+                except BaseException as exc:
+                    creation_error = exc
+            except BaseException as exc:
+                creation_error = exc
+
+            async with self._session_factory(bind=connection) as session:
+                async with session.begin():
+                    authorization = await session.scalar(
+                        select(HHAuthorizationSession)
+                        .where(HHAuthorizationSession.id == authorization_id)
+                        .with_for_update()
+                    )
+                    account = await session.scalar(
+                        select(HHAccount)
+                        .where(HHAccount.user_id == user_id)
+                        .with_for_update()
+                    )
+                    now = await session.scalar(select(func.clock_timestamp()))
+                    if (
+                        not cancelled
+                        and creation_error is None
+                        and handle is not None
+                        and authorization is not None
+                        and authorization.status
+                        == HHAuthorizationStatus.PENDING
+                        and authorization.generation == generation
+                        and authorization.expires_at > now
+                        and account is not None
+                        and account.auth_generation == generation
+                    ):
                         authorization.runtime_id = handle.runtime_id
+                        authorization.status = HHAuthorizationStatus.ACTIVE
+                        accepted = True
+                    elif authorization is not None:
+                        if handle is not None:
+                            authorization.runtime_id = handle.runtime_id
+                            authorization.destroy_pending = True
+                            authorization.destroy_last_error = None
+                            needs_destroy = True
                         authorization.status = HHAuthorizationStatus.FAILED
-                        authorization.destroy_pending = True
-                        authorization.destroy_last_error = None
+        if needs_destroy:
             await self._reconcile_destroy_pending(
                 limit=1, authorization_ids=(authorization_id,)
             )
+        if cancelled:
+            raise asyncio.CancelledError
+        if creation_error is not None:
+            raise HHBrowserUnavailable(
+                "interactive HH browser is unavailable"
+            ) from creation_error
+        if not accepted:
             raise HHBrowserUnavailable("interactive HH browser is unavailable")
         return DisplaySessionHandle(
             runtime_id=handle.runtime_id,
@@ -1865,58 +1882,70 @@ class HHSessions:
 
         user_id = _internal_user_id(user_id)
         await self._close_interactive_logins(user_id)
-        async with self._session_factory() as session:
-            async with session.begin():
-                authorizations = list(
-                    await session.scalars(
-                        select(HHAuthorizationSession)
-                        .where(HHAuthorizationSession.user_id == user_id)
-                        .order_by(HHAuthorizationSession.id)
-                        .with_for_update()
+        async with hold_user_external_boundary(
+            self._session_factory, user_id
+        ) as connection:
+            async with self._session_factory(bind=connection) as session:
+                async with session.begin():
+                    authorizations = list(
+                        await session.scalars(
+                            select(HHAuthorizationSession)
+                            .where(HHAuthorizationSession.user_id == user_id)
+                            .order_by(HHAuthorizationSession.id)
+                            .with_for_update()
+                        )
                     )
+                    now = await session.scalar(select(func.clock_timestamp()))
+                    authorization_ids = []
+                    for authorization in authorizations:
+                        if authorization.status in (
+                            HHAuthorizationStatus.PENDING,
+                            HHAuthorizationStatus.ACTIVE,
+                        ):
+                            authorization.status = (
+                                HHAuthorizationStatus.REVOKED
+                            )
+                            authorization.revoked_at = now
+                        if (
+                            authorization.runtime_id is not None
+                            and (
+                                authorization.destroy_pending
+                                or authorization.destroyed_at is None
+                            )
+                        ):
+                            authorization.destroy_pending = True
+                            authorization.destroy_last_error = None
+                            authorization_ids.append(authorization.id)
+            if authorization_ids:
+                await self._reconcile_destroy_pending(
+                    limit=len(authorization_ids),
+                    authorization_ids=authorization_ids,
+                    connection=connection,
                 )
-                now = await session.scalar(select(func.clock_timestamp()))
-                authorization_ids = []
-                for authorization in authorizations:
-                    if authorization.status in (
-                        HHAuthorizationStatus.PENDING,
-                        HHAuthorizationStatus.ACTIVE,
+            async with self._session_factory(bind=connection) as session:
+                async with session.begin():
+                    authorizations = list(
+                        await session.scalars(
+                            select(HHAuthorizationSession)
+                            .where(HHAuthorizationSession.user_id == user_id)
+                            .order_by(HHAuthorizationSession.id)
+                            .with_for_update()
+                        )
+                    )
+                    if any(
+                        authorization.runtime_id is not None
+                        and (
+                            authorization.destroy_pending
+                            or authorization.destroyed_at is None
+                        )
+                        for authorization in authorizations
                     ):
-                        authorization.status = HHAuthorizationStatus.REVOKED
-                        authorization.revoked_at = now
-                    if authorization.runtime_id is not None:
-                        authorization.destroy_pending = True
+                        raise HHRuntimeDestructionPending(
+                            "runtime destruction is pending"
+                        )
+                    for authorization in authorizations:
+                        authorization.runtime_id = None
                         authorization.destroy_last_error = None
-                        authorization_ids.append(authorization.id)
-        if authorization_ids:
-            await self._reconcile_destroy_pending(
-                limit=len(authorization_ids),
-                authorization_ids=authorization_ids,
-            )
-        async with self._session_factory() as session:
-            async with session.begin():
-                authorizations = list(
-                    await session.scalars(
-                        select(HHAuthorizationSession)
-                        .where(HHAuthorizationSession.user_id == user_id)
-                        .order_by(HHAuthorizationSession.id)
-                        .with_for_update()
-                    )
-                )
-                if any(
-                    authorization.runtime_id is not None
-                    and (
-                        authorization.destroy_pending
-                        or authorization.destroyed_at is None
-                    )
-                    for authorization in authorizations
-                ):
-                    raise HHRuntimeDestructionPending(
-                        "runtime destruction is pending"
-                    )
-                for authorization in authorizations:
-                    authorization.runtime_id = None
-                    authorization.destroy_last_error = None
 
     async def cleanup_expired(self, *, limit=100) -> int:
         """Bound token retention and destroy expired display runtimes."""
@@ -2025,13 +2054,16 @@ class HHSessions:
                     )
 
     async def _reconcile_destroy_pending(
-        self, *, limit=100, authorization_ids=None
+        self, *, limit=100, authorization_ids=None, connection=None
     ) -> int:
         """Retry every durable destroy request independently until acknowledged."""
 
         if self._display_orchestrator is None:
             return 0
-        async with self._session_factory() as session:
+        session_arguments = (
+            {"bind": connection} if connection is not None else {}
+        )
+        async with self._session_factory(**session_arguments) as session:
             statement = (
                 select(
                     HHAuthorizationSession.id,
@@ -2057,7 +2089,7 @@ class HHSessions:
                 await self._display_orchestrator.destroy(runtime_id)
             except Exception as exc:
                 error = exc.__class__.__name__[:128]
-            async with self._session_factory() as session:
+            async with self._session_factory(**session_arguments) as session:
                 async with session.begin():
                     authorization = await session.scalar(
                         select(HHAuthorizationSession)
