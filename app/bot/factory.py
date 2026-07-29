@@ -14,7 +14,7 @@ from app.repositories.profiles import ProfileRepository
 from app.repositories.billing import BillingRepository
 from app.repositories.users import UsersRepository
 from app.services.profile_editor import HHAreaResolver, ProfileEditor
-from app.services.hh_sessions import HHSessions
+from app.services.hh_composition import build_hh_sessions
 from app.services.status import StatusService
 from app.bot.status_handlers import StatusController, register_status_handlers
 from app.bot.vacancy_handlers import VacancyController, register_vacancy_handlers
@@ -59,11 +59,9 @@ def create_dispatcher(
     router.pre_checkout_query.outer_middleware(
         TenantContextMiddleware(repository)
     )
-    authorization_sessions = hh_sessions or HHSessions(
-        async_session_factory,
-        public_base_url=getattr(
-            settings, "public_base_url", "https://example.invalid"
-        ),
+    owns_hh_sessions = hh_sessions is None
+    authorization_sessions = hh_sessions or build_hh_sessions(
+        settings, async_session_factory
     )
     register_onboarding_handlers(
         router, OnboardingService(repository, authorization_sessions)
@@ -161,4 +159,9 @@ def create_dispatcher(
     )
     dispatcher = Dispatcher()
     dispatcher.include_router(router)
+    if owns_hh_sessions:
+        async def shutdown_hh_sessions():
+            await authorization_sessions.shutdown()
+
+        dispatcher.shutdown.register(shutdown_hh_sessions)
     return dispatcher

@@ -9,8 +9,7 @@ from sqlalchemy import text
 
 from app.config import get_settings
 from app.db import async_session_factory, engine
-from app.services.hh_display import HTTPDisplayOrchestrator
-from app.services.hh_sessions import HHSessions
+from app.services.hh_composition import build_hh_sessions
 from app.web.auth_routes import create_auth_router
 from app.web.billing_routes import AccountBillingService, create_billing_router
 from app.repositories.billing import BillingRepository
@@ -30,18 +29,10 @@ def create_app(
     orchestrator = display_orchestrator
     sessions = hh_sessions
     if sessions is None and settings.hh_auth_enabled:
-        orchestrator = orchestrator or HTTPDisplayOrchestrator(
-            settings.hh_display_orchestrator_url,
-            settings.hh_display_orchestrator_token,
-            settings.hh_display_public_base_url,
-        )
-        sessions = HHSessions(
+        sessions = build_hh_sessions(
+            settings,
             async_session_factory,
-            public_base_url=settings.public_base_url,
             display_orchestrator=orchestrator,
-            max_global_sessions=settings.hh_auth_max_global_sessions,
-            max_sessions_per_user=settings.hh_auth_max_sessions_per_user,
-            token_retention_seconds=settings.hh_login_token_retention_seconds,
         )
 
     @asynccontextmanager
