@@ -56,6 +56,8 @@ EXPECTED_TABLES = {
     "submission_attempts",
     "subscriptions",
     "billing_quotes",
+    "account_login_tokens",
+    "robokassa_orders",
     "payments",
     "payment_event_records",
     "audit_events",

@@ -43,6 +43,8 @@ class StarsBillingController:
         billing: BillingRepository,
         *,
         pre_checkout_timeout_seconds=8.0,
+        account_service=None,
+        public_base_url=None,
     ):
         if (
             isinstance(pre_checkout_timeout_seconds, bool)
@@ -55,11 +57,20 @@ class StarsBillingController:
             )
         self._billing = billing
         self._pre_checkout_timeout_seconds = pre_checkout_timeout_seconds
+        self._account_service = account_service
+        self._public_base_url = public_base_url
 
     async def send_invoice(self, message, user_id, bot):
         telegram_id = getattr(getattr(message, "from_user", None), "id", None)
         if telegram_id is None:
             raise ValueError("Telegram invoice recipient is unavailable")
+        if self._account_service is not None:
+            token = await self._account_service.issue_account_token(user_id)
+            await message.answer(
+                "Оплата доступна на выбор: Telegram Stars или 290 ₽ через "
+                "Робокассу:\n%s/account/exchange?token=%s"
+                % (self._public_base_url.rstrip("/"), token)
+            )
         quote = await self._billing.quote_renewal(
             user_id,
             PaymentProvider.TELEGRAM_STARS,

@@ -24,6 +24,7 @@ from app.models import (
     PaymentEventRecord,
     Subscription,
     User,
+    RobokassaOrder,
 )
 from app.security import hash_token
 from app.services.resumes import internal_user_id
@@ -193,6 +194,7 @@ class BillingRepository:
         provider,
         *,
         expected_bot_id=None,
+        connection=None,
     ) -> RenewalQuote:
         user_id = internal_user_id(user_id)
         provider = _provider(provider)
@@ -206,7 +208,8 @@ class BillingRepository:
             raise ValueError("expected_bot_id is only valid for Telegram Stars")
 
         raw_payload = secrets.token_urlsafe(32)
-        async with self._session_factory() as session:
+        session_options = {} if connection is None else {"bind": connection}
+        async with self._session_factory(**session_options) as session:
             async with session.begin():
                 user = await session.scalar(
                     select(User).where(User.id == user_id).with_for_update()
@@ -257,6 +260,153 @@ class BillingRepository:
                     invoice_payload=raw_payload,
                     expires_at=quote.expires_at,
                 )
+
+    async def apply_robokassa_payment(
+        self,
+        *,
+        user_id,
+        inv_id,
+        order_id,
+        gross_amount,
+        receipt_reference="",
+        connection,
+    ) -> PaymentOutcome:
+        """Activate a verified tenant-owned Robokassa order on the pinned connection."""
+
+        user_id = internal_user_id(user_id)
+        if not isinstance(inv_id, int) or isinstance(inv_id, bool) or inv_id <= 0:
+            raise PaymentValidationError("Robokassa invoice is invalid")
+        order_id = _required_text(order_id, "Robokassa order", maximum=64)
+        async with self._session_factory(bind=connection) as session:
+            async with session.begin():
+                await session.execute(
+                    select(func.pg_advisory_xact_lock(_PROMOTION_LOCK_KEY))
+                )
+                order = await session.scalar(
+                    select(RobokassaOrder)
+                    .where(RobokassaOrder.inv_id == inv_id)
+                    .with_for_update()
+                )
+                if (
+                    order is None
+                    or order.user_id != user_id
+                    or order.public_id != order_id
+                    or order.currency != "RUB"
+                    or order.gross_amount != gross_amount
+                ):
+                    raise PaymentValidationError("Robokassa order mismatch")
+                existing = await session.scalar(
+                    select(Payment)
+                    .where(
+                        Payment.provider == PaymentProvider.ROBOKASSA,
+                        Payment.order_id == order_id,
+                    )
+                    .with_for_update()
+                )
+                if existing is not None:
+                    if (
+                        existing.user_id != user_id
+                        or existing.gross_amount != gross_amount
+                        or existing.currency != "RUB"
+                        or existing.provider_charge_id != str(inv_id)
+                        or existing.status != PaymentState.PAID
+                    ):
+                        raise PaymentValidationError("Robokassa replay mismatch")
+                    subscription = await session.get(
+                        Subscription, existing.subscription_id
+                    )
+                    if subscription is None:
+                        raise PaymentValidationError(
+                            "Robokassa subscription is unavailable"
+                        )
+                    return PaymentOutcome(existing.status, subscription)
+                quote = await session.scalar(
+                    select(BillingQuote)
+                    .where(BillingQuote.id == order.quote_id)
+                    .with_for_update()
+                )
+                user = await session.scalar(
+                    select(User).where(User.id == user_id).with_for_update()
+                )
+                now = await session.scalar(select(func.clock_timestamp()))
+                self._require_billable_user(user)
+                self._validate_quote(
+                    quote,
+                    user_id=user_id,
+                    provider=PaymentProvider.ROBOKASSA,
+                    currency="RUB",
+                    gross_amount=gross_amount,
+                    telegram_user_id=None,
+                    bot_id=None,
+                    now=now,
+                    allow_expired=True,
+                )
+                latest_end = await self._latest_paid_end(session, user_id)
+                if quote.promotional_price:
+                    await self._finalize_promotion(session, user, latest_end, now)
+                starts_at = max(v for v in (now, latest_end) if v is not None)
+                subscription = Subscription(
+                    user_id=user_id,
+                    kind=EntitlementKind.PAID,
+                    state=SubscriptionState.ACTIVE,
+                    starts_at=starts_at,
+                    ends_at=starts_at + SUBSCRIPTION_PERIOD,
+                    promotional_price=quote.promotional_price,
+                )
+                session.add(subscription)
+                await session.flush()
+                payment = Payment(
+                    id=uuid.uuid4(),
+                    user_id=user_id,
+                    subscription_id=subscription.id,
+                    quote_id=quote.id,
+                    provider=PaymentProvider.ROBOKASSA,
+                    provider_charge_id=str(inv_id),
+                    order_id=order_id,
+                    currency="RUB",
+                    gross_amount=gross_amount,
+                    provider_payload={"quote_id": str(quote.id)},
+                    entitlement_starts_at=starts_at,
+                    entitlement_ends_at=starts_at + SUBSCRIPTION_PERIOD,
+                    receipt_reference=(receipt_reference or None),
+                    status=PaymentState.PAID,
+                    paid_at=now,
+                )
+                session.add(payment)
+                quote.consumed_at = now
+                order.paid_at = now
+                order.receipt_reference = receipt_reference or None
+                session.add_all(
+                    (
+                        PaymentEventRecord(
+                            payment_id=payment.id,
+                            user_id=user_id,
+                            provider=PaymentProvider.ROBOKASSA,
+                            event_type="successful_payment",
+                            provider_charge_id=str(inv_id),
+                            occurred_at=now,
+                            details={
+                                "currency": "RUB",
+                                "gross_amount": gross_amount,
+                                "quote_id": str(quote.id),
+                            },
+                        ),
+                        AuditEvent(
+                            user_id=user_id,
+                            event_type="payment_succeeded",
+                            entity_type="payment",
+                            entity_id=payment.id,
+                            details={
+                                "provider": PaymentProvider.ROBOKASSA.value,
+                                "currency": "RUB",
+                                "gross_amount": gross_amount,
+                                "subscription_id": str(subscription.id),
+                            },
+                        ),
+                    )
+                )
+                await session.flush()
+                return PaymentOutcome(PaymentState.PAID, subscription)
 
     async def validate_pre_checkout(
         self,

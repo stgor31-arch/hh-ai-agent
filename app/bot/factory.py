@@ -17,6 +17,8 @@ from app.services.status import StatusService
 from app.bot.status_handlers import StatusController, register_status_handlers
 from app.bot.vacancy_handlers import VacancyController, register_vacancy_handlers
 from app.services.submissions import SubmissionService
+from app.services.robokassa import RobokassaClient, RobokassaConfig
+from app.web.billing_routes import AccountBillingService
 
 
 def create_bot() -> Bot:
@@ -72,15 +74,47 @@ def create_dispatcher(
     register_vacancy_handlers(
         router, VacancyController(SubmissionService(async_session_factory))
     )
+    billing = billing_repository or BillingRepository(
+        async_session_factory,
+        subscription_price_stars=settings.subscription_price_stars,
+        regular_price_stars=settings.regular_price_stars,
+    )
+    account_service = AccountBillingService(
+        async_session_factory,
+        billing,
+        RobokassaClient(
+            RobokassaConfig(
+                merchant_login=getattr(
+                    settings, "robokassa_merchant_login", "test-merchant"
+                ),
+                password1=getattr(settings, "robokassa_password1", "test-placeholder"),
+                password2=getattr(settings, "robokassa_password2", "test-placeholder"),
+                test_password1=getattr(settings, "robokassa_test_password1", "test-one"),
+                test_password2=getattr(settings, "robokassa_test_password2", "test-two"),
+                test_mode=getattr(settings, "robokassa_test_mode", True),
+                payment_method=getattr(
+                    settings, "robokassa_payment_method", "full_payment"
+                ),
+            )
+        ),
+        offer_url=getattr(
+            settings, "billing_offer_url", "https://example.invalid/offer"
+        ),
+        refund_url=getattr(
+            settings, "billing_refund_url", "https://example.invalid/refund"
+        ),
+        privacy_url=getattr(
+            settings, "billing_privacy_url", "https://example.invalid/privacy"
+        ),
+    )
     register_billing_handlers(
         router,
         StarsBillingController(
-            billing_repository
-            or BillingRepository(
-                async_session_factory,
-                subscription_price_stars=settings.subscription_price_stars,
-                regular_price_stars=settings.regular_price_stars,
-            )
+            billing,
+            account_service=account_service,
+            public_base_url=getattr(
+                settings, "public_base_url", "https://example.invalid"
+            ),
         ),
     )
     register_settings_handlers(

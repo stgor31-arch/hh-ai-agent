@@ -76,6 +76,42 @@ class Settings(BaseSettings):
     regular_price_stars: int = Field(
         validation_alias="REGULAR_PRICE_STARS", gt=0
     )
+    robokassa_merchant_login: str = Field(
+        "test-merchant", validation_alias="ROBOKASSA_MERCHANT_LOGIN"
+    )
+    robokassa_password1: str = Field(
+        "test-placeholder-one", validation_alias="ROBOKASSA_PASSWORD1"
+    )
+    robokassa_password2: str = Field(
+        "test-placeholder-two", validation_alias="ROBOKASSA_PASSWORD2"
+    )
+    robokassa_test_password1: str = Field(
+        "test-one", validation_alias="ROBOKASSA_TEST_PASSWORD1"
+    )
+    robokassa_test_password2: str = Field(
+        "test-two", validation_alias="ROBOKASSA_TEST_PASSWORD2"
+    )
+    robokassa_test_mode: bool = Field(
+        True, validation_alias="ROBOKASSA_TEST_MODE"
+    )
+    robokassa_payment_method: str = Field(
+        "full_payment", validation_alias="ROBOKASSA_PAYMENT_METHOD"
+    )
+    billing_offer_url: str = Field(
+        "https://example.invalid/offer", validation_alias="BILLING_OFFER_URL"
+    )
+    billing_refund_url: str = Field(
+        "https://example.invalid/refund", validation_alias="BILLING_REFUND_URL"
+    )
+    billing_privacy_url: str = Field(
+        "https://example.invalid/privacy", validation_alias="BILLING_PRIVACY_URL"
+    )
+    billing_legal_reviewed: bool = Field(
+        False, validation_alias="BILLING_LEGAL_REVIEWED"
+    )
+    robokassa_receipts_configured: bool = Field(
+        False, validation_alias="ROBOKASSA_RECEIPTS_CONFIGURED"
+    )
     administrator_telegram_ids: Annotated[Tuple[int, ...], NoDecode] = Field(
         (), validation_alias="ADMIN_TELEGRAM_IDS"
     )
@@ -128,6 +164,18 @@ class Settings(BaseSettings):
             "trial_response_limit": "TRIAL_RESPONSE_LIMIT",
             "subscription_price_stars": "SUBSCRIPTION_PRICE_STARS",
             "regular_price_stars": "REGULAR_PRICE_STARS",
+            "robokassa_merchant_login": "ROBOKASSA_MERCHANT_LOGIN",
+            "robokassa_password1": "ROBOKASSA_PASSWORD1",
+            "robokassa_password2": "ROBOKASSA_PASSWORD2",
+            "robokassa_test_password1": "ROBOKASSA_TEST_PASSWORD1",
+            "robokassa_test_password2": "ROBOKASSA_TEST_PASSWORD2",
+            "robokassa_test_mode": "ROBOKASSA_TEST_MODE",
+            "robokassa_payment_method": "ROBOKASSA_PAYMENT_METHOD",
+            "billing_offer_url": "BILLING_OFFER_URL",
+            "billing_refund_url": "BILLING_REFUND_URL",
+            "billing_privacy_url": "BILLING_PRIVACY_URL",
+            "billing_legal_reviewed": "BILLING_LEGAL_REVIEWED",
+            "robokassa_receipts_configured": "ROBOKASSA_RECEIPTS_CONFIGURED",
             "administrator_telegram_ids": "ADMIN_TELEGRAM_IDS",
             "hh_auth_enabled": "HH_AUTH_ENABLED",
             "hh_display_orchestrator_url": "HH_DISPLAY_ORCHESTRATOR_URL",
@@ -228,6 +276,30 @@ class Settings(BaseSettings):
             raise ValueError(
                 "REGULAR_PRICE_STARS cannot be below SUBSCRIPTION_PRICE_STARS"
             )
+        if not self.robokassa_test_mode:
+            secrets = (
+                self.robokassa_merchant_login,
+                self.robokassa_password1,
+                self.robokassa_password2,
+            )
+            if any(len(value) < 8 or "placeholder" in value for value in secrets):
+                raise ValueError("production Robokassa credentials are required")
+            if not (
+                self.robokassa_receipts_configured and self.billing_legal_reviewed
+            ):
+                raise ValueError(
+                    "production billing requires receipts and reviewed legal documents"
+                )
+            for url in (
+                self.billing_offer_url,
+                self.billing_refund_url,
+                self.billing_privacy_url,
+            ):
+                if (
+                    not url.startswith("https://")
+                    or "example.invalid" in url
+                ):
+                    raise ValueError("production billing legal URLs are required")
         return self
 
 

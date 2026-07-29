@@ -12,6 +12,9 @@ from app.db import async_session_factory, engine
 from app.services.hh_display import HTTPDisplayOrchestrator
 from app.services.hh_sessions import HHSessions
 from app.web.auth_routes import create_auth_router
+from app.web.billing_routes import AccountBillingService, create_billing_router
+from app.repositories.billing import BillingRepository
+from app.services.robokassa import RobokassaClient, RobokassaConfig
 
 
 def create_app(
@@ -70,6 +73,34 @@ def create_app(
                 await sessions.shutdown()
 
     app = FastAPI(title="HH Approval Service", lifespan=lifespan)
+    if hasattr(settings, "subscription_price_stars"):
+        billing = BillingRepository(
+            async_session_factory,
+            subscription_price_stars=settings.subscription_price_stars,
+            regular_price_stars=settings.regular_price_stars,
+        )
+        app.include_router(
+            create_billing_router(
+                AccountBillingService(
+                    async_session_factory,
+                    billing,
+                    RobokassaClient(
+                        RobokassaConfig(
+                            merchant_login=settings.robokassa_merchant_login,
+                            password1=settings.robokassa_password1,
+                            password2=settings.robokassa_password2,
+                            test_password1=settings.robokassa_test_password1,
+                            test_password2=settings.robokassa_test_password2,
+                            test_mode=settings.robokassa_test_mode,
+                            payment_method=settings.robokassa_payment_method,
+                        )
+                    ),
+                    offer_url=settings.billing_offer_url,
+                    refund_url=settings.billing_refund_url,
+                    privacy_url=settings.billing_privacy_url,
+                )
+            )
+        )
     if sessions is not None:
         app.include_router(
             create_auth_router(

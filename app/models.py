@@ -1088,6 +1088,55 @@ class Payment(UpdatedAtMixin, Base):
     refunded_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
 
+class AccountLoginToken(CreatedAtMixin, Base):
+    """Short-lived single-use token exchanged for an encrypted account cookie."""
+
+    __tablename__ = "account_login_tokens"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_account_login_tokens_hash"),
+        CheckConstraint(
+            "token_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_account_login_tokens_hash",
+        ),
+        Index("ix_account_login_tokens_user_expires", "user_id", "expires_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+class RobokassaOrder(CreatedAtMixin, Base):
+    """Tenant-owned immutable provider order; public ID is opaque."""
+
+    __tablename__ = "robokassa_orders"
+    __table_args__ = (
+        UniqueConstraint("public_id", name="uq_robokassa_orders_public"),
+        UniqueConstraint("quote_id", name="uq_robokassa_orders_quote"),
+        Index("ix_robokassa_orders_user_created", "user_id", "created_at"),
+    )
+
+    inv_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    public_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    quote_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("billing_quotes.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    currency: Mapped[str] = mapped_column(String(8), nullable=False)
+    gross_amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    receipt_reference: Mapped[Optional[str]] = mapped_column(String(255))
+
+
 class PaymentEventRecord(CreatedAtMixin, Base):
     """Append-only sanitized provider event audit."""
 
