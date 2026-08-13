@@ -1,5 +1,6 @@
 import asyncio
 import html
+import os
 import time
 from datetime import datetime
 from urllib.parse import urlsplit, urlunsplit
@@ -262,8 +263,26 @@ async def main() -> None:
                     print("Could not close the Telegram session cleanly.")
 
 
+async def run_selected_mode(*, legacy_runner=None, multi_user_runner=None) -> str:
+    """Select the pilot runtime explicitly while preserving the rollback path."""
+
+    mode = os.getenv("APP_MODE", "legacy").strip().lower()
+    if mode not in {"legacy", "multi_user"}:
+        raise RuntimeError("APP_MODE must be either legacy or multi_user")
+    if mode == "legacy":
+        runner = legacy_runner or main
+        print("Starting legacy single-owner mode. Set APP_MODE=multi_user for the VPS service.")
+    else:
+        if multi_user_runner is None:
+            from ops.run_bot import main as multi_user_runner
+        runner = multi_user_runner
+        print("Starting multi-user service mode; legacy rollback remains available.")
+    await runner()
+    return mode
+
+
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        asyncio.run(run_selected_mode())
     except KeyboardInterrupt:
         print("Shutdown requested.")

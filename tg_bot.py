@@ -1,3 +1,5 @@
+"""Legacy single-owner Telegram UI retained only for the pilot rollback path."""
+
 import asyncio
 import html
 from datetime import datetime

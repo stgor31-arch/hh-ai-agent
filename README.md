@@ -1,5 +1,16 @@
 # HH.ru AI Agent — approval-only workflow
 
+The repository now contains two explicitly selected runtimes:
+
+- `APP_MODE=legacy python main.py` keeps the original single-owner workflow as
+  a temporary pilot rollback path.
+- `APP_MODE=multi_user python main.py` starts the tenant-isolated Telegram
+  service. Production should use the separate Compose API/bot/worker commands.
+
+Do not remove the legacy modules until two successful pilot weeks and a
+separately approved cleanup. See [the pilot runbook](docs/pilot-runbook.md) for
+migration, acceptance and rollback gates.
+
 This project finds suitable HH.ru vacancies, prepares a cover letter with a
 local Ollama model, and sends a review card to one Telegram account. It never
 submits an HH.ru response automatically: every response needs a separate click
@@ -96,3 +107,18 @@ submission tasks and closes the browser and Telegram HTTP session.
 python -m pytest -v
 python -m compileall -q config.py vacancy_rules.py database.py ai_analyzer.py tg_bot.py hh_client.py main.py
 ```
+
+## Legacy migration
+
+The migration is read-only by default and never creates a missing SQLite file:
+
+```bash
+python -m app.migrate_legacy --sqlite ./agent.db --owner-telegram-id 127956843
+```
+
+Before `--apply`, create and verify both SQLite and PostgreSQL backups. The live
+command requires their explicit evidence and imports legacy settings as an
+inactive version-1 profile. HH must be reconnected and the real resume reviewed
+before the profile is activated. Terminal `submitted` and `rejected` vacancies
+remain terminal; an interrupted `submitting` record becomes a terminal failure
+and is never silently requeued.

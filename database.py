@@ -2,6 +2,7 @@ import os
 import re
 import sqlite3
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 
@@ -44,6 +45,31 @@ _ALLOWED_STATUSES = (
     "filtered",
     "failed",
 )
+
+
+def backup_legacy_database(source, destination) -> Path:
+    """Create a verified, no-clobber SQLite backup before migration."""
+
+    source_path = Path(source).resolve()
+    destination_path = Path(destination).resolve()
+    if not source_path.is_file():
+        raise FileNotFoundError(str(source_path))
+    if source_path == destination_path:
+        raise ValueError("backup destination must differ from source")
+    destination_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(destination_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(descriptor)
+    try:
+        with sqlite3.connect(source_path) as source_connection:
+            with sqlite3.connect(destination_path) as destination_connection:
+                source_connection.backup(destination_connection)
+                result = destination_connection.execute("PRAGMA integrity_check").fetchone()
+                if result is None or result[0] != "ok":
+                    raise RuntimeError("legacy backup integrity check failed")
+    except BaseException:
+        destination_path.unlink(missing_ok=True)
+        raise
+    return destination_path
 
 
 def _create_vacancies_table(conn: sqlite3.Connection) -> None:
