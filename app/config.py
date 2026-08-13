@@ -4,9 +4,11 @@ import base64
 import binascii
 from functools import lru_cache
 import ipaddress
+import os
 import re
-from typing import Annotated, Tuple
-from urllib.parse import urlsplit
+import stat
+from typing import Annotated, Optional, Tuple
+from urllib.parse import unquote, urlsplit
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -14,6 +16,141 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _VERSIONED_KEY = re.compile(r"v[1-9][0-9]*:[A-Za-z0-9_-]+$")
 _KEY_BYTES = 32
+_CORE_SECRET_FILES = (
+    ("database_url", "database_url_file", "DATABASE_URL"),
+    ("telegram_bot_token", "telegram_bot_token_file", "TG_BOT_TOKEN"),
+    (
+        "session_encryption_keys",
+        "session_encryption_keys_file",
+        "SESSION_ENCRYPTION_KEYS",
+    ),
+    (
+        "hh_identity_hmac_keys",
+        "hh_identity_hmac_keys_file",
+        "HH_IDENTITY_HMAC_KEYS",
+    ),
+    (
+        "internal_health_token",
+        "internal_health_token_file",
+        "INTERNAL_HEALTH_TOKEN",
+    ),
+)
+_OPTIONAL_SECRET_FILES = (
+    ("robokassa_password1", "robokassa_password1_file", "ROBOKASSA_PASSWORD1"),
+    ("robokassa_password2", "robokassa_password2_file", "ROBOKASSA_PASSWORD2"),
+    (
+        "hh_display_orchestrator_token",
+        "hh_display_orchestrator_token_file",
+        "HH_DISPLAY_ORCHESTRATOR_TOKEN",
+    ),
+)
+_ROLE_SECRET_FILES = {
+    "api": (
+        _CORE_SECRET_FILES[0],
+        _CORE_SECRET_FILES[2],
+        _CORE_SECRET_FILES[3],
+        _CORE_SECRET_FILES[4],
+    ),
+    "bot": _CORE_SECRET_FILES[:4],
+    "scheduler": (_CORE_SECRET_FILES[0],),
+    "search-worker": (_CORE_SECRET_FILES[0], _CORE_SECRET_FILES[2]),
+    "submission-worker": (
+        _CORE_SECRET_FILES[0],
+        _CORE_SECRET_FILES[1],
+        _CORE_SECRET_FILES[2],
+    ),
+    "all": _CORE_SECRET_FILES,
+}
+
+
+def _read_secret_file(path, setting_name):
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise ValueError("%s secret file is unreadable" % setting_name) from exc
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != 0o400
+    ):
+        raise ValueError(
+            "%s secret file must be owned by the runtime user and read-only"
+            % setting_name
+        )
+    with open(path, "r", encoding="utf-8") as secret:
+        value = secret.read().rstrip("\r\n")
+    if not value:
+        raise ValueError("%s secret file is empty" % setting_name)
+    return value
+
+
+def _is_public_legal_url(value):
+    if not isinstance(value, str) or not value or len(value) > 4096:
+        return False
+    decoded = value
+    for _ in range(8):
+        if re.search(r"%(?![0-9A-Fa-f]{2})", decoded):
+            return False
+        next_decoded = unquote(decoded)
+        if len(next_decoded) > 4096:
+            return False
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
+    else:
+        return False
+    if "%" in decoded:
+        return False
+    try:
+        parsed = urlsplit(decoded)
+        host = parsed.hostname or ""
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    except (AttributeError, TypeError):
+        return False
+    host_folded = host.casefold()
+    decoded = decoded.casefold()
+    marker_tokens = tuple(
+        token for token in re.split(r"[^a-z0-9]+", decoded) if token
+    )
+    compact = re.sub(r"[^a-z0-9]+", "", decoded)
+    has_marker = (
+        any(
+            token in {"placeholder", "changeme", "example", "localhost"}
+            for token in marker_tokens
+        )
+        or any(
+            left == "change" and right == "me"
+            for left, right in zip(marker_tokens, marker_tokens[1:])
+        )
+        or "placeholder" in compact
+        or "changeme" in compact
+    )
+    if (
+        parsed.scheme != "https"
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+        or has_marker
+        or host_folded == "localhost"
+        or host_folded.endswith(
+            (".localhost", ".local", ".test", ".invalid")
+        )
+        or "example" in host_folded.split(".")
+    ):
+        return False
+    if literal is not None and (
+        literal.is_private
+        or literal.is_loopback
+        or literal.is_link_local
+        or literal.is_reserved
+        or literal.is_unspecified
+        or literal.is_multicast
+    ):
+        return False
+    return True
 
 
 def _decode_base64url(value: str, setting_name="SESSION_ENCRYPTION_KEYS") -> bytes:
@@ -51,16 +188,29 @@ class Settings(BaseSettings):
     )
 
     database_url: str = Field(validation_alias="DATABASE_URL")
+    database_url_file: Optional[str] = Field(
+        None, validation_alias="DATABASE_URL_FILE"
+    )
     environment: str = Field("development", validation_alias="ENVIRONMENT")
+    service_role: str = Field("all", validation_alias="SERVICE_ROLE")
     redis_url: str = Field(validation_alias="REDIS_URL")
     telegram_bot_token: str = Field(validation_alias="TG_BOT_TOKEN")
+    telegram_bot_token_file: Optional[str] = Field(
+        None, validation_alias="TG_BOT_TOKEN_FILE"
+    )
     public_base_url: str = Field(validation_alias="PUBLIC_BASE_URL")
     session_encryption_keys: str = Field(validation_alias="SESSION_ENCRYPTION_KEYS")
+    session_encryption_keys_file: Optional[str] = Field(
+        None, validation_alias="SESSION_ENCRYPTION_KEYS_FILE"
+    )
     session_encryption_active_version: str = Field(
         validation_alias="SESSION_ENCRYPTION_ACTIVE_VERSION"
     )
     hh_identity_hmac_keys: str = Field(
         validation_alias="HH_IDENTITY_HMAC_KEYS"
+    )
+    hh_identity_hmac_keys_file: Optional[str] = Field(
+        None, validation_alias="HH_IDENTITY_HMAC_KEYS_FILE"
     )
     hh_identity_hmac_active_version: str = Field(
         validation_alias="HH_IDENTITY_HMAC_ACTIVE_VERSION"
@@ -84,8 +234,14 @@ class Settings(BaseSettings):
     robokassa_password1: str = Field(
         "test-placeholder-one", validation_alias="ROBOKASSA_PASSWORD1"
     )
+    robokassa_password1_file: Optional[str] = Field(
+        None, validation_alias="ROBOKASSA_PASSWORD1_FILE"
+    )
     robokassa_password2: str = Field(
         "test-placeholder-two", validation_alias="ROBOKASSA_PASSWORD2"
+    )
+    robokassa_password2_file: Optional[str] = Field(
+        None, validation_alias="ROBOKASSA_PASSWORD2_FILE"
     )
     robokassa_test_password1: str = Field(
         "test-one", validation_alias="ROBOKASSA_TEST_PASSWORD1"
@@ -142,6 +298,9 @@ class Settings(BaseSettings):
     hh_display_orchestrator_token: str = Field(
         "", validation_alias="HH_DISPLAY_ORCHESTRATOR_TOKEN"
     )
+    hh_display_orchestrator_token_file: Optional[str] = Field(
+        None, validation_alias="HH_DISPLAY_ORCHESTRATOR_TOKEN_FILE"
+    )
     hh_auth_max_global_sessions: int = Field(
         4, ge=1, le=32, validation_alias="HH_AUTH_MAX_GLOBAL_SESSIONS"
     )
@@ -156,6 +315,12 @@ class Settings(BaseSettings):
     )
     hh_auth_cleanup_interval_seconds: int = Field(
         60, ge=10, le=600, validation_alias="HH_AUTH_CLEANUP_INTERVAL_SECONDS"
+    )
+    internal_health_token: str = Field(
+        "", validation_alias="INTERNAL_HEALTH_TOKEN"
+    )
+    internal_health_token_file: Optional[str] = Field(
+        None, validation_alias="INTERNAL_HEALTH_TOKEN_FILE"
     )
     operator_name: str = Field(
         "placeholder", validation_alias="OPERATOR_NAME"
@@ -173,24 +338,26 @@ class Settings(BaseSettings):
     trusted_proxy_cidrs: str = Field(
         "", validation_alias="TRUSTED_PROXY_CIDRS"
     )
-    secrets_files_read_only: bool = Field(
-        False, validation_alias="SECRETS_FILES_READ_ONLY"
-    )
 
     def __init__(self, **values):
         """Allow explicit field-name construction without adding env aliases."""
 
         aliases = {
             "database_url": "DATABASE_URL",
+            "database_url_file": "DATABASE_URL_FILE",
             "environment": "ENVIRONMENT",
+            "service_role": "SERVICE_ROLE",
             "redis_url": "REDIS_URL",
             "telegram_bot_token": "TG_BOT_TOKEN",
+            "telegram_bot_token_file": "TG_BOT_TOKEN_FILE",
             "public_base_url": "PUBLIC_BASE_URL",
             "session_encryption_keys": "SESSION_ENCRYPTION_KEYS",
+            "session_encryption_keys_file": "SESSION_ENCRYPTION_KEYS_FILE",
             "session_encryption_active_version": (
                 "SESSION_ENCRYPTION_ACTIVE_VERSION"
             ),
             "hh_identity_hmac_keys": "HH_IDENTITY_HMAC_KEYS",
+            "hh_identity_hmac_keys_file": "HH_IDENTITY_HMAC_KEYS_FILE",
             "hh_identity_hmac_active_version": (
                 "HH_IDENTITY_HMAC_ACTIVE_VERSION"
             ),
@@ -203,7 +370,9 @@ class Settings(BaseSettings):
             "regular_price_stars": "REGULAR_PRICE_STARS",
             "robokassa_merchant_login": "ROBOKASSA_MERCHANT_LOGIN",
             "robokassa_password1": "ROBOKASSA_PASSWORD1",
+            "robokassa_password1_file": "ROBOKASSA_PASSWORD1_FILE",
             "robokassa_password2": "ROBOKASSA_PASSWORD2",
+            "robokassa_password2_file": "ROBOKASSA_PASSWORD2_FILE",
             "robokassa_test_password1": "ROBOKASSA_TEST_PASSWORD1",
             "robokassa_test_password2": "ROBOKASSA_TEST_PASSWORD2",
             "robokassa_test_mode": "ROBOKASSA_TEST_MODE",
@@ -222,10 +391,15 @@ class Settings(BaseSettings):
             "hh_display_orchestrator_url": "HH_DISPLAY_ORCHESTRATOR_URL",
             "hh_display_public_base_url": "HH_DISPLAY_PUBLIC_BASE_URL",
             "hh_display_orchestrator_token": "HH_DISPLAY_ORCHESTRATOR_TOKEN",
+            "hh_display_orchestrator_token_file": (
+                "HH_DISPLAY_ORCHESTRATOR_TOKEN_FILE"
+            ),
             "hh_auth_max_global_sessions": "HH_AUTH_MAX_GLOBAL_SESSIONS",
             "hh_auth_max_sessions_per_user": "HH_AUTH_MAX_SESSIONS_PER_USER",
             "hh_login_token_retention_seconds": "HH_LOGIN_TOKEN_RETENTION_SECONDS",
             "hh_auth_cleanup_interval_seconds": "HH_AUTH_CLEANUP_INTERVAL_SECONDS",
+            "internal_health_token": "INTERNAL_HEALTH_TOKEN",
+            "internal_health_token_file": "INTERNAL_HEALTH_TOKEN_FILE",
             "operator_name": "OPERATOR_NAME",
             "operator_inn": "OPERATOR_INN",
             "backup_enabled": "BACKUP_ENABLED",
@@ -236,11 +410,18 @@ class Settings(BaseSettings):
             "secure_cookies": "SECURE_COOKIES",
             "tls_enabled": "TLS_ENABLED",
             "trusted_proxy_cidrs": "TRUSTED_PROXY_CIDRS",
-            "secrets_files_read_only": "SECRETS_FILES_READ_ONLY",
         }
         for field_name, alias in aliases.items():
             if field_name in values and alias not in values:
                 values[alias] = values.pop(field_name)
+        for _field_name, file_field_name, value_alias in (
+            _CORE_SECRET_FILES + _OPTIONAL_SECRET_FILES
+        ):
+            file_alias = aliases[file_field_name]
+            path = values.get(file_alias) or os.environ.get(file_alias)
+            if path:
+                values[file_alias] = path
+                values[value_alias] = _read_secret_file(path, value_alias)
         super().__init__(**values)
 
     @field_validator("administrator_telegram_ids", mode="before")
@@ -293,6 +474,8 @@ class Settings(BaseSettings):
         )
         if self.environment not in ("development", "test", "production"):
             raise ValueError("ENVIRONMENT is invalid")
+        if self.service_role not in _ROLE_SECRET_FILES:
+            raise ValueError("SERVICE_ROLE is invalid")
         if self.environment == "production":
             public_url = urlsplit(self.public_base_url)
             if (
@@ -335,8 +518,23 @@ class Settings(BaseSettings):
                 for network in proxy_networks
             ):
                 raise ValueError("production trusted proxies are required")
-            if not self.secrets_files_read_only:
-                raise ValueError("production secret files must be read-only")
+            required_secret_files = _ROLE_SECRET_FILES[self.service_role]
+            for field_name, file_field_name, setting_name in required_secret_files:
+                path = getattr(self, file_field_name)
+                if not path:
+                    raise ValueError(
+                        "production %s must use a secret file" % setting_name
+                    )
+                _read_secret_file(path, setting_name)
+                if not getattr(self, field_name):
+                    raise ValueError(
+                        "production %s secret is empty" % setting_name
+                    )
+            if (
+                _CORE_SECRET_FILES[4] in required_secret_files
+                and len(self.internal_health_token) < 32
+            ):
+                raise ValueError("production internal health token is too short")
             operator_values = (self.operator_name, self.operator_inn)
             if any(
                 not value.strip()
@@ -354,16 +552,36 @@ class Settings(BaseSettings):
                 self.billing_privacy_url,
                 self.trial_identity_policy_url,
             )
-            if any(
-                urlsplit(url).scheme != "https"
-                or not urlsplit(url).hostname
-                or urlsplit(url).hostname.endswith(".invalid")
-                or urlsplit(url).hostname.startswith("example.")
-                for url in legal_urls
-            ):
+            if any(not _is_public_legal_url(url) for url in legal_urls):
                 raise ValueError("production legal URLs are required")
             if self.robokassa_test_mode:
                 raise ValueError("production test payment mode is forbidden")
+            if (
+                self.service_role in ("all", "api", "bot")
+                and self.robokassa_enabled
+                and not self.robokassa_test_mode
+            ):
+                for _field, file_field, setting_name in (
+                    _OPTIONAL_SECRET_FILES[:2]
+                ):
+                    path = getattr(self, file_field)
+                    if not path:
+                        raise ValueError(
+                            "production %s must use a secret file"
+                            % setting_name
+                        )
+                    _read_secret_file(path, setting_name)
+            if (
+                self.service_role in ("all", "api", "bot")
+                and self.hh_auth_enabled
+            ):
+                path = self.hh_display_orchestrator_token_file
+                if not path:
+                    raise ValueError(
+                        "production HH_DISPLAY_ORCHESTRATOR_TOKEN "
+                        "must use a secret file"
+                    )
+                _read_secret_file(path, "HH_DISPLAY_ORCHESTRATOR_TOKEN")
         if production_origin:
             if not self.trial_identity_legal_reviewed:
                 raise ValueError("retention legal review is required")

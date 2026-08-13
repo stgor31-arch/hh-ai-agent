@@ -5,18 +5,47 @@ x-app: &app
   build:
     context: .
     dockerfile: Dockerfile
-  env_file:
-    - path: .env
-      required: false
-  environment:
+  environment: &app-environment
     ENVIRONMENT: production
-    DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-hh}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hh}
+    DATABASE_URL: ""
     REDIS_URL: redis://redis:6379/0
+    TG_BOT_TOKEN: ""
+    SESSION_ENCRYPTION_KEYS: ""
+    HH_IDENTITY_HMAC_KEYS: ""
+    INTERNAL_HEALTH_TOKEN: ""
+    PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?set PUBLIC_BASE_URL}
+    SESSION_ENCRYPTION_ACTIVE_VERSION: ${SESSION_ENCRYPTION_ACTIVE_VERSION:?set SESSION_ENCRYPTION_ACTIVE_VERSION}
+    HH_IDENTITY_HMAC_ACTIVE_VERSION: ${HH_IDENTITY_HMAC_ACTIVE_VERSION:?set HH_IDENTITY_HMAC_ACTIVE_VERSION}
+    SUBSCRIPTION_PRICE_STARS: ${SUBSCRIPTION_PRICE_STARS:?set SUBSCRIPTION_PRICE_STARS}
+    REGULAR_PRICE_STARS: ${REGULAR_PRICE_STARS:?set REGULAR_PRICE_STARS}
+    ADMIN_TELEGRAM_IDS: ${ADMIN_TELEGRAM_IDS:-}
+    TRIAL_IDENTITY_RETENTION_DAYS: ${TRIAL_IDENTITY_RETENTION_DAYS:?set TRIAL_IDENTITY_RETENTION_DAYS}
+    TRIAL_IDENTITY_LEGAL_REVIEWED: ${TRIAL_IDENTITY_LEGAL_REVIEWED:?set TRIAL_IDENTITY_LEGAL_REVIEWED}
+    TRIAL_IDENTITY_POLICY_URL: ${TRIAL_IDENTITY_POLICY_URL:?set TRIAL_IDENTITY_POLICY_URL}
+    BILLING_OFFER_URL: ${BILLING_OFFER_URL:?set BILLING_OFFER_URL}
+    BILLING_REFUND_URL: ${BILLING_REFUND_URL:?set BILLING_REFUND_URL}
+    BILLING_PRIVACY_URL: ${BILLING_PRIVACY_URL:?set BILLING_PRIVACY_URL}
+    BILLING_LEGAL_REVIEWED: ${BILLING_LEGAL_REVIEWED:?set BILLING_LEGAL_REVIEWED}
+    OPERATOR_NAME: ${OPERATOR_NAME:?set OPERATOR_NAME}
+    OPERATOR_INN: ${OPERATOR_INN:?set OPERATOR_INN}
+    BACKUP_ENABLED: ${BACKUP_ENABLED:?set BACKUP_ENABLED}
+    BACKUP_RESTORE_VERIFIED: ${BACKUP_RESTORE_VERIFIED:?set BACKUP_RESTORE_VERIFIED}
+    ENCRYPTION_KEY_ROTATION_CONFIRMED: ${ENCRYPTION_KEY_ROTATION_CONFIRMED:?set ENCRYPTION_KEY_ROTATION_CONFIRMED}
+    ROBOKASSA_ENABLED: ${ROBOKASSA_ENABLED:-false}
+    ROBOKASSA_TEST_MODE: ${ROBOKASSA_TEST_MODE:-false}
+    ROBOKASSA_MERCHANT_LOGIN: ${ROBOKASSA_MERCHANT_LOGIN:-disabled}
+    ROBOKASSA_PASSWORD1: ""
+    ROBOKASSA_PASSWORD2: ""
+    ROBOKASSA_RECEIPTS_CONFIGURED: ${ROBOKASSA_RECEIPTS_CONFIGURED:-false}
+    ROBOKASSA_PAYMENT_METHOD: ${ROBOKASSA_PAYMENT_METHOD:-full_payment}
+    HH_AUTH_ENABLED: ${HH_AUTH_ENABLED:-false}
+    HH_DISPLAY_ORCHESTRATOR_URL: ${HH_DISPLAY_ORCHESTRATOR_URL:-}
+    HH_DISPLAY_PUBLIC_BASE_URL: ${HH_DISPLAY_PUBLIC_BASE_URL:-}
+    HH_DISPLAY_ORCHESTRATOR_TOKEN: ""
     OLLAMA_URL: http://ollama:11434/api/generate
     TRUSTED_PROXY_CIDRS: 172.20.0.0/24
     TLS_ENABLED: "true"
     SECURE_COOKIES: "true"
-    SECRETS_FILES_READ_ONLY: "true"
   restart: unless-stopped
   init: true
   read_only: true
@@ -41,6 +70,27 @@ x-app: &app
 services:
   api:
     <<: *app
+    environment:
+      <<: *app-environment
+      SERVICE_ROLE: api
+      DATABASE_URL_FILE: /run/secrets/database_url
+      SESSION_ENCRYPTION_KEYS_FILE: /run/secrets/session_encryption_keys
+      HH_IDENTITY_HMAC_KEYS_FILE: /run/secrets/hh_identity_hmac_keys
+      INTERNAL_HEALTH_TOKEN_FILE: /run/secrets/internal_health_token
+      ROBOKASSA_PASSWORD1_FILE: /run/secrets/robokassa_password1
+      ROBOKASSA_PASSWORD2_FILE: /run/secrets/robokassa_password2
+      HH_DISPLAY_ORCHESTRATOR_TOKEN_FILE: /run/secrets/hh_orchestrator_token
+    secrets:
+      - {source: database_url, target: database_url, uid: "1000", gid: "1000", mode: 0400}
+      - {source: session_encryption_keys, target: session_encryption_keys, uid: "1000", gid: "1000", mode: 0400}
+      - {source: hh_identity_hmac_keys, target: hh_identity_hmac_keys, uid: "1000", gid: "1000", mode: 0400}
+      - {source: internal_health_token, target: internal_health_token, uid: "1000", gid: "1000", mode: 0400}
+      - {source: robokassa_password1, target: robokassa_password1, uid: "1000", gid: "1000", mode: 0400}
+      - {source: robokassa_password2, target: robokassa_password2, uid: "1000", gid: "1000", mode: 0400}
+      - {source: hh_orchestrator_token, target: hh_orchestrator_token, uid: "1000", gid: "1000", mode: 0400}
+    networks:
+      - backend
+      - outbound
     command:
       - uvicorn
       - app.web.app:create_app
@@ -58,10 +108,42 @@ services:
 
   bot:
     <<: *app
-    command: ["python", "-m", "ops.run_bot"]
+    environment:
+      <<: *app-environment
+      SERVICE_ROLE: bot
+      DATABASE_URL_FILE: /run/secrets/database_url
+      TG_BOT_TOKEN_FILE: /run/secrets/telegram_bot_token
+      SESSION_ENCRYPTION_KEYS_FILE: /run/secrets/session_encryption_keys
+      HH_IDENTITY_HMAC_KEYS_FILE: /run/secrets/hh_identity_hmac_keys
+      ROBOKASSA_PASSWORD1_FILE: /run/secrets/robokassa_password1
+      ROBOKASSA_PASSWORD2_FILE: /run/secrets/robokassa_password2
+      HH_DISPLAY_ORCHESTRATOR_TOKEN_FILE: /run/secrets/hh_orchestrator_token
+    secrets:
+      - {source: database_url, target: database_url, uid: "1000", gid: "1000", mode: 0400}
+      - {source: telegram_bot_token, target: telegram_bot_token, uid: "1000", gid: "1000", mode: 0400}
+      - {source: session_encryption_keys, target: session_encryption_keys, uid: "1000", gid: "1000", mode: 0400}
+      - {source: hh_identity_hmac_keys, target: hh_identity_hmac_keys, uid: "1000", gid: "1000", mode: 0400}
+      - {source: robokassa_password1, target: robokassa_password1, uid: "1000", gid: "1000", mode: 0400}
+      - {source: robokassa_password2, target: robokassa_password2, uid: "1000", gid: "1000", mode: 0400}
+      - {source: hh_orchestrator_token, target: hh_orchestrator_token, uid: "1000", gid: "1000", mode: 0400}
+    command: ["/app/ops/run-with-heartbeat.sh", "bot", "python", "-m", "ops.run_bot"]
+    networks:
+      - backend
+      - outbound
 
   scheduler:
     <<: *app
+    environment:
+      <<: *app-environment
+      SERVICE_ROLE: scheduler
+      DATABASE_URL_FILE: /run/secrets/database_url
+      TG_BOT_TOKEN: disabled:disabled
+      SESSION_ENCRYPTION_KEYS: ${SESSION_ENCRYPTION_ACTIVE_VERSION}:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE
+      HH_IDENTITY_HMAC_KEYS: ${HH_IDENTITY_HMAC_ACTIVE_VERSION}:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE
+      ROBOKASSA_ENABLED: "false"
+      HH_AUTH_ENABLED: "false"
+    secrets:
+      - {source: database_url, target: database_url, uid: "1000", gid: "1000", mode: 0400}
     command:
       - /app/ops/run-with-heartbeat.sh
       - scheduler
@@ -78,18 +160,33 @@ services:
       - arq
       - app.workers.deployment.SearchWorkerSettings
     environment:
+      <<: *app-environment
+      SERVICE_ROLE: search-worker
       ENVIRONMENT: production
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-hh}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hh}
+      DATABASE_URL: ""
+      DATABASE_URL_FILE: /run/secrets/database_url
       REDIS_URL: redis://redis:6379/0
       PLAYWRIGHT_WORKER_CONCURRENCY: "2"
       TRUSTED_PROXY_CIDRS: 172.20.0.0/24
       TLS_ENABLED: "true"
       SECURE_COOKIES: "true"
-      SECRETS_FILES_READ_ONLY: "true"
+      TG_BOT_TOKEN: disabled:disabled
+      SESSION_ENCRYPTION_KEYS: ""
+      SESSION_ENCRYPTION_KEYS_FILE: /run/secrets/session_encryption_keys
+      HH_IDENTITY_HMAC_KEYS: ${HH_IDENTITY_HMAC_ACTIVE_VERSION}:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE
+      INTERNAL_HEALTH_TOKEN: ""
+      ROBOKASSA_ENABLED: "false"
+      HH_AUTH_ENABLED: "false"
+    secrets:
+      - {source: database_url, target: database_url, uid: "1000", gid: "1000", mode: 0400}
+      - {source: session_encryption_keys, target: session_encryption_keys, uid: "1000", gid: "1000", mode: 0400}
     shm_size: 256m
     mem_limit: 1536m
     cpus: 1.5
     pids_limit: 192
+    networks:
+      - backend
+      - outbound
 
   submission-worker:
     <<: *app
@@ -99,26 +196,40 @@ services:
       - arq
       - app.workers.deployment.DeployedSubmissionWorkerSettings
     environment:
+      <<: *app-environment
+      SERVICE_ROLE: submission-worker
       ENVIRONMENT: production
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-hh}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hh}
+      DATABASE_URL: ""
+      DATABASE_URL_FILE: /run/secrets/database_url
       REDIS_URL: redis://redis:6379/0
       PLAYWRIGHT_WORKER_CONCURRENCY: "2"
       TRUSTED_PROXY_CIDRS: 172.20.0.0/24
       TLS_ENABLED: "true"
       SECURE_COOKIES: "true"
-      SECRETS_FILES_READ_ONLY: "true"
+      TG_BOT_TOKEN: ""
+      TG_BOT_TOKEN_FILE: /run/secrets/telegram_bot_token
+      SESSION_ENCRYPTION_KEYS: ""
+      SESSION_ENCRYPTION_KEYS_FILE: /run/secrets/session_encryption_keys
+      HH_IDENTITY_HMAC_KEYS: ${HH_IDENTITY_HMAC_ACTIVE_VERSION}:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE
+      INTERNAL_HEALTH_TOKEN: ""
+      ROBOKASSA_ENABLED: "false"
+      HH_AUTH_ENABLED: "false"
+    secrets:
+      - {source: database_url, target: database_url, uid: "1000", gid: "1000", mode: 0400}
+      - {source: telegram_bot_token, target: telegram_bot_token, uid: "1000", gid: "1000", mode: 0400}
+      - {source: session_encryption_keys, target: session_encryption_keys, uid: "1000", gid: "1000", mode: 0400}
     shm_size: 256m
     mem_limit: 1536m
     cpus: 1.5
     pids_limit: 192
+    networks:
+      - backend
+      - outbound
 
   ai-worker:
     <<: *app
-    command:
-      - /app/ops/run-with-heartbeat.sh
-      - ai-worker
-      - arq
-      - app.workers.deployment.AIWorkerSettings
+    profiles: ["task14-ai"]
+    command: ["python", "-m", "ops.ai_worker_unavailable"]
     mem_limit: 768m
     cpus: 1.0
     depends_on:
@@ -135,7 +246,13 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-hh}
       POSTGRES_USER: ${POSTGRES_USER:-hh}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - source: postgres_password
+        target: postgres_password
+        uid: "999"
+        gid: "999"
+        mode: 0400
     restart: unless-stopped
     read_only: true
     tmpfs:
@@ -185,6 +302,7 @@ services:
 
   ollama:
     image: ollama/ollama:0.9.6
+    profiles: ["task14-ai"]
     user: "1000:1000"
     restart: unless-stopped
     read_only: true
@@ -211,14 +329,26 @@ services:
 
   nginx:
     image: nginxinc/nginx-unprivileged:1.28.0-alpine
+    entrypoint: ["/nginx-entrypoint.sh"]
+    command: ["nginx", "-g", "daemon off;"]
     restart: unless-stopped
     read_only: true
     ports:
       - "443:8443"
-    volumes:
-      - ./ops/nginx.conf:/etc/nginx/nginx.conf:ro
-      - ${TLS_CERT_FILE:?set TLS_CERT_FILE}:/run/tls/fullchain.pem:ro
-      - ${TLS_KEY_FILE:?set TLS_KEY_FILE}:/run/tls/privkey.pem:ro
+    configs:
+      - source: nginx_config
+        target: /etc/nginx/nginx.conf
+        uid: "101"
+        gid: "101"
+        mode: 0444
+      - source: nginx_entrypoint
+        target: /nginx-entrypoint.sh
+        uid: "101"
+        gid: "101"
+        mode: 0555
+    secrets:
+      - {source: tls_key, target: privkey.pem, uid: "101", gid: "101", mode: 0400}
+      - {source: tls_cert, target: fullchain.pem, uid: "101", gid: "101", mode: 0444}
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m,uid=101,gid=101
       - /var/cache/nginx:rw,noexec,nosuid,nodev,size=32m,uid=101,gid=101
@@ -249,16 +379,28 @@ services:
       PGHOST: postgres
       PGPORT: "5432"
       PGUSER: ${POSTGRES_USER:-hh}
-      PGDATABASE: ${POSTGRES_DB:-hh}
+      PRODUCTION_DATABASE: ${POSTGRES_DB:-hh}
       PGPASSFILE: /run/secrets/postgres_pgpass
       AGE_RECIPIENT_FILE: /run/secrets/age_recipient
       AGE_IDENTITY_FILE: /run/secrets/age_identity
       BACKUP_DIR: /backups
       BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-30}
     secrets:
-      - postgres_pgpass
-      - age_recipient
-      - age_identity
+      - source: postgres_pgpass
+        target: postgres_pgpass
+        uid: "1000"
+        gid: "1000"
+        mode: 0400
+      - source: age_recipient
+        target: age_recipient
+        uid: "1000"
+        gid: "1000"
+        mode: 0400
+      - source: age_identity
+        target: age_identity
+        uid: "1000"
+        gid: "1000"
+        mode: 0400
     volumes:
       - encrypted-backups:/backups
 
@@ -270,18 +412,28 @@ services:
       PGHOST: postgres
       PGPORT: "5432"
       PGUSER: ${POSTGRES_USER:-hh}
-      PGDATABASE: ${POSTGRES_DB:-hh}
+      PRODUCTION_DATABASE: ${POSTGRES_DB:-hh}
+      PGMAINTENANCE: postgres
       PGPASSFILE: /run/secrets/postgres_pgpass
       AGE_IDENTITY_FILE: /run/secrets/age_identity
       BACKUP_DIR: /backups
     secrets:
-      - postgres_pgpass
-      - age_identity
+      - source: postgres_pgpass
+        target: postgres_pgpass
+        uid: "1000"
+        gid: "1000"
+        mode: 0400
+      - source: age_identity
+        target: age_identity
+        uid: "1000"
+        gid: "1000"
+        mode: 0400
     volumes:
       - encrypted-backups:/backups
 
 networks:
   edge:
+  outbound:
   backend:
     internal: true
     ipam:
@@ -295,9 +447,37 @@ volumes:
   encrypted-backups:
 
 secrets:
+  database_url:
+    file: ${DATABASE_URL_FILE:?set DATABASE_URL_FILE}
+  telegram_bot_token:
+    file: ${TG_BOT_TOKEN_FILE:?set TG_BOT_TOKEN_FILE}
+  session_encryption_keys:
+    file: ${SESSION_ENCRYPTION_KEYS_FILE:?set SESSION_ENCRYPTION_KEYS_FILE}
+  hh_identity_hmac_keys:
+    file: ${HH_IDENTITY_HMAC_KEYS_FILE:?set HH_IDENTITY_HMAC_KEYS_FILE}
+  internal_health_token:
+    file: ${INTERNAL_HEALTH_TOKEN_FILE:?set INTERNAL_HEALTH_TOKEN_FILE}
+  robokassa_password1:
+    file: ${ROBOKASSA_PASSWORD1_FILE:?set ROBOKASSA_PASSWORD1_FILE}
+  robokassa_password2:
+    file: ${ROBOKASSA_PASSWORD2_FILE:?set ROBOKASSA_PASSWORD2_FILE}
+  hh_orchestrator_token:
+    file: ${HH_DISPLAY_ORCHESTRATOR_TOKEN_FILE:?set HH_DISPLAY_ORCHESTRATOR_TOKEN_FILE}
+  postgres_password:
+    file: ${POSTGRES_PASSWORD_FILE:?set POSTGRES_PASSWORD_FILE}
   postgres_pgpass:
     file: ${POSTGRES_PGPASS_FILE:?set POSTGRES_PGPASS_FILE}
   age_recipient:
     file: ${AGE_RECIPIENT_FILE:?set AGE_RECIPIENT_FILE}
   age_identity:
     file: ${AGE_IDENTITY_FILE:?set AGE_IDENTITY_FILE}
+  tls_key:
+    file: ${TLS_KEY_FILE:?set TLS_KEY_FILE}
+  tls_cert:
+    file: ${TLS_CERT_FILE:?set TLS_CERT_FILE}
+
+configs:
+  nginx_config:
+    file: ./ops/nginx.conf
+  nginx_entrypoint:
+    file: ./ops/nginx-entrypoint.sh

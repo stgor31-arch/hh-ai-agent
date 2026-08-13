@@ -48,7 +48,7 @@ def test_health_reports_database_and_redis_status(monkeypatch):
     response = TestClient(web_app.create_app()).get("/health")
 
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "database": "ok", "redis": "ok"}
+    assert response.json() == {"ok": True}
     engine.connection.execute.assert_awaited_once()
     redis.ping.assert_awaited_once()
     redis.aclose.assert_awaited_once()
@@ -65,7 +65,8 @@ def test_health_closes_redis_when_ping_fails(monkeypatch):
         "/health"
     )
 
-    assert response.status_code == 500
+    assert response.status_code == 503
+    assert response.json() == {"ok": False}
     redis.ping.assert_awaited_once()
     redis.aclose.assert_awaited_once()
 

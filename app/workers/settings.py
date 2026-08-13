@@ -72,19 +72,39 @@ async def startup(ctx):
             "_search_browser": browser,
         }
     )
+    from app.observability import configure_logging
+    from app.workers.heartbeats import start_worker_heartbeat
+    from app.workers.readiness import mark_service_ready, verify_database_ready
+
+    configure_logging()
+    if getattr(settings, "environment", "development") == "production":
+        await verify_database_ready(session_factory)
+    await start_worker_heartbeat(ctx, "search-worker")
+    mark_service_ready("search-worker")
 
 
 async def shutdown(ctx):
     """Close only browser resources owned by this worker process."""
 
-    browser = ctx.get("_search_browser")
-    try:
+    from app.workers.cleanup import cleanup_owned
+    from app.workers.heartbeats import stop_worker_heartbeat
+
+    browser = ctx.pop("_search_browser", None)
+    playwright = ctx.pop("_search_playwright", None)
+
+    async def close_browser():
         if browser is not None:
             await browser.close()
-    finally:
-        playwright = ctx.get("_search_playwright")
+
+    async def stop_playwright():
         if playwright is not None:
             await playwright.stop()
+
+    await cleanup_owned(
+        close_browser,
+        stop_playwright,
+        lambda: stop_worker_heartbeat(ctx),
+    )
 
 
 class WorkerSettings:

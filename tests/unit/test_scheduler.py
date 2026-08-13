@@ -26,8 +26,12 @@ class StrictRedis:
         self.jobs = []
 
     async def set(self, key, value, *, nx, ex):
-        assert nx is True
         assert isinstance(ex, int)
+        if key.startswith("heartbeat:"):
+            assert nx is False
+            self.keys[key] = (value, ex)
+            return True
+        assert nx is True
         if key in self.keys:
             return False
         self.keys[key] = (value, ex)
@@ -165,12 +169,15 @@ async def test_worker_startup_populates_the_actual_arq_context_contract():
     class Resource:
         def __init__(self):
             self.closed = False
+            self.close_calls = 0
 
         async def close(self):
             self.closed = True
+            self.close_calls += 1
 
         async def stop(self):
             self.closed = True
+            self.close_calls += 1
 
         async def shutdown(self):
             self.closed = True
@@ -200,9 +207,12 @@ async def test_worker_startup_populates_the_actual_arq_context_contract():
     assert ctx["search_job_timeout_seconds"] == WorkerSettings.job_timeout
 
     await WorkerSettings.on_shutdown(ctx)
+    await WorkerSettings.on_shutdown(ctx)
 
     assert browser.closed
     assert playwright.closed
+    assert browser.close_calls == 1
+    assert playwright.close_calls == 1
     assert not hh_sessions.closed
 
 

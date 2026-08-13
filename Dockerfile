@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM python:3.11.9-slim-bookworm AS wheels
+FROM mcr.microsoft.com/playwright/python:v1.60.0-noble AS wheels
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1

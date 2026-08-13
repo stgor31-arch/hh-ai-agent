@@ -487,22 +487,43 @@ async def startup(ctx):
             "_submission_browser": browser,
         }
     )
+    from app.observability import configure_logging
+    from app.workers.heartbeats import start_worker_heartbeat
+    from app.workers.readiness import mark_service_ready, verify_database_ready
+
+    configure_logging()
+    if getattr(settings, "environment", "development") == "production":
+        await verify_database_ready(session_factory)
+    await start_worker_heartbeat(ctx, "submission-worker")
+    mark_service_ready("submission-worker")
 
 
 async def shutdown(ctx):
-    browser = ctx.get("_submission_browser")
-    try:
+    from app.workers.cleanup import cleanup_owned
+    from app.workers.heartbeats import stop_worker_heartbeat
+
+    browser = ctx.pop("_submission_browser", None)
+    playwright = ctx.pop("_submission_playwright", None)
+    telegram_bot = ctx.pop("_submission_telegram_bot", None)
+
+    async def close_browser():
         if browser is not None:
             await browser.close()
-    finally:
-        try:
-            playwright = ctx.get("_submission_playwright")
-            if playwright is not None:
-                await playwright.stop()
-        finally:
-            telegram_bot = ctx.get("_submission_telegram_bot")
-            if telegram_bot is not None:
-                await telegram_bot.session.close()
+
+    async def stop_playwright():
+        if playwright is not None:
+            await playwright.stop()
+
+    async def close_telegram_bot():
+        if telegram_bot is not None:
+            await telegram_bot.session.close()
+
+    await cleanup_owned(
+        close_browser,
+        stop_playwright,
+        close_telegram_bot,
+        lambda: stop_worker_heartbeat(ctx),
+    )
 
 
 class SubmissionWorkerSettings:
