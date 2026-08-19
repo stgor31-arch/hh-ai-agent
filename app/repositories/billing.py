@@ -82,6 +82,8 @@ class RenewalQuote:
     starts_at: datetime
     ends_at: datetime
     promotional_price: bool
+    subscription_price_stars: int
+    regular_price_stars: int
     invoice_payload: str
     expires_at: datetime
 
@@ -257,6 +259,8 @@ class BillingRepository:
                     starts_at=quote.quoted_starts_at,
                     ends_at=quote.quoted_ends_at,
                     promotional_price=promotional,
+                    subscription_price_stars=quote.subscription_price_stars,
+                    regular_price_stars=quote.regular_price_stars,
                     invoice_payload=raw_payload,
                     expires_at=quote.expires_at,
                 )
@@ -1425,6 +1429,8 @@ class BillingRepository:
             starts_at=quote.quoted_starts_at,
             ends_at=quote.quoted_ends_at,
             promotional_price=quote.promotional_price,
+            subscription_price_stars=quote.subscription_price_stars,
+            regular_price_stars=quote.regular_price_stars,
             invoice_payload=raw_payload,
             expires_at=quote.expires_at,
         )

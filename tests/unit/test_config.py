@@ -37,6 +37,27 @@ def test_settings_accept_versioned_keys():
     assert settings.regular_price_stars == 83
 
 
+def test_approved_stars_prices_are_valid():
+    settings = Settings(
+        database_url="postgresql+asyncpg://u:p@db/app",
+        redis_url="redis://redis:6379/0",
+        telegram_bot_token="1:secret",
+        public_base_url="https://example.test",
+        session_encryption_keys=(
+            "v1:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE"
+        ),
+        session_encryption_active_version="v1",
+        hh_identity_hmac_keys=IDENTITY_KEY,
+        hh_identity_hmac_active_version="v1",
+        subscription_price_stars=100,
+        regular_price_stars=200,
+        trial_identity_retention_days=365,
+    )
+
+    assert settings.subscription_price_stars == 100
+    assert settings.regular_price_stars == 200
+
+
 def test_robokassa_defaults_fail_closed_in_production_mode():
     settings = Settings(
         database_url="postgresql+asyncpg://u:p@db/app",

@@ -35,6 +35,19 @@ def render_payment_support() -> str:
     )
 
 
+def render_stars_offer(*, launch_stars, regular_stars, promotional):
+    """Render HTML promo copy separately from Telegram's plain invoice text."""
+
+    if promotional:
+        return (
+            "<s>%s ⭐</s> <b>%s ⭐ сейчас</b>"
+            % (regular_stars, launch_stars),
+            "Обычная цена %s ⭐. Сейчас %s ⭐."
+            % (regular_stars, launch_stars),
+        )
+    return "<b>%s ⭐</b>" % regular_stars, "Цена %s ⭐." % regular_stars
+
+
 class StarsBillingController:
     """Keep invoice, pre-checkout, success, and refund boundaries explicit."""
 
@@ -64,28 +77,33 @@ class StarsBillingController:
         telegram_id = getattr(getattr(message, "from_user", None), "id", None)
         if telegram_id is None:
             raise ValueError("Telegram invoice recipient is unavailable")
-        if self._account_service is not None:
-            token = await self._account_service.issue_account_token(user_id)
-            await message.answer(
-                "Оплата доступна на выбор: Telegram Stars или 290 ₽ через "
-                "Робокассу:\n%s/account/exchange?token=%s"
-                % (self._public_base_url.rstrip("/"), token)
-            )
         quote = await self._billing.quote_renewal(
             user_id,
             PaymentProvider.TELEGRAM_STARS,
             expected_bot_id=bot.id,
         )
-        reference_price = (
-            "Обычная цена 700 ₽, цена запуска 290 ₽ (справочно)."
-            if quote.promotional_price
-            else "Обычная цена: 700 ₽ (справочно)."
+        offer_html, invoice_offer = render_stars_offer(
+            launch_stars=quote.subscription_price_stars,
+            regular_stars=quote.regular_price_stars,
+            promotional=quote.promotional_price,
         )
+        offer_message = "Подписка на 30 дней: %s" % offer_html
+        if self._account_service is not None:
+            token = await self._account_service.issue_account_token(user_id)
+            robokassa_url = "%s/account/exchange?token=%s" % (
+                self._public_base_url.rstrip("/"),
+                token,
+            )
+            offer_message += (
+                "\n\nТакже можно оплатить 290 ₽ через Робокассу:\n%s"
+                % escape(robokassa_url, quote=True)
+            )
+        await message.answer(offer_message, parse_mode="HTML")
         description = (
             "Подписка на 30 дней с момента активации или окончания "
             "текущего оплаченного периода. %s К оплате: %s XTR."
             % (
-                reference_price,
+                invoice_offer,
                 quote.gross_amount,
             )
         )

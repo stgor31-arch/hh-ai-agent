@@ -12,7 +12,11 @@ from aiogram.methods import RefundStarPayment
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.bot.billing_handlers import StarsBillingController, render_payment_support
+from app.bot.billing_handlers import (
+    StarsBillingController,
+    render_payment_support,
+    render_stars_offer,
+)
 from app.bot.middleware import TenantContextMiddleware
 from app.enums import PaymentProvider, PaymentState, SubscriptionState, UserState
 from app.models import Base, BillingQuote, Payment, Subscription, User
@@ -23,9 +27,31 @@ from app.repositories.billing import (
 from app.services.advisory_locks import hold_identity_quarantine_boundary
 
 
-LAUNCH_STARS = 37
-REGULAR_STARS = 79
+LAUNCH_STARS = 100
+REGULAR_STARS = 200
 BOT_ID = 900_001
+
+
+def test_promotional_stars_offer_shows_crossed_regular_and_current_price():
+    html_text, invoice_text = render_stars_offer(
+        launch_stars=100,
+        regular_stars=200,
+        promotional=True,
+    )
+
+    assert html_text == "<s>200 ⭐</s> <b>100 ⭐ сейчас</b>"
+    assert invoice_text == "Обычная цена 200 ⭐. Сейчас 100 ⭐."
+
+
+def test_regular_stars_offer_does_not_claim_promotion():
+    html_text, invoice_text = render_stars_offer(
+        launch_stars=100,
+        regular_stars=200,
+        promotional=False,
+    )
+
+    assert html_text == "<b>200 ⭐</b>"
+    assert invoice_text == "Цена 200 ⭐."
 
 
 def _test_database_url():
@@ -160,7 +186,11 @@ async def test_native_invoice_uses_xtr_configured_amount_and_no_provider_token(
     assert "provider_token" not in invoice
     assert invoice["start_parameter"]
     assert "~~" not in invoice["description"]
-    assert "Обычная цена 700 ₽, цена запуска 290 ₽" in invoice["description"]
+    assert "Обычная цена 200 ⭐. Сейчас 100 ⭐." in invoice["description"]
+    assert message.answers[0] == (
+        "Подписка на 30 дней: <s>200 ⭐</s> <b>100 ⭐ сейчас</b>",
+        {"parse_mode": "HTML"},
+    )
     assert "Период:" not in invoice["description"]
     assert "30 дней с момента активации" in invoice["description"]
     assert "%s XTR" % LAUNCH_STARS in invoice["description"]
@@ -191,8 +221,8 @@ async def test_regular_stars_invoice_does_not_claim_launch_price(
 
     assert quote.promotional_price is False
     assert quote.gross_amount == REGULAR_STARS
-    assert "~~700 ₽~~ 290 ₽" not in bot.invoices[0]["description"]
-    assert "Обычная цена: 700 ₽" in bot.invoices[0]["description"]
+    assert "Сейчас 100 ⭐" not in bot.invoices[0]["description"]
+    assert "Цена 200 ⭐." in bot.invoices[0]["description"]
 
 
 @pytest.mark.asyncio
